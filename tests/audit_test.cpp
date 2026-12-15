@@ -1661,9 +1661,10 @@ static OracleDD oracle_split_dd(problems::Cvrp const& vrp, std::vector<int> cons
 static int audit_r2_cvrp() {
     ga::Random rng(202608);
 
-    // R2-CVRP-01: Direct production SWAP* + Top-3 cache + linked-list invariant verification via improve_observed()
+    // R2-CVRP-01: Direct production SWAP* + Top-3 cache + 2-opt* + linked-list invariant verification via improve_observed()
     {
-        int observed_relocates = 0, observed_swap_stars = 0, observed_non_inplace = 0;
+        int observed_relocates = 0, observed_swap_stars = 0, observed_two_opt_stars = 0, observed_non_inplace = 0;
+        std::uint64_t total_pen_repairs = 0;
         for (int trial = 0; trial < 120; ++trial) {
             const int n = 12 + int(rng.index(18));
             const int Q = 15 + int(rng.index(20));
@@ -1729,22 +1730,41 @@ static int audit_r2_cvrp() {
                 } else {
                     if (kind == problems::Cvrp::MoveKind::inter_relocate) ++observed_relocates;
                     if (kind == problems::Cvrp::MoveKind::inter_swap_star) ++observed_swap_stars;
+                    if (kind == problems::Cvrp::MoveKind::inter_two_opt_star) ++observed_two_opt_stars;
                     if (std::abs((cost_before_move - c) - gain) > 1e-7 || c >= cost_before_move)
                         invariant_ok = false;
                 }
             };
 
             double c = vrp.evaluate({t.data(), std::size_t(n)}, ws);
+            const double c0 = c;
             ga::Budget bg(50000);
             const auto ss0 = ws.swap_star_moves;
             vrp.improve_observed({t.data(), std::size_t(n)}, c, ws, rng, bg, observer);
             CHECK(invariant_ok);
             CHECK(vrp.valid({t.data(), std::size_t(n)}, ws));
+            CHECK(c <= c0 + 1e-8);
+            CHECK(std::abs(c - vrp.evaluate({t.data(), std::size_t(n)}, ws)) < 1e-7);
             observed_non_inplace += int(ws.swap_star_moves - ss0);
+            total_pen_repairs += ws.penalty_repairs;
+            // Production improve() (without allocating test observer) MUST perform strictly zero heap allocations!
+            std::vector<int> t2(n);
+            std::iota(t2.begin(), t2.end(), 1);
+            rng.shuffle(t2.data(), n);
+            double c2 = vrp.evaluate({t2.data(), std::size_t(n)}, ws);
+            const double c2_0 = c2;
+            ga::Budget bg2(50000);
+            const auto a0 = ga::alloc::current();
+            vrp.improve({t2.data(), std::size_t(n)}, c2, ws, rng, bg2);
+            CHECK(ga::alloc::current() == a0);
+            CHECK(vrp.valid({t2.data(), std::size_t(n)}, ws) && c2 <= c2_0 + 1e-8);
+            total_pen_repairs += ws.penalty_repairs;
         }
         CHECK(observed_relocates > 50);
         CHECK(observed_swap_stars > 50);
+        CHECK(observed_two_opt_stars > 20);
         CHECK(observed_non_inplace > 20);
+        CHECK(total_pen_repairs > 0);
     }
 
     // R2-CVRP-02: Extreme scale ratio Split precision (1e12 outlier + 0.01 local chain) vs 106-bit exact DP oracle

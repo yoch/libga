@@ -1,11 +1,11 @@
 {
   "source_file": "codingame/travelling_salesman_v4.cpp",
-  "source_bytes": 99508,
+  "source_bytes": 98652,
   "under_100kb_limit": true,
-  "source_sha256": "d5e299a3068141d2c09ff8c6376145345e1dca1cf0438aa04d5c685706aa4453",
-  "binary_sha256": "3d23ec7151e94de38f6fb5e9fbac80fe681575b2190c51096e2b32c794bd38ff",
+  "source_sha256": "ac6b4da35f8acafdc4d9e9e5a62c2e8d18533d7798fd517d5d1e85650c872d64",
+  "binary_sha256": "cbf63d22305367012c7bbbfd8a08d94380edb96ee2ce6dc751e41ede2d9bbeff",
   "instance": "final-1-uniform-300",
-  "wall": 4.802726165973581,
+  "wall": 4.802682500012452,
   "length": 130239.82218807984,
   "stderr_empty": true
 }

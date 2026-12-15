@@ -12,8 +12,21 @@
 #include <stdlib.h>
 #endif
 
+#if defined(__SANITIZE_THREAD__)
+#define GA_ALLOC_TSAN_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define GA_ALLOC_TSAN_ACTIVE 1
+#endif
+#endif
+
 namespace ga::alloc {
 inline std::atomic<std::uint64_t> count{0};
+#ifdef GA_ALLOC_TSAN_ACTIVE
+inline constexpr bool operators_disabled_by_sanitizer = true;
+#else
+inline constexpr bool operators_disabled_by_sanitizer = false;
+#endif
 
 inline std::uint64_t current() noexcept {
     return count.load(std::memory_order_relaxed);
@@ -80,7 +93,8 @@ inline void raw_free(void* p, bool aligned) noexcept {
 // Header-only multi-TU safe opt-in: define GA_ALLOC_TRACKER_IMPLEMENTATION in exactly ONE
 // translation unit of an executable to install the global operator new / operator delete hooks.
 // Any number of translation units may safely #include "ga/alloc_tracker.hpp" without defining it.
-#if defined(GA_ALLOC_TRACKER_IMPLEMENTATION) && !defined(GA_ALLOC_TRACKER_NO_OPERATORS)
+// Automatically skipped under ThreadSanitizer (whose static Linux runtime defines strong operator new/delete).
+#if defined(GA_ALLOC_TRACKER_IMPLEMENTATION) && !defined(GA_ALLOC_TRACKER_NO_OPERATORS) && !defined(GA_ALLOC_TSAN_ACTIVE)
 #if defined(__GNUC__) || defined(__clang__)
 #define GA_ALLOC_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
@@ -114,6 +128,7 @@ GA_ALLOC_NOINLINE void operator delete[](void* p, std::align_val_t al, const std
 #else
 namespace ga::alloc {
 inline constexpr std::uint64_t count = 0;
+inline constexpr bool operators_disabled_by_sanitizer = false;
 inline constexpr std::uint64_t current() noexcept { return 0; }
 } // namespace ga::alloc
 #endif

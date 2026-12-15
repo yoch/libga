@@ -24,11 +24,11 @@ void test_new_handler() {
 } // namespace
 
 int main() {
-    // 1. Cross-TU shared allocation tracking
+    // 1. Cross-TU shared allocation tracking (global operator hooks disabled under TSan where libclang_rt.tsan owns new/delete)
     const auto global_before = ga::alloc::current();
     const auto delta_b = multitu_secondary_probe(1024);
     const auto global_after = ga::alloc::current();
-    if (delta_b == 0 || global_after <= global_before) {
+    if (!ga::alloc::operators_disabled_by_sanitizer && (delta_b == 0 || global_after <= global_before)) {
         std::cerr << "FAIL: cross-TU allocation tracking did not observe allocation in TU B\n";
         return 1;
     }
@@ -40,10 +40,13 @@ int main() {
     const auto bad_al = std::align_val_t(invalid_align_v);
     g_handler_calls.store(0, std::memory_order_relaxed);
     std::new_handler prev = std::set_new_handler(&test_new_handler);
-    void* p = ::operator new(16, bad_al, std::nothrow);
+    void* p = ga::alloc::operators_disabled_by_sanitizer
+        ? ga::alloc::raw_alloc_nothrow(16, invalid_align_v)
+        : ::operator new(16, bad_al, std::nothrow);
     std::set_new_handler(prev);
     if (p != nullptr) {
-        ::operator delete(p, bad_al, std::nothrow);
+        if (ga::alloc::operators_disabled_by_sanitizer) ga::alloc::raw_free(p, true);
+        else ::operator delete(p, bad_al, std::nothrow);
         std::cerr << "FAIL: over-max alignment allocation unexpectedly succeeded\n";
         return 1;
     }
@@ -58,8 +61,11 @@ int main() {
     prev = std::set_new_handler(&test_new_handler);
     bool threw_bad_alloc = false;
     try {
-        void* q = ::operator new(16, bad_al);
-        ::operator delete(q, bad_al);
+        void* q = ga::alloc::operators_disabled_by_sanitizer
+            ? ga::alloc::raw_alloc(16, invalid_align_v)
+            : ::operator new(16, bad_al);
+        if (ga::alloc::operators_disabled_by_sanitizer) ga::alloc::raw_free(q, true);
+        else ::operator delete(q, bad_al);
     } catch (std::bad_alloc const&) {
         threw_bad_alloc = true;
     }

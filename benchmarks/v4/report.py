@@ -348,7 +348,7 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
         '- **Sémantique valeur propre (`Tsp`)**, **GPX2 $O(n)$ durci** (contrôle strict degré 2, interdiction d’auto-boucles / sous-tours / doublons de villes, ticks périodiques coopératifs), **cascade EAX Stage II (`Block2`) → GPX2** et mise à jour propre de `last_arm_work` / `last_arm_valid` lors d’une coupure de budget dans `recombine()`.',
         f'- **Optimisations locales** : `or_opt(1..3)` chirurgical $O(|\\Delta|)$, `sequential_kopt` jusqu’à profondeur 7, `evaluate()` déroulé 4 voies (**{eval_ratio:.2f}×** plus rapide), et garde `dirty_tour_hash`.', '',
         '### 3. Trois nouvelles applications (`include/problems/` et `apps/`)', '',
-        '- **`cvrp` (`include/problems/cvrp.hpp`)** : décodage exact **`Split` en $O(n)$ en arithmétique Double-Double 106 bits (Dekker)** pour `pref_d`, `dp_v` et `g_cache` (éliminant l’annulation numérique jusqu’aux ratios d’échelle $10^{14}$), croisement **SREX** + OX, recherche locale à listes doublement chaînées $O(1)$ et **SWAP\\*** avec cache Top-3 observable (`improve_observed` / `lookup_top3_excluding`).',
+        '- **`cvrp` (`include/problems/cvrp.hpp`)** : décodage exact **`Split` en $O(n)$ en arithmétique Double-Double 106 bits (Dekker)** pour `pref_d`, `dp_v` et `g_cache` (éliminant l’annulation numérique jusqu’aux ratios d’échelle $10^{14}$), croisement **SREX** + OX, recherche locale à listes doublement chaînées $O(1)$ (**SWAP\\*** Top-3 observable via `improve_observed` / `lookup_top3_excluding` + **2-opt\\*** inter-routes / fusion de routes) et phase exploratoire à **pénalité adaptative de surcapacité + réparation** façon HGS-CVRP (Vidal).',
         '- **`maxsat` (`include/problems/maxsat.hpp`, `apps/maxsat.cpp`)** : séparation stricte et invariante à l’ordre des clauses entre mode entier exact 64 bits (`int64_t` sans débordement UB) et mode flottant compensé **Neumaier** (accès `*_int()` lève `std::logic_error` en mode flottant), **Partition Crossover (PX)** tické en $O(n + \\sum |c|)$, et recherche locale `good_list` + **BMS(32)**.',
         '- **`qap` (`include/problems/qap.hpp`)** : mise à jour incrémentale **Taillard $O(1)$ par paire ($O(n^2)$ par pas)** généralisée aux matrices **asymétriques et à diagonales non nulles**, recherche tabou robuste tickée et **Path Relinking**.', '',
         '## Courbe anytime 3 versions : V3.1 (`3dd7cca`) vs V4-R0 (`9e70d62`) vs V4-R2 (12 TSPLIB × 3 graines = 36 essais / budget)', '',
@@ -455,9 +455,11 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
             f'**{cv["with_swap_star_mean"]:.1f}** (+{cv["mean_gap_percent"]:.3f} % / min +{cv["min_gap_percent"]:.3f} %, {cv["with_swap_star_min"]}) | '
             f'{cv["mean_routes"]:.1f} |'
         )
+    cv_by = {cv['name']: cv for cv in new_apps['cvrplib']}
+    c101, c106, c115, c125 = cv_by['X-n101-k25'], cv_by['X-n106-k14'], cv_by['X-n115-k10'], cv_by['X-n125-k30']
     text += [
         '',
-        '*Note méthodologique : sur `X-n115-k10`, V4-R2 atteint l’optimum exact (`12 747`, écart 0,00 %) et SWAP* réduit l’écart moyen sur 3/4 instances (`X-n101-k25`, `X-n106-k14`, `X-n115-k10`). Sur `X-n125-k30` (30 routes à remplissage très serré), l’absence de pénalisation temporaire de surcapacité façon HGS complet explique un écart résiduel de ~2,1 % et un léger avantage ponctuel de `--no-swap-star` (+1,94 % vs +2,16 %).*',
+        f'*Note méthodologique : avec l’ajout du 2-opt\\* inter-routes (dont fusion de routes) et de la recherche exploratoire à pénalité adaptative de surcapacité + réparation (façon HGS-CVRP), V4-R2 atteint **+{c115["mean_gap_percent"]:.3f} %** moy. (min +{c115["min_gap_percent"]:.3f} %, `{c115["with_swap_star_min"]}`) sur `X-n115-k10`, **+{c101["min_gap_percent"]:.3f} %** min (`{c101["with_swap_star_min"]}`) sur `X-n101-k25`, **+{c106["mean_gap_percent"]:.3f} %** moy. sur `X-n106-k14` et **+{c125["mean_gap_percent"]:.3f} %** moy. (min +{c125["min_gap_percent"]:.3f} %) sur `X-n125-k30`.*',
     ]
 
     c50 = new_apps['cvrp_50']

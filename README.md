@@ -9,7 +9,7 @@ La **version 4** étend l'architecture et les solveurs bien au-delà du TSP init
 - **Apprentissage de liaisons discret (`include/ga/linkage.hpp`)** : **Linkage Tree / GOMEA** (*Nearest-Neighbor Chain UPGMA* en $O(n^2)$ sur l'information mutuelle empirique + *Gene-pool Optimal Mixing* et *Forced Improvement*).
 - **Cinq applications CLI prêtes à l'emploi** :
   1. **`tsp`** (`include/problems/tsp.hpp`, jusqu'à **3 000 villes**) : cascade hybride **EAX Stage I/II (`Block2` tabou minimisant `#C`) + GPX2 (*Generalized Partition Crossover 2*, Tinós et al. 2018) en $O(n)$**, bandit UCB1 normalisé par travail par bras, candidats $\alpha$-nearness de Held-Karp, Or-opt(1..3) en $O(|\Delta|)$, Lin-Kernighan jusqu'à profondeur 7 et 4-opt non-séquentiel.
-  2. **`cvrp`** (`include/problems/cvrp.hpp`) : routage de véhicules capacitaire hybride HGS — tour géant, décodage exact **`Split` en $O(n)$ à file monotone** (`int64_t`), croisement **SREX** (*Selective Route Exchange*) / OX, recherche locale sur routes doublement chaînées à épissures $O(1)$ et **SWAP\*** (Vidal) avec cache Top-3 en mémoire $O(n)$.
+  2. **`cvrp`** (`include/problems/cvrp.hpp`) : routage de véhicules capacitaire hybride HGS — tour géant, décodage exact **`Split` en $O(n)$ à file monotone** (Double-Double 106 bits + charges `int64_t`), croisement **SREX** (*Selective Route Exchange*) / OX, recherche locale sur routes doublement chaînées à épissures $O(1)$ (**SWAP\*** Top-3 + **2-opt\*** inter-routes) et exploration adaptative pénalisée + réparation.
   3. **`maxsat`** (`include/problems/maxsat.hpp`) : Partial Weighted MAX-$k$SAT (DIMACS WCNF classique avec `top`, format 2022+ `h ... 0`, en-tête nu) et réduction Max-Cut — objectif **lexicographique exact `(hard_unsat, soft_unsat)`** (`int64_t` exact jusqu'à `INT64_MAX`, flottant sans dérive sinon), **Partition Crossover (PX)** exact en $O(n + \sum |c|)$ et WalkSAT/Tabou incrémental avec `good_list` + BMS(32) en $O(1)$ par sélection.
   4. **`qap`** (`include/problems/qap.hpp`) : Problème d'Affectation Quadratique (QAPLIB) — matrice de deltas **Taillard en $O(1)$** par paire, recherche tabou robuste et **Path Relinking**.
   5. **`assignment`** (`include/problems/assignment.hpp`) : problème d'affectation historique purement génétique (`const`-safe avec `Workspace` et Zobrist $O(1)$).
@@ -71,7 +71,7 @@ python3 tools/export_codingame.py
 c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o travelling-salesman
 ```
 
-L'export V4 ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome sous la limite CodinGame de 100 Ko (99 508 octets).
+L'export V4 ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome sous la limite CodinGame de 100 Ko (98 652 octets).
 
 ## Contrôles mémoire et validation globale
 

@@ -1,6 +1,6 @@
 # libga V4 : architecture sans état caché, GPX2 + EAX-Block2, GOMEA, L-SHADE et nouvelles applications (CVRP, MAX-SAT, QAP)
 
-La référence de comparaison est la **V3.1** (`3dd7cca`, `codingame/travelling_salesman_v3.cpp`). Toutes les mesures appariées ci-dessous sont exécutées sur la même machine (`macOS-27.2.1-arm64-arm-64bit-Mach-O`, `Apple clang version 21.0.0 (clang-2100.5.3.3)`) avec **zéro allocation dans la boucle chaude** vérifiée sur 100 % des essais et intégrité cryptographique des en-têtes (`headers_digest: 27d6cf3bca153b2b`), binaires et journaux sanitizers contrôlée par `benchmarks/v4/report.py` (y compris sous `python3 -O`).
+La référence de comparaison est la **V3.1** (`3dd7cca`, `codingame/travelling_salesman_v3.cpp`). Toutes les mesures appariées ci-dessous sont exécutées sur la même machine (`macOS-27.2.1-arm64-arm-64bit-Mach-O`, `Apple clang version 21.0.0 (clang-2100.5.3.3)`) avec **zéro allocation dans la boucle chaude** vérifiée sur 100 % des essais et intégrité cryptographique des en-têtes (`headers_digest: 6a47953f58c9070d`), binaires et journaux sanitizers contrôlée par `benchmarks/v4/report.py` (y compris sous `python3 -O`).
 
 ## Résultats principaux V4-R2 face à V3.1
 
@@ -11,7 +11,7 @@ La référence de comparaison est la **V3.1** (`3dd7cca`, `codingame/travelling_
   - À **0,05 s** : V4 **51/60 exacts** (écart moyen **0.0163 %**) contre V3.1 **41/60** (0.0415 %).
   - À **0,25 s** : V4 **60/60 exacts** (écart moyen **0.0000 %**) contre V3.1 **60/60** (0.0000 %).
   - À **1,00 s** : V4 **60/60 exacts** (écart moyen **0.0000 %**) contre V3.1 **60/60** (0.0000 %).
-- **Passage à l’échelle jusqu’à 3 000 villes (`N = 600` et `N = 1 000`, au-delà de la limite V3 de 300 villes)** : en 1,5 s, le moteur hybride V4 surpasse la recherche locale LK multidépart de **+1.049 %** (`uniform-600`), **+0.658 %** (`clustered-600`) et **+1.421 %** (`uniform-1000`), avec 0 allocation.
+- **Passage à l’échelle jusqu’à 3 000 villes (`N = 600` et `N = 1 000`, au-delà de la limite V3 de 300 villes)** : en 1,5 s, le moteur hybride V4 surpasse la recherche locale LK multidépart de **+1.049 %** (`uniform-600`), **+0.658 %** (`clustered-600`) et **+1.420 %** (`uniform-1000`), avec 0 allocation.
 
 ## Nouveautés architecturales et durcissement V4 (Rounds 1 + 2)
 
@@ -33,7 +33,7 @@ La référence de comparaison est la **V3.1** (`3dd7cca`, `codingame/travelling_
 
 ### 3. Trois nouvelles applications (`include/problems/` et `apps/`)
 
-- **`cvrp` (`include/problems/cvrp.hpp`)** : décodage exact **`Split` en $O(n)$ en arithmétique Double-Double 106 bits (Dekker)** pour `pref_d`, `dp_v` et `g_cache` (éliminant l’annulation numérique jusqu’aux ratios d’échelle $10^{14}$), croisement **SREX** + OX, recherche locale à listes doublement chaînées $O(1)$ et **SWAP\*** avec cache Top-3 observable (`improve_observed` / `lookup_top3_excluding`).
+- **`cvrp` (`include/problems/cvrp.hpp`)** : décodage exact **`Split` en $O(n)$ en arithmétique Double-Double 106 bits (Dekker)** pour `pref_d`, `dp_v` et `g_cache` (éliminant l’annulation numérique jusqu’aux ratios d’échelle $10^{14}$), croisement **SREX** + OX, recherche locale à listes doublement chaînées $O(1)$ (**SWAP\*** Top-3 observable via `improve_observed` / `lookup_top3_excluding` + **2-opt\*** inter-routes / fusion de routes) et phase exploratoire à **pénalité adaptative de surcapacité + réparation** façon HGS-CVRP (Vidal).
 - **`maxsat` (`include/problems/maxsat.hpp`, `apps/maxsat.cpp`)** : séparation stricte et invariante à l’ordre des clauses entre mode entier exact 64 bits (`int64_t` sans débordement UB) et mode flottant compensé **Neumaier** (accès `*_int()` lève `std::logic_error` en mode flottant), **Partition Crossover (PX)** tické en $O(n + \sum |c|)$, et recherche locale `good_list` + **BMS(32)**.
 - **`qap` (`include/problems/qap.hpp`)** : mise à jour incrémentale **Taillard $O(1)$ par paire ($O(n^2)$ par pas)** généralisée aux matrices **asymétriques et à diagonales non nulles**, recherche tabou robuste tickée et **Path Relinking**.
 
@@ -110,12 +110,12 @@ Instances téléchargées directement depuis CVRPLIB (`benchmarks/v4/cvrplib/man
 
 | Instance | Clients ($N$) | Capacité ($Q$) | Optimum ($K_{\text{ref}}$) | Sans SWAP* (écart moy.) | V4-R2 SWAP* (écart moy. / min) | Routes moy. |
 |---|---:|---:|---:|---:|---:|---:|
-| `X-n101-k25` | 100 | 206 | 27591 (26) | 27709.2 (+0.428 %) | **27703.8** (+0.409 % / min +0.246 %, 27659) | 26.2 |
-| `X-n106-k14` | 105 | 600 | 26362 (14) | 26536.0 (+0.660 %) | **26511.2** (+0.566 % / min +0.250 %, 26428) | 14.0 |
-| `X-n115-k10` | 114 | 169 | 12747 (10) | 12815.4 (+0.537 %) | **12785.0** (+0.298 % / min +0.000 %, 12747) | 10.0 |
-| `X-n125-k30` | 124 | 188 | 55539 (30) | 56617.0 (+1.941 %) | **56736.8** (+2.157 % / min +1.455 %, 56347) | 31.0 |
+| `X-n101-k25` | 100 | 206 | 27591 (26) | 27697.6 (+0.386 %) | **27697.8** (+0.387 % / min +0.014 %, 27595) | 26.0 |
+| `X-n106-k14` | 105 | 600 | 26362 (14) | 26430.2 (+0.259 %) | **26414.0** (+0.197 % / min +0.125 %, 26395) | 14.0 |
+| `X-n115-k10` | 114 | 169 | 12747 (10) | 12747.0 (+0.000 %) | **12747.0** (+0.000 % / min +0.000 %, 12747) | 10.0 |
+| `X-n125-k30` | 124 | 188 | 55539 (30) | 56269.6 (+1.315 %) | **56241.0** (+1.264 % / min +0.958 %, 56071) | 31.0 |
 
-*Note méthodologique : sur `X-n115-k10`, V4-R2 atteint l’optimum exact (`12 747`, écart 0,00 %) et SWAP* réduit l’écart moyen sur 3/4 instances (`X-n101-k25`, `X-n106-k14`, `X-n115-k10`). Sur `X-n125-k30` (30 routes à remplissage très serré), l’absence de pénalisation temporaire de surcapacité façon HGS complet explique un écart résiduel de ~2,1 % et un léger avantage ponctuel de `--no-swap-star` (+1,94 % vs +2,16 %).*
+*Note méthodologique : avec l’ajout du 2-opt\* inter-routes (dont fusion de routes) et de la recherche exploratoire à pénalité adaptative de surcapacité + réparation (façon HGS-CVRP), V4-R2 atteint **+0.000 %** moy. (min +0.000 %, `12747`) sur `X-n115-k10`, **+0.014 %** min (`27595`) sur `X-n101-k25`, **+0.197 %** moy. sur `X-n106-k14` et **+1.264 %** moy. (min +0.958 %) sur `X-n125-k30`.*
 
 ## Passage à l’échelle ($N = 600$ à $1\,000$) et nouvelles applications V4
 
@@ -123,14 +123,14 @@ Toutes les sorties sont vérifiées indépendamment par `benchmarks/v4/new_apps_
 
 | Problème / Benchmark | Configuration | Référence / Ablation | Résultat V4-R2 | Allocations boucle |
 |---|---|---|---|---:|
-| TSP `large-uniform-600` | 1,5 s, 3 graines | Local LK seul : 182772.7 | **180854.7 (+1.049 %)**, 2040 GPX2 | 0 |
-| TSP `large-clustered-600` | 1,5 s, 3 graines | Local LK seul : 88178.5 | **87597.9 (+0.658 %)**, 1670 GPX2 | 0 |
-| TSP `large-uniform-1000` | 1,5 s, 3 graines | Local LK seul : 235820.3 | **232469.5 (+1.421 %)**, 1221 GPX2 | 0 |
-| `cvrp-50` ($N=50, Q=120$) | 0.15 s, 5 graines | Sans SWAP* : 6606.6 | **6606.0 (+0.009 %, min 6600)** | 0 |
+| TSP `large-uniform-600` | 1,5 s, 3 graines | Local LK seul : 182772.7 | **180854.7 (+1.049 %)**, 1977 GPX2 | 0 |
+| TSP `large-clustered-600` | 1,5 s, 3 graines | Local LK seul : 88178.5 | **87597.9 (+0.658 %)**, 1629 GPX2 | 0 |
+| TSP `large-uniform-1000` | 1,5 s, 3 graines | Local LK seul : 235820.3 | **232470.8 (+1.420 %)**, 1192 GPX2 | 0 |
+| `cvrp-50` ($N=50, Q=120$) | 0.15 s, 5 graines | Sans SWAP* : 6600.0 | 6600.0 (+0.000 %, min 6600) | 0 |
 | `cvrp-clustered-60` ($N=60, Q=100$) | 0.20 s, 5 graines | Sans SWAP* : 11401.0 | 11401.0 (+0.000 %, min 11401) | 0 |
 | `cvrp-eccentric-75` ($N=75, Q=60$) | 0.25 s, 5 graines | Sans SWAP* : 50710.0 | 50710.0 (+0.000 %, min 50710) | 0 |
-| `cvrp-large-100` ($N=100, Q=150$) | 0.35 s, 5 graines | Sans SWAP* : 15346.8 | **15331.8 (+0.097 %, min 15303)** | 0 |
-| `maxsat-60` (60 vars, 260 clauses) | 120k work, 5 graines | Uniforme : 2607.0 | 2607.0 (36.2 tunnels PX/essai, 27.4 ms) | 0 |
+| `cvrp-large-100` ($N=100, Q=150$) | 0.35 s, 5 graines | Sans SWAP* : 15310.0 | 15311.4 (-0.009 %, min 15308) | 0 |
+| `maxsat-60` (60 vars, 260 clauses) | 120k work, 5 graines | Uniforme : 2607.0 | 2607.0 (36.2 tunnels PX/essai, 26.9 ms) | 0 |
 | `qap-20` (QAPLIB $N=20$) | 800k work, 5 graines | Tabou Taillard $O(1)$ + PR | **min 177930**, moy. 178174.0 en 5.2 ms | 0 |
 
 ## Contrôles mémoire, concurrence, intégrité et export CodinGame
@@ -138,7 +138,7 @@ Toutes les sorties sont vérifiées indépendamment par `benchmarks/v4/new_apps_
 - **3 suites CTest (`tests/test.cpp`, `tests/audit_test.cpp` Rounds 1+2, `tests/multitu_a.cpp`+`multitu_b.cpp`)** : **MAX-SAT** (séparation de domaine invariante à l’ordre, rejet propre des débordements `int64_t` sans UB, Neumaier haute dynamique, PX BFS tické), **Cœur** (`has_best_` à `INT64_MAX`/`INT64_MIN`, rejet compile-time de tout hook `Workspace` non-`const`, récupération sur saturation d’initialisation, garde `Budget::slice()`, durabilité sur exceptions `Engine` & `IslandEngine`), **TSP** (oracle combinatoire graphe-union $G_u$ sur 300 paires, fuzzing métamorphique rotations/inversions/réétiquetages, ticks GPX2, garde `last_arm_valid` sur coupure budget), **CVRP** (vérification directe du cache Top-3 et des listes chaînées de production via `improve_observed`, test de mutation validé, `Split` Double-Double 106 bits à ratio $10^{14}$), **LinkageTree/GOMEA** (repli élite FI déceptif, alphabet $K \ge 2$, validation bornes, rollback sur exception), **L-SHADE** (LPSR bit-pour-bit invariant au découpage de budgets), **BRKGA-IPR** (0 décodage redondant), **QAP** (oracle matrice complète Taillard $O(1)$ asymétrique + diagonales non nulles), **Multi-TU & `alloc_tracker`** (édition de liens 2 TU, `std::get_new_handler()` sur `nothrow`).
 - **Sanitizers** : AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`) et ThreadSanitizer (`-fsanitize=thread`) — 3/3 suites CTest passées (0 fuite, 0 UB, 0 data race), journal horodaté par `headers_digest` dans `benchmarks/v4/sanitizers.txt`.
 - **Intégrité du rapport & CI** : `python3 -O benchmarks/v4/report.py --check` et suite de mutations `tests/test_report_integrity.py` (7 falsifications rejetées par `ValueError`) + workflow GitHub Actions `.github/workflows/ci.yml`.
-- **Export autonome CodinGame** : [codingame/travelling_salesman.cpp](../codingame/travelling_salesman.cpp) et copie figée [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**99,508 octets**, soit 492 octets de marge sous la limite CodinGame de 100 000 octets ; compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic ; longueur **130239.822** sur `final-1-uniform-300` en **4.8027 s**).
+- **Export autonome CodinGame** : [codingame/travelling_salesman.cpp](../codingame/travelling_salesman.cpp) et copie figée [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**98,652 octets**, soit 1,348 octets de marge sous la limite CodinGame de 100 000 octets ; compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic ; longueur **130239.822** sur `final-1-uniform-300` en **4.8027 s**).
 
 ## Reproduire la campagne V4
 

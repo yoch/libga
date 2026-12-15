@@ -18,20 +18,22 @@ struct CvrpConfig {
     int neighbours = 20;
     bool swap_star = true;
     double mutation = 0.25;
+    bool penalty_search = true; // Vidal HGS adaptive capacity-penalty exploration + repair
 };
 
 // Hybrid Genetic Search CVRP adapter (Vidal / Prins giant-tour paradigm):
 // - Giant-tour permutation of customers 1..n (genome length n)
-// - Exact O(n) monotonic-queue Split decoding into minimum-cost capacity-feasible routes (int64 loads)
+// - Exact O(n) monotonic-queue Split decoding (106-bit Dekker Double-Double, int64 loads)
 // - Selective Route Exchange (SREX, Nagata & Bräysy 2009) alternating with Giant-Tour OX
 // - O(1)-splice doubly-linked routes for Intra-route (2-opt, relocate) + Inter-route (relocate, swap,
-//   and Vidal SWAP* with O(n)-memory Top-3 insertion cache) local search
+//   Vidal SWAP* with O(n)-memory Top-3 insertion cache, and 2-opt* / route-merge) + adaptive capacity-penalty repair
 // Zero heap allocations inside run().
 class Cvrp {
     struct Neighbor { int node; double dist; };
     int n_; // number of customers (nodes 1..n_; node 0 is depot)
     int k_;
     int capacity_;
+    double base_penalty_ = 1.0;
     CvrpConfig config_;
     std::vector<double> xs_, ys_, angles_;
     std::vector<int> demands_;
@@ -60,12 +62,13 @@ public:
         std::vector<int> srex_nodes, srex_start, srex_len, srex_ord;
         std::vector<double> srex_angle;
         // Scratch & distance buffers
-        std::vector<int> temp, order;
+        std::vector<int> temp, order, aux_a, aux_b;
         std::vector<std::uint32_t> seen;
         std::vector<std::array<int, 2>> edge_adj;
         int num_routes = 0;
         std::uint32_t stamp = 1;
-        std::uint64_t split_calls = 0, local_moves = 0, swap_star_moves = 0;
+        double penalty_cap = 0.0;
+        std::uint64_t split_calls = 0, local_moves = 0, swap_star_moves = 0, two_opt_star_moves = 0, penalty_repairs = 0;
 
         explicit Workspace(int n) :
             pref_q(n + 1, 0), pref_d(n + 2, 0.0), pref_d_lo(n + 2, 0.0),
@@ -79,7 +82,7 @@ public:
             top3_cost(n + 1), top3_a(n + 1), top3_b(n + 1), ins_stamp(n + 1, 0),
             srex_nodes(std::max(1, n), 0), srex_start(n + 1, 0), srex_len(n + 1, 0),
             srex_ord(n + 1, 0), srex_angle(n + 1, 0.0),
-            temp(n + 1, 0), order(n, 0), seen(n + 1, 0),
+            temp(n + 1, 0), order(n, 0), aux_a(n + 1, 0), aux_b(n + 1, 0), seen(n + 1, 0),
             edge_adj(n + 1, {-1, -1}) {}
     };
 
@@ -175,6 +178,9 @@ public:
                 for (int q = 0; q < k_; ++q) near_[std::size_t(u) * k_ + q] = {cand[q + 1], row[cand[q + 1]]};
             }
         }
+        double sum_dep = 0.0, sum_dem = 0.0;
+        for (int u = 1; u <= n_; ++u) { sum_dep += dist_[u]; sum_dem += double(demands_[u]); }
+        base_penalty_ = (sum_dem > 0.0 && sum_dep > 0.0) ? std::max(1e-6, (sum_dep / sum_dem)) : 1.0;
     }
 
     Workspace make_workspace() const { return Workspace(std::max(1, n_)); }
@@ -484,7 +490,7 @@ public:
         }
     }
 
-    enum class MoveKind { intra_2opt, intra_relocate, inter_relocate, inter_swap_star };
+    enum class MoveKind { intra_2opt, intra_relocate, inter_relocate, inter_swap_star, inter_two_opt_star };
 
     // Production Top-3 cache lookup helper for inserting `u` into `rv \ {v}` (strict O(1)).
     static void lookup_top3_excluding(Workspace const& ws, int rv, int v,
@@ -503,11 +509,14 @@ public:
     }
 
     // Production local search with zero-cost compile-time move observer (for direct SWAP* & linked-list qualification).
+    // Phase 1 runs strictly feasible intra/inter search (2-opt, relocate, SWAP* Top-3, 2-opt* / route-merge).
+    // Phase 2 (when config_.penalty_search) explores temporary capacity-penalized neighborhoods + repair (Vidal HGS).
     template<class MoveObserver>
     void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
                           MoveObserver&& on_move) const {
         if (n_ < 2) return;
         const double initial_cost = decode_routes(ga::readonly(x), ws);
+        double best_feasible_cost = initial_cost;
 
         // Initialize O(1)-splice doubly-linked routes from decoded flat arrays.
         for (int r = 0; r < ws.num_routes; ++r) {
@@ -545,6 +554,26 @@ public:
             ws.node_route[u] = r;
         };
 
+        auto write_route = [&](int r, int const* nodes, int len) noexcept {
+            ws.r_len[r] = len;
+            std::int64_t ld = 0;
+            if (len <= 0) {
+                ws.r_head[r] = ws.r_tail[r] = 0;
+                ws.r_load[r] = 0;
+                return;
+            }
+            ws.r_head[r] = nodes[0];
+            ws.r_tail[r] = nodes[len - 1];
+            for (int t = 0; t < len; ++t) {
+                const int w = nodes[t];
+                ws.r_prev[w] = (t == 0) ? 0 : nodes[t - 1];
+                ws.r_next[w] = (t + 1 == len) ? 0 : nodes[t + 1];
+                ws.node_route[w] = r;
+                ld += demands_[w];
+            }
+            ws.r_load[r] = ld;
+        };
+
         // Compute top-3 cheapest insertion edges of customer `u` into route `r` (O(|r|), cached per u).
         auto compute_top3 = [&](int u, int r, std::uint32_t ustamp) noexcept -> bool {
             if (ws.ins_stamp[r] == ustamp) return true;
@@ -579,212 +608,311 @@ public:
             return true;
         };
 
+        const std::int64_t Q = std::int64_t(capacity_);
+        auto excess = [Q](std::int64_t ld) noexcept -> std::int64_t { return ld > Q ? (ld - Q) : 0; };
+        auto total_excess = [&]() noexcept -> std::int64_t {
+            std::int64_t s = 0;
+            for (int r = 0; r < ws.num_routes; ++r) if (ws.r_len[r] > 0) s += excess(ws.r_load[r]);
+            return s;
+        };
+
+        auto commit_best_from_routes = [&]() noexcept {
+            int active_r = 0;
+            for (int r = 0; r < ws.num_routes; ++r) {
+                const int l = ws.r_len[r];
+                if (l <= 0) continue;
+                double dx_sum = 0.0, dy_sum = 0.0;
+                for (int cur = ws.r_head[r]; cur != 0; cur = ws.r_next[cur]) {
+                    dx_sum += (xs_[cur] - xs_[0]) / double(l);
+                    dy_sum += (ys_[cur] - ys_[0]) / double(l);
+                }
+                ws.r_angle[r] = std::atan2(dy_sum, dx_sum);
+                ws.r_order[active_r++] = r;
+            }
+            std::sort(ws.r_order.begin(), ws.r_order.begin() + active_r, [&](int ra, int rb) {
+                return ws.r_angle[ra] == ws.r_angle[rb] ? ra < rb : ws.r_angle[ra] < ws.r_angle[rb];
+            });
+            int pos = 0;
+            for (int k = 0; k < active_r; ++k) {
+                const int r = ws.r_order[k];
+                for (int cur = ws.r_head[r]; cur != 0; cur = ws.r_next[cur]) ws.temp[pos++] = cur;
+            }
+            assert(pos == n_);
+            const double new_cost = split_cost({ws.temp.data(), std::size_t(n_)}, ws, false);
+            if (new_cost < best_feasible_cost - 1e-12 || (best_feasible_cost == initial_cost && new_cost <= initial_cost)) {
+                std::copy(ws.temp.begin(), ws.temp.begin() + n_, x.begin());
+                best_feasible_cost = new_cost;
+            }
+        };
+
         for (int i = 0; i < n_; ++i) ws.order[i] = i + 1;
 
-        bool improved = true;
-        int passes = 0;
-        while (improved && passes < 12 && !budget.stopped()) {
-            improved = false;
-            ++passes;
-            rng.shuffle(ws.order.data(), std::size_t(n_));
+        auto run_search = [&](int max_passes, double omega, std::int64_t cap_slack, bool observe) -> bool {
+            const bool allow_infeas = (omega > 0.0);
+            const std::int64_t max_load = Q + (allow_infeas ? cap_slack : 0);
+            auto pen_gain = [&](std::int64_t old_lu, std::int64_t old_lv, std::int64_t new_lu, std::int64_t new_lv) noexcept -> double {
+                if (!allow_infeas) return 0.0;
+                return omega * double((excess(old_lu) + excess(old_lv)) - (excess(new_lu) + excess(new_lv)));
+            };
 
-            // 1. Intra-route 2-opt & intra-route 1-node relocation on compact ws.temp slice (O(|r|) per route).
-            for (int r = 0; r < ws.num_routes && !budget.stopped(); ++r) {
-                const int len = ws.r_len[r];
-                if (len < 2) continue;
-                int p_fill = 0;
-                for (int cur = ws.r_head[r]; cur != 0; cur = ws.r_next[cur]) ws.temp[p_fill++] = cur;
-                assert(p_fill == len);
-                bool r_imp = true, r_mod = false;
-                while (r_imp && !budget.stopped()) {
-                    r_imp = false;
-                    for (int i = 0; i < len - 1 && !r_imp; ++i) {
-                        const int prev_i = (i == 0) ? 0 : ws.temp[i - 1];
-                        const int ui = ws.temp[i];
-                        const double d_pi_ui = distance_at(prev_i, ui);
-                        for (int j = i + 1; j < len; ++j) {
-                            if (!budget.tick()) {
-                                if (r_mod) {
-                                    ws.r_head[r] = ws.temp[0]; ws.r_tail[r] = ws.temp[len - 1];
-                                    for (int t = 0; t < len; ++t) {
-                                        ws.r_prev[ws.temp[t]] = (t == 0) ? 0 : ws.temp[t - 1];
-                                        ws.r_next[ws.temp[t]] = (t + 1 == len) ? 0 : ws.temp[t + 1];
-                                    }
+            bool any_move = false;
+            bool improved = true;
+            int passes = 0;
+            while (improved && passes < max_passes && !budget.stopped()) {
+                improved = false;
+                ++passes;
+                rng.shuffle(ws.order.data(), std::size_t(n_));
+
+                // 1. Intra-route 2-opt & intra-route 1-node relocation on compact ws.temp slice.
+                for (int r = 0; r < ws.num_routes && !budget.stopped(); ++r) {
+                    const int len = ws.r_len[r];
+                    if (len < 2) continue;
+                    int p_fill = 0;
+                    for (int cur = ws.r_head[r]; cur != 0; cur = ws.r_next[cur]) ws.temp[p_fill++] = cur;
+                    assert(p_fill == len);
+                    bool r_imp = true, r_mod = false;
+                    while (r_imp && !budget.stopped()) {
+                        r_imp = false;
+                        for (int i = 0; i < len - 1 && !r_imp; ++i) {
+                            const int prev_i = (i == 0) ? 0 : ws.temp[i - 1];
+                            const int ui = ws.temp[i];
+                            const double d_pi_ui = distance_at(prev_i, ui);
+                            for (int j = i + 1; j < len; ++j) {
+                                if (!budget.tick()) {
+                                    if (r_mod) write_route(r, ws.temp.data(), len);
+                                    return any_move;
                                 }
-                                goto finish_cvrp;
+                                const int uj = ws.temp[j];
+                                const int next_j = (j + 1 == len) ? 0 : ws.temp[j + 1];
+                                const double delta = distance_at(prev_i, uj) + distance_at(ui, next_j)
+                                                   - d_pi_ui - distance_at(uj, next_j);
+                                if (delta < -1e-10) {
+                                    std::reverse(ws.temp.begin() + i, ws.temp.begin() + j + 1);
+                                    ++ws.local_moves;
+                                    r_imp = r_mod = improved = any_move = true;
+                                    break;
+                                }
                             }
-                            const int uj = ws.temp[j];
-                            const int next_j = (j + 1 == len) ? 0 : ws.temp[j + 1];
-                            const double delta = distance_at(prev_i, uj) + distance_at(ui, next_j)
-                                               - d_pi_ui - distance_at(uj, next_j);
-                            if (delta < -1e-10) {
-                                std::reverse(ws.temp.begin() + i, ws.temp.begin() + j + 1);
-                                ++ws.local_moves;
-                                r_imp = r_mod = improved = true;
-                                break;
+                        }
+                        for (int i = 0; i < len && !r_imp && len >= 3; ++i) {
+                            const int prev_i = (i == 0) ? 0 : ws.temp[i - 1];
+                            const int u = ws.temp[i];
+                            const int next_i = (i + 1 == len) ? 0 : ws.temp[i + 1];
+                            const double rem_gain = distance_at(prev_i, u) + distance_at(u, next_i) - distance_at(prev_i, next_i);
+                            for (int j = 0; j <= len; ++j) {
+                                if (j == i || j == i + 1) continue;
+                                if (!budget.tick()) {
+                                    if (r_mod) write_route(r, ws.temp.data(), len);
+                                    return any_move;
+                                }
+                                const int a = (j == 0) ? 0 : ws.temp[j - 1];
+                                const int b = (j == len) ? 0 : ws.temp[j];
+                                const double ins_cost = distance_at(a, u) + distance_at(u, b) - distance_at(a, b);
+                                if (rem_gain - ins_cost > 1e-10) {
+                                    if (i < j) {
+                                        for (int p = i; p < j - 1; ++p) ws.temp[p] = ws.temp[p + 1];
+                                        ws.temp[j - 1] = u;
+                                    } else {
+                                        for (int p = i; p > j; --p) ws.temp[p] = ws.temp[p - 1];
+                                        ws.temp[j] = u;
+                                    }
+                                    ++ws.local_moves;
+                                    r_imp = r_mod = improved = any_move = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                    for (int i = 0; i < len && !r_imp && len >= 3; ++i) {
-                        const int prev_i = (i == 0) ? 0 : ws.temp[i - 1];
-                        const int u = ws.temp[i];
-                        const int next_i = (i + 1 == len) ? 0 : ws.temp[i + 1];
-                        const double rem_gain = distance_at(prev_i, u) + distance_at(u, next_i) - distance_at(prev_i, next_i);
-                        for (int j = 0; j <= len; ++j) {
-                            if (j == i || j == i + 1) continue;
-                            if (!budget.tick()) {
-                                if (r_mod) {
-                                    ws.r_head[r] = ws.temp[0]; ws.r_tail[r] = ws.temp[len - 1];
-                                    for (int t = 0; t < len; ++t) {
-                                        ws.r_prev[ws.temp[t]] = (t == 0) ? 0 : ws.temp[t - 1];
-                                        ws.r_next[ws.temp[t]] = (t + 1 == len) ? 0 : ws.temp[t + 1];
+                    if (r_mod) write_route(r, ws.temp.data(), len);
+                }
+
+                // 2. Inter-route Relocate(1,0), Vidal SWAP* (Top-3 cache), and 2-opt* / route-merge
+                for (int idx = 0; idx < n_ && !budget.stopped(); ++idx) {
+                    const int u = ws.order[idx];
+                    const int ru = ws.node_route[u];
+                    if (ru < 0 || ws.r_len[ru] <= 0) continue;
+
+                    const int u_prev = ws.r_prev[u], u_next = ws.r_next[u];
+                    const double u_rem_saving = distance_at(u_prev, u) + distance_at(u, u_next) - distance_at(u_prev, u_next);
+                    const std::uint32_t u_stamp = next_ins_stamp(ws);
+
+                    std::int64_t load_up = 0;
+                    for (int w = ws.r_head[ru]; w != 0; w = ws.r_next[w]) {
+                        load_up += demands_[w];
+                        if (w == u) break;
+                    }
+                    const std::int64_t load_us = ws.r_load[ru] - load_up;
+
+                    const Neighbor* nbs = near_.data() + std::size_t(u) * k_;
+                    bool moved = false;
+                    for (int q = 0; q < k_ && !moved; ++q) {
+                        const int v = nbs[q].node;
+                        const int rv = ws.node_route[v];
+                        if (rv < 0 || rv == ru) continue;
+                        if (!budget.tick()) return any_move;
+                        const int v_prev = ws.r_prev[v], v_next = ws.r_next[v];
+                        const std::int64_t old_lu = ws.r_load[ru], old_lv = ws.r_load[rv];
+
+                        // 2a. Inter-route Relocate(1,0): O(1) splice of u into rv before or after v
+                        {
+                            const std::int64_t n_lu = old_lu - demands_[u];
+                            const std::int64_t n_lv = old_lv + demands_[u];
+                            if (n_lv <= max_load) {
+                                const double ins_before = distance_at(v_prev, u) + distance_at(u, v) - distance_at(v_prev, v);
+                                const double ins_after = distance_at(v, u) + distance_at(u, v_next) - distance_at(v, v_next);
+                                const bool put_before = (ins_before <= ins_after);
+                                const double best_ins = put_before ? ins_before : ins_after;
+                                const double gain_rel = (u_rem_saving - best_ins) + pen_gain(old_lu, old_lv, n_lu, n_lv);
+                                if (gain_rel > 1e-10) {
+                                    if (observe) on_move(MoveKind::inter_relocate, false, gain_rel, u, v, ru, rv, ws);
+                                    unlink_node(u);
+                                    insert_after(rv, put_before ? v_prev : v, u);
+                                    if (observe) on_move(MoveKind::inter_relocate, true, gain_rel, u, v, ru, rv, ws);
+                                    ++ws.local_moves;
+                                    moved = improved = any_move = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // 2b. Inter-route SWAP* (Vidal 2022) with O(1) Top-3 insertion cache for u in rv
+                        {
+                            const std::int64_t n_lu = old_lu - demands_[u] + demands_[v];
+                            const std::int64_t n_lv = old_lv - demands_[v] + demands_[u];
+                            if (n_lu <= max_load && n_lv <= max_load) {
+                                const double v_rem_saving = distance_at(v_prev, v) + distance_at(v, v_next) - distance_at(v_prev, v_next);
+                                double best_ins_v_in_ru = distance_at(u_prev, v) + distance_at(v, u_next) - distance_at(u_prev, u_next);
+                                int best_after_v = u_prev;
+                                double best_ins_u_in_rv = distance_at(v_prev, u) + distance_at(u, v_next) - distance_at(v_prev, v_next);
+                                int best_after_u = v_prev;
+
+                                if (config_.swap_star) {
+                                    if (!compute_top3(u, rv, u_stamp)) return any_move;
+                                    lookup_top3_excluding(ws, rv, v, best_ins_u_in_rv, best_after_u);
+                                    int a = 0, b = ws.r_head[ru];
+                                    while (true) {
+                                        if (a != u && b != u) {
+                                            if (!budget.tick()) return any_move;
+                                            const double c_ins = distance_at(a, v) + distance_at(v, b) - distance_at(a, b);
+                                            if (c_ins < best_ins_v_in_ru) { best_ins_v_in_ru = c_ins; best_after_v = a; }
+                                        }
+                                        if (b == 0) break;
+                                        a = b;
+                                        b = ws.r_next[b];
                                     }
                                 }
-                                goto finish_cvrp;
+
+                                const double net_gain = (u_rem_saving + v_rem_saving) - (best_ins_v_in_ru + best_ins_u_in_rv)
+                                                      + pen_gain(old_lu, old_lv, n_lu, n_lv);
+                                if (net_gain > 1e-10) {
+                                    const bool non_inplace = (best_after_v != u_prev || best_after_u != v_prev);
+                                    if (observe) on_move(MoveKind::inter_swap_star, false, net_gain, u, v, ru, rv, ws);
+                                    unlink_node(u);
+                                    unlink_node(v);
+                                    insert_after(ru, best_after_v, v);
+                                    insert_after(rv, best_after_u, u);
+                                    if (observe) on_move(MoveKind::inter_swap_star, true, net_gain, u, v, ru, rv, ws);
+                                    if (non_inplace) ++ws.swap_star_moves;
+                                    ++ws.local_moves;
+                                    moved = improved = any_move = true;
+                                    break;
+                                }
                             }
-                            const int a = (j == 0) ? 0 : ws.temp[j - 1];
-                            const int b = (j == len) ? 0 : ws.temp[j];
-                            const double ins_cost = distance_at(a, u) + distance_at(u, b) - distance_at(a, b);
-                            if (rem_gain - ins_cost > 1e-10) {
-                                if (i < j) {
-                                    for (int p = i; p < j - 1; ++p) ws.temp[p] = ws.temp[p + 1];
-                                    ws.temp[j - 1] = u;
+                        }
+
+                        // 2c. Inter-route 2-opt* (direct suffix exchange & inverted cross / route-merge)
+                        {
+                            std::int64_t load_vp = 0;
+                            for (int w = ws.r_head[rv]; w != 0; w = ws.r_next[w]) {
+                                load_vp += demands_[w];
+                                if (w == v) break;
+                            }
+                            const std::int64_t load_vs = old_lv - load_vp;
+                            const double rem_edges = distance_at(u, u_next) + distance_at(v, v_next);
+
+                            int best_type = 0;
+                            double best_2os = 1e-10;
+                            if (u_next != 0 || v_next != 0) {
+                                const std::int64_t n_lu = load_up + load_vs;
+                                const std::int64_t n_lv = load_vp + load_us;
+                                if (n_lu <= max_load && n_lv <= max_load) {
+                                    const double g = rem_edges - (distance_at(u, v_next) + distance_at(v, u_next))
+                                                   + pen_gain(old_lu, old_lv, n_lu, n_lv);
+                                    if (g > best_2os) { best_2os = g; best_type = 1; }
+                                }
+                            }
+                            {
+                                const std::int64_t n_lu = load_up + load_vp;
+                                const std::int64_t n_lv = load_us + load_vs;
+                                if (n_lu <= max_load && n_lv <= max_load) {
+                                    const double g = rem_edges - (distance_at(u, v) + distance_at(u_next, v_next))
+                                                   + pen_gain(old_lu, old_lv, n_lu, n_lv);
+                                    if (g > best_2os) { best_2os = g; best_type = 2; }
+                                }
+                            }
+                            if (best_type != 0) {
+                                if (observe) on_move(MoveKind::inter_two_opt_star, false, best_2os, u, v, ru, rv, ws);
+                                int na = 0, nb = 0;
+                                if (best_type == 1) {
+                                    for (int w = ws.r_head[ru]; w != 0; w = ws.r_next[w]) { ws.aux_a[na++] = w; if (w == u) break; }
+                                    for (int w = v_next; w != 0; w = ws.r_next[w]) ws.aux_a[na++] = w;
+                                    for (int w = ws.r_head[rv]; w != 0; w = ws.r_next[w]) { ws.aux_b[nb++] = w; if (w == v) break; }
+                                    for (int w = u_next; w != 0; w = ws.r_next[w]) ws.aux_b[nb++] = w;
                                 } else {
-                                    for (int p = i; p > j; --p) ws.temp[p] = ws.temp[p - 1];
-                                    ws.temp[j] = u;
+                                    for (int w = ws.r_head[ru]; w != 0; w = ws.r_next[w]) { ws.aux_a[na++] = w; if (w == u) break; }
+                                    for (int w = v; w != 0; w = ws.r_prev[w]) ws.aux_a[na++] = w;
+                                    for (int w = ws.r_tail[ru]; w != 0 && w != u; w = ws.r_prev[w]) ws.aux_b[nb++] = w;
+                                    for (int w = v_next; w != 0; w = ws.r_next[w]) ws.aux_b[nb++] = w;
                                 }
+                                write_route(ru, ws.aux_a.data(), na);
+                                write_route(rv, ws.aux_b.data(), nb);
+                                if (observe) on_move(MoveKind::inter_two_opt_star, true, best_2os, u, v, ru, rv, ws);
+                                ++ws.two_opt_star_moves;
                                 ++ws.local_moves;
-                                r_imp = r_mod = improved = true;
+                                moved = improved = any_move = true;
                                 break;
                             }
                         }
                     }
                 }
-                if (r_mod) {
-                    ws.r_head[r] = ws.temp[0];
-                    ws.r_tail[r] = ws.temp[len - 1];
-                    for (int t = 0; t < len; ++t) {
-                        const int u = ws.temp[t];
-                        ws.r_prev[u] = (t == 0) ? 0 : ws.temp[t - 1];
-                        ws.r_next[u] = (t + 1 == len) ? 0 : ws.temp[t + 1];
+            }
+            return any_move;
+        };
+
+        // Phase 1: Strictly feasible local search (directly observable by audit_r2_cvrp)
+        run_search(12, 0.0, 0, true);
+        commit_best_from_routes();
+
+        // Phase 2: Vidal HGS-style adaptive capacity-penalty exploration + repair (guarantees feasibility & monotonicity)
+        if (config_.penalty_search && !budget.stopped() && ws.num_routes >= 2 && capacity_ > 1) {
+            if (ws.penalty_cap <= 0.0) ws.penalty_cap = base_penalty_;
+            const std::int64_t slack = std::max<std::int64_t>(1, Q / 3);
+            const bool moved_pen = run_search(3, ws.penalty_cap, slack, false);
+            if (moved_pen && !budget.stopped()) {
+                std::int64_t exc = total_excess();
+                if (exc > 0) {
+                    const double mults[4] = {2.5, 8.0, 25.0, 100.0};
+                    for (double m : mults) {
+                        if (exc == 0 || budget.stopped()) break;
+                        run_search(3, ws.penalty_cap * m, slack, false);
+                        exc = total_excess();
                     }
+                    if (exc == 0) {
+                        ++ws.penalty_repairs;
+                        ws.penalty_cap = std::min(25.0 * base_penalty_, ws.penalty_cap * 1.15);
+                    } else {
+                        ws.penalty_cap = std::min(25.0 * base_penalty_, ws.penalty_cap * 1.35);
+                    }
+                } else {
+                    ws.penalty_cap = std::max(0.15 * base_penalty_, ws.penalty_cap * 0.88);
                 }
-            }
-
-            // 2. O(1)-splice Inter-route Relocate(1,0), Swap(1,1) & Vidal SWAP* with Top-3 insertion cache
-            for (int idx = 0; idx < n_ && !budget.stopped(); ++idx) {
-                const int u = ws.order[idx];
-                const int ru = ws.node_route[u];
-                if (ru < 0 || ws.r_len[ru] <= 0) continue;
-
-                const int u_prev = ws.r_prev[u], u_next = ws.r_next[u];
-                const double u_rem_saving = distance_at(u_prev, u) + distance_at(u, u_next) - distance_at(u_prev, u_next);
-                const std::uint32_t u_stamp = next_ins_stamp(ws);
-
-                const Neighbor* nbs = near_.data() + std::size_t(u) * k_;
-                bool moved = false;
-                for (int q = 0; q < k_ && !moved; ++q) {
-                    const int v = nbs[q].node;
-                    const int rv = ws.node_route[v];
-                    if (rv < 0 || rv == ru) continue;
-                    if (!budget.tick()) goto finish_cvrp;
-                    const int v_prev = ws.r_prev[v], v_next = ws.r_next[v];
-
-                    // 2a. Inter-route Relocate(1,0): O(1) splice of u into rv before or after v
-                    if (ws.r_load[rv] + std::int64_t(demands_[u]) <= std::int64_t(capacity_)) {
-                        const double ins_before = distance_at(v_prev, u) + distance_at(u, v) - distance_at(v_prev, v);
-                        const double ins_after = distance_at(v, u) + distance_at(u, v_next) - distance_at(v, v_next);
-                        const bool put_before = (ins_before <= ins_after);
-                        const double best_ins = put_before ? ins_before : ins_after;
-                        const double gain_rel = u_rem_saving - best_ins;
-                        if (gain_rel > 1e-10) {
-                            on_move(MoveKind::inter_relocate, false, gain_rel, u, v, ru, rv, ws);
-                            unlink_node(u);
-                            insert_after(rv, put_before ? v_prev : v, u);
-                            on_move(MoveKind::inter_relocate, true, gain_rel, u, v, ru, rv, ws);
-                            ++ws.local_moves;
-                            moved = improved = true;
-                            break;
-                        }
-                    }
-
-                    // 2b. Inter-route SWAP* (Vidal 2022) with O(1) Top-3 insertion cache for u in rv
-                    if (ws.r_load[ru] - std::int64_t(demands_[u]) + std::int64_t(demands_[v]) <= std::int64_t(capacity_) &&
-                        ws.r_load[rv] - std::int64_t(demands_[v]) + std::int64_t(demands_[u]) <= std::int64_t(capacity_)) {
-                        const double v_rem_saving = distance_at(v_prev, v) + distance_at(v, v_next) - distance_at(v_prev, v_next);
-                        double best_ins_v_in_ru = distance_at(u_prev, v) + distance_at(v, u_next) - distance_at(u_prev, u_next);
-                        int best_after_v = u_prev;
-                        double best_ins_u_in_rv = distance_at(v_prev, u) + distance_at(u, v_next) - distance_at(v_prev, v_next);
-                        int best_after_u = v_prev;
-
-                        if (config_.swap_star) {
-                            // O(1) amortized lookup of best insertion of u into rv \ {v} via Top-3 cache!
-                            if (!compute_top3(u, rv, u_stamp)) goto finish_cvrp;
-                            lookup_top3_excluding(ws, rv, v, best_ins_u_in_rv, best_after_u);
-                            // Exact scan of best insertion of v into ru \ {u} along linked list
-                            int a = 0, b = ws.r_head[ru];
-                            while (true) {
-                                if (a != u && b != u) {
-                                    if (!budget.tick()) goto finish_cvrp;
-                                    const double c_ins = distance_at(a, v) + distance_at(v, b) - distance_at(a, b);
-                                    if (c_ins < best_ins_v_in_ru) { best_ins_v_in_ru = c_ins; best_after_v = a; }
-                                }
-                                if (b == 0) break;
-                                a = b;
-                                b = ws.r_next[b];
-                            }
-                        }
-
-                        const double net_gain = (u_rem_saving + v_rem_saving) - (best_ins_v_in_ru + best_ins_u_in_rv);
-                        if (net_gain > 1e-10) {
-                            const bool non_inplace = (best_after_v != u_prev || best_after_u != v_prev);
-                            on_move(MoveKind::inter_swap_star, false, net_gain, u, v, ru, rv, ws);
-                            unlink_node(u);
-                            unlink_node(v);
-                            insert_after(ru, best_after_v, v);
-                            insert_after(rv, best_after_u, u);
-                            on_move(MoveKind::inter_swap_star, true, net_gain, u, v, ru, rv, ws);
-                            if (non_inplace) ++ws.swap_star_moves;
-                            ++ws.local_moves;
-                            moved = improved = true;
-                            break;
-                        }
-                    }
+                if (exc == 0 && !budget.stopped()) {
+                    run_search(4, 0.0, 0, true);
                 }
+                commit_best_from_routes();
             }
         }
-
-finish_cvrp:
-        // Sort active routes by centroid angle and write back into giant tour x; exact Split guarantees monotonicity.
-        int active_r = 0;
-        for (int r = 0; r < ws.num_routes; ++r) {
-            const int l = ws.r_len[r];
-            if (l <= 0) continue;
-            double dx_sum = 0.0, dy_sum = 0.0;
-            for (int cur = ws.r_head[r]; cur != 0; cur = ws.r_next[cur]) {
-                dx_sum += (xs_[cur] - xs_[0]) / double(l);
-                dy_sum += (ys_[cur] - ys_[0]) / double(l);
-            }
-            ws.r_angle[r] = std::atan2(dy_sum, dx_sum);
-            ws.r_order[active_r++] = r;
-        }
-        std::sort(ws.r_order.begin(), ws.r_order.begin() + active_r, [&](int ra, int rb) {
-            return ws.r_angle[ra] == ws.r_angle[rb] ? ra < rb : ws.r_angle[ra] < ws.r_angle[rb];
-        });
-        int pos = 0;
-        for (int k = 0; k < active_r; ++k) {
-            const int r = ws.r_order[k];
-            for (int cur = ws.r_head[r]; cur != 0; cur = ws.r_next[cur]) ws.temp[pos++] = cur;
-        }
-        assert(pos == n_);
-        const double new_cost = split_cost({ws.temp.data(), std::size_t(n_)}, ws, false);
-        // Guard against floating-point edge-case non-monotonicity on extreme coordinate scales.
-        if (new_cost <= initial_cost) {
-            std::copy(ws.temp.begin(), ws.temp.begin() + n_, x.begin());
-            cost = new_cost;
-        } else {
-            cost = initial_cost;
-        }
+        cost = best_feasible_cost;
     }
 
     // Intra-route (2-opt, relocate) + O(1)-splice Inter-route (relocate, swap, SWAP* with Top-3 cache),

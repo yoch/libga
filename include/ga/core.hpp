@@ -461,42 +461,44 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
     Genes individual(std::size_t i) noexcept { return {population_.data() + i * n_, n_}; }
     ConstGenes individual(std::size_t i) const noexcept { return {population_.data() + i * n_, n_}; }
 
+    const Problem& cp() const noexcept { return problem_; }
+    detail::PlainRef<Problem> pp() noexcept { return problem_; }
     void call_initialize(Genes x, std::size_t ordinal) {
-        if constexpr (detail::HasInitWs<Problem>::value) static_cast<const Problem&>(problem_).initialize(x, workspace_, rng_, ordinal);
-        else static_cast<detail::PlainRef<Problem>>(problem_).initialize(x, rng_, ordinal);
+        if constexpr (detail::HasInitWs<Problem>::value) cp().initialize(x, workspace_, rng_, ordinal);
+        else pp().initialize(x, rng_, ordinal);
     }
     Score call_evaluate(ConstGenes x) {
-        if constexpr (detail::HasEvalWs<Problem>::value) return static_cast<const Problem&>(problem_).evaluate(x, workspace_);
-        else return static_cast<detail::PlainRef<Problem>>(problem_).evaluate(x);
+        if constexpr (detail::HasEvalWs<Problem>::value) return cp().evaluate(x, workspace_);
+        else return pp().evaluate(x);
     }
     bool call_valid(ConstGenes x) {
-        if constexpr (detail::HasValidWs<Problem>::value) return static_cast<bool>(static_cast<const Problem&>(problem_).valid(x, workspace_));
-        else if constexpr (detail::HasValidPlain<Problem>::value) return static_cast<bool>(static_cast<detail::PlainRef<Problem>>(problem_).valid(x));
+        if constexpr (detail::HasValidWs<Problem>::value) return static_cast<bool>(cp().valid(x, workspace_));
+        else if constexpr (detail::HasValidPlain<Problem>::value) return static_cast<bool>(pp().valid(x));
         else { (void)x; return true; }
     }
     void call_variation(ConstGenes a, Score const& fa, ConstGenes b, Score const& fb, Genes out, Budget& budget) {
 #ifndef GA_CODINGAME
         if constexpr (detail::HasRecombineScoredWs<Problem>::value) {
-            static_cast<const Problem&>(problem_).recombine(a, fa, b, fb, out, workspace_, rng_, budget);
+            cp().recombine(a, fa, b, fb, out, workspace_, rng_, budget);
             return;
         }
 #endif
         (void)fa; (void)fb;
         if constexpr (detail::HasRecombineWs<Problem>::value) {
-            static_cast<const Problem&>(problem_).recombine(a, b, out, workspace_, rng_, budget);
+            cp().recombine(a, b, out, workspace_, rng_, budget);
         } else if constexpr (detail::HasRecombinePlain<Problem>::value) {
-            static_cast<detail::PlainRef<Problem>>(problem_).recombine(a, b, out, rng_, budget);
+            pp().recombine(a, b, out, rng_, budget);
         } else {
-            if constexpr (detail::HasCrossWs<Problem>::value) static_cast<const Problem&>(problem_).crossover(a, b, out, workspace_, rng_, budget);
-            else static_cast<detail::PlainRef<Problem>>(problem_).crossover(a, b, out, rng_, budget);
-            if constexpr (detail::HasMutateWs<Problem>::value) static_cast<const Problem&>(problem_).mutate(out, workspace_, rng_);
-            else static_cast<detail::PlainRef<Problem>>(problem_).mutate(out, rng_);
+            if constexpr (detail::HasCrossWs<Problem>::value) cp().crossover(a, b, out, workspace_, rng_, budget);
+            else pp().crossover(a, b, out, rng_, budget);
+            if constexpr (detail::HasMutateWs<Problem>::value) cp().mutate(out, workspace_, rng_);
+            else pp().mutate(out, rng_);
         }
     }
     double distance(ConstGenes a, ConstGenes b) {
         double d;
-        if constexpr (detail::HasDistanceWs<Problem>::value) d = static_cast<const Problem&>(problem_).distance(a, b, workspace_);
-        else if constexpr (detail::HasDistancePlain<Problem>::value) d = static_cast<detail::PlainRef<Problem>>(problem_).distance(a, b);
+        if constexpr (detail::HasDistanceWs<Problem>::value) d = cp().distance(a, b, workspace_);
+        else if constexpr (detail::HasDistancePlain<Problem>::value) d = pp().distance(a, b);
         else {
             std::size_t diff = 0;
             for (std::size_t i = 0; i < n_; ++i) diff += (a[i] != b[i]);
@@ -506,17 +508,17 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
         return d;
     }
     bool same_genome(ConstGenes a, ConstGenes b) {
-        if constexpr (detail::HasSameWs<Problem>::value) return static_cast<bool>(static_cast<const Problem&>(problem_).same(a, b, workspace_));
-        else if constexpr (detail::HasSamePlain<Problem>::value) return static_cast<bool>(static_cast<detail::PlainRef<Problem>>(problem_).same(a, b));
+        if constexpr (detail::HasSameWs<Problem>::value) return static_cast<bool>(cp().same(a, b, workspace_));
+        else if constexpr (detail::HasSamePlain<Problem>::value) return static_cast<bool>(pp().same(a, b));
         else if constexpr (HasDistance<Problem>::value) return distance(a, b) == 0.0;
         else return std::equal(a.begin(), a.end(), b.begin());
     }
     std::uint64_t compute_hash(ConstGenes x) {
         if constexpr (detail::HasHashWs<Problem>::value) {
-            const std::uint64_t h = static_cast<std::uint64_t>(static_cast<const Problem&>(problem_).hash(x, workspace_));
+            const std::uint64_t h = static_cast<std::uint64_t>(cp().hash(x, workspace_));
             return h ? h : 1;
         } else if constexpr (detail::HasHashPlain<Problem>::value) {
-            const std::uint64_t h = static_cast<std::uint64_t>(static_cast<detail::PlainRef<Problem>>(problem_).hash(x));
+            const std::uint64_t h = static_cast<std::uint64_t>(pp().hash(x));
             return h ? h : 1;
         } else {
             (void)x;
@@ -591,19 +593,13 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
         if (!budget.stopped()) {
             bool modified = true;
             if constexpr (detail::HasImproveWs<Problem>::value) {
-                using Ret = decltype(static_cast<const Problem&>(problem_).improve(x, score, workspace_, rng_, budget));
-                if constexpr (std::is_same<Ret, bool>::value) {
-                    modified = static_cast<const Problem&>(problem_).improve(x, score, workspace_, rng_, budget);
-                } else {
-                    static_cast<const Problem&>(problem_).improve(x, score, workspace_, rng_, budget);
-                }
+                using Ret = decltype(cp().improve(x, score, workspace_, rng_, budget));
+                if constexpr (std::is_same<Ret, bool>::value) modified = cp().improve(x, score, workspace_, rng_, budget);
+                else cp().improve(x, score, workspace_, rng_, budget);
             } else if constexpr (detail::HasImprovePlain<Problem>::value) {
-                using Ret = decltype(static_cast<detail::PlainRef<Problem>>(problem_).improve(x, score, rng_, budget));
-                if constexpr (std::is_same<Ret, bool>::value) {
-                    modified = static_cast<detail::PlainRef<Problem>>(problem_).improve(x, score, rng_, budget);
-                } else {
-                    static_cast<detail::PlainRef<Problem>>(problem_).improve(x, score, rng_, budget);
-                }
+                using Ret = decltype(pp().improve(x, score, rng_, budget));
+                if constexpr (std::is_same<Ret, bool>::value) modified = pp().improve(x, score, rng_, budget);
+                else pp().improve(x, score, rng_, budget);
             } else {
                 modified = false;
             }
@@ -880,7 +876,7 @@ public:
                 const Score score = polish({child_.data(), n_}, budget);
                 if constexpr (detail::HasFeedbackWs<Problem>::value) {
                     const Score ref_score = better(b_score, parent_score) ? b_score : parent_score;
-                    static_cast<const Problem&>(problem_).on_polished(workspace_, ref_score, score);
+                    cp().on_polished(workspace_, ref_score, score);
                 }
                 ++stats.children;
                 const ConstGenes cv{child_.data(), n_};

@@ -1,7 +1,7 @@
 {
   "binary_sha256": "5e435f4dfbcf577cc1b8acb9e768431fbf0396b3f9c1dce726bda96a2c78b213",
-  "standalone_sha256": "3d23ec7151e94de38f6fb5e9fbac80fe681575b2190c51096e2b32c794bd38ff",
-  "cpp_tests": "Test project build\n    Start 1: correctness\n1/3 Test #1: correctness ......................   Passed    2.76 sec\n    Start 2: audit\n2/3 Test #2: audit ............................   Passed    0.10 sec\n    Start 3: multitu\n3/3 Test #3: multitu ..........................   Passed    0.00 sec\n\n100% tests passed out of 3\n\nTotal Test time (real) =   2.87 sec\n",
+  "standalone_sha256": "cbf63d22305367012c7bbbfd8a08d94380edb96ee2ce6dc751e41ede2d9bbeff",
+  "cpp_tests": "Test project build\n    Start 1: correctness\n1/3 Test #1: correctness ......................   Passed    2.70 sec\n    Start 2: audit\n2/3 Test #2: audit ............................   Passed    0.12 sec\n    Start 3: multitu\n3/3 Test #3: multitu ..........................   Passed    0.00 sec\n\n100% tests passed out of 3\n\nTotal Test time (real) =   2.83 sec\n",
   "fixed_work": {
     "repeats": 10,
     "seed": 611,
@@ -87,7 +87,7 @@
   ],
   "cvrp_check": {
     "customers": 50,
-    "cost": 6658,
+    "cost": 6616,
     "routes": 9,
     "deterministic": true,
     "loop_allocations": 0
