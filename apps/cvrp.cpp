@@ -1,0 +1,103 @@
+#include "problems/cvrp.hpp"
+#define GA_ALLOC_TRACKER_IMPLEMENTATION
+#include "ga/alloc_tracker.hpp"
+#include <iomanip>
+#include <iostream>
+#include <string>
+
+// Input:
+//   n capacity
+//   depot_x depot_y
+//   x_1 y_1 demand_1
+//   ...
+//   x_n y_n demand_n
+// Output:
+//   best_cost num_routes
+//   0 c_{r,1} ... c_{r,k} 0   (one line per decoded route)
+int main(int argc, char** argv) {
+    const auto start = ga::Budget::Clock::now();
+    std::ios::sync_with_stdio(false); std::cin.tie(nullptr);
+    try {
+        double seconds = 2.0;
+        std::uint64_t work = 0, seed = 1;
+        bool fixed = false, integer = false, json = false;
+        ga::Config config;
+        config.population = 32;
+        config.diversity = true;
+        config.crowding = false;
+        config.tournament = 2;
+        config.stagnation = 300;
+        problems::CvrpConfig cvrp_cfg;
+
+        auto parse_u64 = [](std::string const& s) {
+            if (s.empty() || s[0] < '0' || s[0] > '9') throw std::invalid_argument("expected unsigned integer: " + s);
+            std::size_t pos = 0;
+            const auto v = std::stoull(s, &pos);
+            if (pos != s.size()) throw std::invalid_argument("expected unsigned integer: " + s);
+            return v;
+        };
+        auto parse_double = [](std::string const& s) {
+            if (s.empty()) throw std::invalid_argument("expected number");
+            std::size_t pos = 0;
+            const double v = std::stod(s, &pos);
+            if (pos != s.size()) throw std::invalid_argument("expected number: " + s);
+            return v;
+        };
+
+        for (int i = 1; i < argc; ++i) {
+            std::string key = argv[i];
+            auto val = [&]() {
+                if (++i == argc) throw std::invalid_argument("missing option value");
+                return std::string(argv[i]);
+            };
+            if (key == "--seconds") seconds = parse_double(val());
+            else if (key == "--work") { work = parse_u64(val()); fixed = true; }
+            else if (key == "--seed") seed = parse_u64(val());
+            else if (key == "--population") config.population = std::size_t(parse_u64(val()));
+            else if (key == "--no-swap-star") cvrp_cfg.swap_star = false;
+            else if (key == "--integer") integer = true;
+            else if (key == "--json") json = true;
+            else throw std::invalid_argument("unknown option: " + key);
+        }
+
+        int n, capacity;
+        double dx, dy;
+        if (!(std::cin >> n >> capacity >> dx >> dy) || n < 1 || n > 3000 || capacity < 1)
+            throw std::invalid_argument("expected: n capacity depot_x depot_y");
+        std::vector<problems::CvrpCustomer> customers(n);
+        for (auto& c : customers) {
+            if (!(std::cin >> c.x >> c.y >> c.demand))
+                throw std::invalid_argument("invalid customer entry");
+        }
+
+        ga::Budget budget = fixed ? ga::Budget(work) : ga::Budget(start, seconds);
+        problems::Cvrp problem(dx, dy, customers, capacity, integer, cvrp_cfg);
+        ga::Engine<problems::Cvrp> engine(problem, seed, config);
+        const auto alloc_before = ga::alloc::current();
+        engine.run(budget);
+        const auto loop_allocs = ga::alloc::current() - alloc_before;
+
+        auto ws = problem.make_workspace();
+        const double total_cost = problem.decode_routes(engine.best(), ws);
+        std::cout << std::setprecision(12) << total_cost << ' ' << ws.num_routes << '\n';
+        for (int r = 0; r < ws.num_routes; ++r) {
+            std::cout << 0 << ' ';
+            const int s = ws.r_start[r], l = ws.r_len[r];
+            for (int p = 0; p < l; ++p) std::cout << ws.route_nodes[s + p] << ' ';
+            std::cout << 0 << '\n';
+        }
+        if (json) {
+            const double elapsed = std::chrono::duration<double>(ga::Budget::Clock::now() - start).count();
+            const auto& ews = engine.workspace();
+            std::cerr << std::setprecision(17) << "{\"cost\":" << total_cost
+                      << ",\"routes\":" << ws.num_routes << ",\"elapsed\":" << elapsed
+                      << ",\"work\":" << budget.work << ",\"children\":" << engine.stats.children
+                      << ",\"duplicates\":" << engine.stats.duplicates
+                      << ",\"local_moves\":" << ews.local_moves << ",\"swap_star_moves\":" << ews.swap_star_moves
+                      << ",\"loop_allocations\":" << loop_allocs << "}\n";
+        }
+    } catch (std::exception const& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

@@ -1,0 +1,54 @@
+[
+  {
+    "name": "X-n101-k25",
+    "customers": 100,
+    "capacity": 206,
+    "ref_routes": 26,
+    "optimum": 27591,
+    "edge_weight_type": "EUC_2D",
+    "vrp_sha256": "38ba943084fc5ef2e7e681bfad2c926ec93c5870dbe2d180cc02b08f748113cb",
+    "sol_sha256": "fe64a62947aa1c8379bb5a119ccdb774bb963ec50d13e5e00bee878d067e4f1c",
+    "vrp_source": "https://vrp.galgos.inf.puc-rio.br/index.php/en/download/instance/158",
+    "sol_source": "https://vrp.galgos.inf.puc-rio.br/index.php/en/download/bks/158",
+    "objective": "EUC_2D rounded integer distance (floor(d+0.5)), unconstrained fleet size (CVRPLIB Set X, Uchoa et al. 2017)"
+  },
+  {
+    "name": "X-n106-k14",
+    "customers": 105,
+    "capacity": 600,
+    "ref_routes": 14,
+    "optimum": 26362,
+    "edge_weight_type": "EUC_2D",
+    "vrp_sha256": "4f45bbc4757f5b1f050c4af504a4f8ecccc52be553a75f375f8083fca7819bdd",
+    "sol_sha256": "178b85db350dd82186951983ae3edf8e9a8ca8f57741f0d44c2998682249b3e5",
+    "vrp_source": "https://vrp.galgos.inf.puc-rio.br/index.php/en/download/instance/159",
+    "sol_source": "https://vrp.galgos.inf.puc-rio.br/index.php/en/download/bks/159",
+    "objective": "EUC_2D rounded integer distance (floor(d+0.5)), unconstrained fleet size (CVRPLIB Set X, Uchoa et al. 2017)"
+  },
+  {
+    "name": "X-n115-k10",
+    "customers": 114,
+    "capacity": 169,
+    "ref_routes": 10,
+    "optimum": 12747,
+    "edge_weight_type": "EUC_2D",
+    "vrp_sha256": "cba9bc7ad48a1b6f7005690b37a55c37bf37866eec77c6dbac3202ab812b3f07",
+    "sol_sha256": "936462819c5556ad6cab5b2fd99adf244300222dedf866a57a034d3b6295059a",
+    "vrp_source": "https://vrp.galgos.inf.puc-rio.br/index.php/en/download/instance/161",
+    "sol_source": "https://vrp.galgos.inf.puc-rio.br/index.php/en/download/bks/161",
+    "objective": "EUC_2D rounded integer distance (floor(d+0.5)), unconstrained fleet size (CVRPLIB Set X, Uchoa et al. 2017)"
+  },
+  {
+    "name": "X-n125-k30",
+    "customers": 124,
+    "capacity": 188,
+    "ref_routes": 30,
+    "optimum": 55539,
+    "edge_weight_type": "EUC_2D",
+    "vrp_sha256": "c69509c717ea1b20cb3a5ec9698baf62776a11d30d92036046ac33c9d37f51d6",
+    "sol_sha256": "bc1e31fd7156be59668c6eadf2318dc10a5335c9cd090bc6b30047d232840191",
+    "vrp_source": "https://vrp.galgos.inf.puc-rio.br/index.php/en/download/instance/163",
+    "sol_source": "https://vrp.galgos.inf.puc-rio.br/index.php/en/download/bks/163",
+    "objective": "EUC_2D rounded integer distance (floor(d+0.5)), unconstrained fleet size (CVRPLIB Set X, Uchoa et al. 2017)"
+  }
+]

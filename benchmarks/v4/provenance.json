@@ -1,0 +1,22 @@
+{
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "compiler": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+  "v3_tsp_sha256": "d6ad3d0c122d95c8ddbfa3e0fc68d9c0ed5d6abf07a93413af5cb23fe42af73f",
+  "v4_r0_tsp_sha256": "d6835bfa1bf6a6f07c8115d992ffe86495f0ae26f67b6880945b186883623349",
+  "v4_tsp_sha256": "5e435f4dfbcf577cc1b8acb9e768431fbf0396b3f9c1dce726bda96a2c78b213",
+  "v4_standalone_sha256": "23d4541207aee6412db295df4f56da234882d910599170830ec6dfa010fadc27",
+  "headers_digest": "c52c53f3640f8b1381771b589aa793b09c63482d5c3a810dc66d777fa414edec",
+  "headers_sha256": {
+    "include/ga/alloc_tracker.hpp": "36316a9b6e3027995f03db84c1927894d2e0f0d4cf4ef166c51c64f548ec36bb",
+    "include/ga/core.hpp": "36abc4ec24ea42dd07004b27e5a498e43beaba9d53227de25ef1f996b6384886",
+    "include/ga/linkage.hpp": "2ae59f06d3d706da3d56431db68e0ba4e324a14c0cf164694b73a89b28070536",
+    "include/ga/real.hpp": "da55961b97143aa397a6e2c93a2ba4b5e21c3f90f87fd6124c5d79cf73a3e62f",
+    "include/problems/assignment.hpp": "312a58e6b207b7c9ca10a910d3beed3709f18ea55eca737d211434e708ab7023",
+    "include/problems/cvrp.hpp": "c26acdad1750e23a9bb1ceb0f448ebc74b7ef54212454f6348a6c068b4d16d7f",
+    "include/problems/historical_tsp.hpp": "510fe1987690f6ad4001e12f62db45118127d78cfb11ba64e0c555d9561826a2",
+    "include/problems/maxsat.hpp": "a048c5f05ad80e78ae10e04847a2da3389898bd61d35287c99e6cb12ad9088b9",
+    "include/problems/qap.hpp": "fb75e45bf19822aff304df65d2fae668539317703272c4d5469cf7a0a4d99b2d",
+    "include/problems/tsp.hpp": "6fc98a7ab0bcdd98f0019a69f617d6982246c88b90748b9b928aea2fafb43977"
+  }
+}
