@@ -77,7 +77,43 @@ int main(int argc, char** argv) {
         }
 
         ga::Budget budget = fixed ? ga::Budget(work) : ga::Budget(start, seconds);
-        problems::RankingCalibration problem(std::size_t(F), queries, top_k, lo, hi);
+        const problems::RankingCalibration problem(std::size_t(F), queries, top_k, lo, hi);
+
+        // Zero-allocation wrapper counting every real evaluate_ndcg() invocation directly at the objective boundary.
+        struct CountingRanking {
+            const problems::RankingCalibration& inner;
+            mutable std::uint64_t real_evals = 0;
+            mutable problems::RankingCalibration::Scratch scratch;
+
+            struct Workspace {
+                problems::RankingCalibration::Scratch scratch;
+                std::vector<double> weights;
+                std::uint64_t real_evals = 0;
+                Workspace(problems::RankingCalibration::Scratch sc, std::size_t f)
+                    : scratch(std::move(sc)), weights(f, 0.0) {}
+            };
+
+            explicit CountingRanking(const problems::RankingCalibration& r)
+                : inner(r), scratch(r.make_scratch()) {}
+
+            Workspace make_workspace() const { return Workspace(inner.make_scratch(), inner.size()); }
+            std::size_t size() const noexcept { return inner.size(); }
+            double lower(std::size_t d) const noexcept { return inner.lower(d); }
+            double upper(std::size_t d) const noexcept { return inner.upper(d); }
+
+            double evaluate(ga::View<const double> w) const {
+                ++real_evals;
+                return inner.evaluate_ndcg(w, scratch);
+            }
+
+            double decode(ga::View<const double> keys, Workspace& ws) const {
+                inner.decode_weights(keys, {ws.weights.data(), ws.weights.size()});
+                ++ws.real_evals;
+                return inner.evaluate_ndcg({ws.weights.data(), ws.weights.size()}, ws.scratch);
+            }
+        };
+
+        CountingRanking counted(problem);
         std::vector<double> best_w(F, 1.0);
         double best_ndcg = 0.0;
         std::uint64_t evaluations = 0, surrogate_queries = 0, loop_allocs = 0;
@@ -85,59 +121,59 @@ int main(int argc, char** argv) {
         if (solver == "lshade") {
             ga::real::LShadeConfig lcfg;
             lcfg.init_pop = std::min<std::size_t>(64, std::max<std::size_t>(18, 4 * std::size_t(F)));
-            ga::real::LShade<problems::RankingCalibration, ga::Objective::maximize> opt(problem, seed, lcfg);
+            ga::real::LShade<CountingRanking, ga::Objective::maximize> opt(counted, seed, lcfg);
             const auto alloc_before = ga::alloc::current();
             opt.run(budget);
             loop_allocs = ga::alloc::current() - alloc_before;
             ga::copy(opt.best(), {best_w.data(), best_w.size()});
             best_ndcg = opt.best_score();
-            evaluations = opt.evaluations;
+            evaluations = counted.real_evals;
         } else if (solver == "sepcma") {
             ga::real::SepCmaConfig ccfg;
             ccfg.lambda = std::max<std::size_t>(12, 2 * std::size_t(F));
-            ga::real::SepCmaEs<problems::RankingCalibration, ga::Objective::maximize> opt(problem, seed, ccfg);
+            ga::real::SepCmaEs<CountingRanking, ga::Objective::maximize> opt(counted, seed, ccfg);
             const auto alloc_before = ga::alloc::current();
             opt.run(budget);
             loop_allocs = ga::alloc::current() - alloc_before;
             ga::copy(opt.best(), {best_w.data(), best_w.size()});
             best_ndcg = opt.best_score();
-            evaluations = opt.evaluations;
+            evaluations = counted.real_evals;
         } else if (solver == "bo") {
-            ga::surrogate::BayesOpt<problems::RankingCalibration, ga::Objective::maximize> opt(problem, seed);
+            ga::surrogate::BayesOpt<CountingRanking, ga::Objective::maximize> opt(counted, seed);
             const auto alloc_before = ga::alloc::current();
             opt.run(budget);
             loop_allocs = ga::alloc::current() - alloc_before;
             ga::copy(opt.best(), {best_w.data(), best_w.size()});
             best_ndcg = opt.best_score();
-            evaluations = opt.evaluations;
+            evaluations = counted.real_evals;
             surrogate_queries = opt.surrogate_queries;
         } else if (solver == "sa-lshade") {
             ga::surrogate::SurrogateLShadeConfig scfg;
             scfg.base.init_pop = std::min<std::size_t>(36, std::max<std::size_t>(14, 2 * std::size_t(F)));
             scfg.pre_candidates = 5;
-            ga::surrogate::SurrogateLShade<problems::RankingCalibration, ga::Objective::maximize> opt(problem, seed, scfg);
+            ga::surrogate::SurrogateLShade<CountingRanking, ga::Objective::maximize> opt(counted, seed, scfg);
             const auto alloc_before = ga::alloc::current();
             opt.run(budget);
             loop_allocs = ga::alloc::current() - alloc_before;
             ga::copy(opt.best(), {best_w.data(), best_w.size()});
             best_ndcg = opt.best_score();
-            evaluations = opt.evaluations;
+            evaluations = counted.real_evals;
             surrogate_queries = opt.surrogate_queries;
         } else if (solver == "sa-sepcma") {
             ga::surrogate::SurrogateSepCmaConfig scfg;
             scfg.base.lambda = std::max<std::size_t>(10, std::size_t(F));
             scfg.oversample_factor = 4;
-            ga::surrogate::SurrogateSepCmaEs<problems::RankingCalibration, ga::Objective::maximize> opt(problem, seed, scfg);
+            ga::surrogate::SurrogateSepCmaEs<CountingRanking, ga::Objective::maximize> opt(counted, seed, scfg);
             const auto alloc_before = ga::alloc::current();
             opt.run(budget);
             loop_allocs = ga::alloc::current() - alloc_before;
             ga::copy(opt.best(), {best_w.data(), best_w.size()});
             best_ndcg = opt.best_score();
-            evaluations = opt.evaluations;
+            evaluations = counted.real_evals;
             surrogate_queries = opt.surrogate_queries;
         } else if (solver == "brkga") {
-            using Brkga = ga::real::BrkgaProblem<problems::RankingCalibration, ga::Objective::maximize>;
-            Brkga brkga(problem);
+            using Brkga = ga::real::BrkgaProblem<CountingRanking, ga::Objective::maximize>;
+            Brkga brkga(counted);
             ga::Config gcfg;
             gcfg.population = std::max<std::size_t>(24, 3 * std::size_t(F));
             gcfg.diversity = true;
@@ -148,7 +184,7 @@ int main(int argc, char** argv) {
             loop_allocs = ga::alloc::current() - alloc_before;
             problem.decode_weights(engine.best(), {best_w.data(), best_w.size()});
             best_ndcg = engine.best_score();
-            evaluations = engine.stats.children + engine.population_size();
+            evaluations = engine.workspace().decoder_ws.real_evals;
         } else {
             throw std::invalid_argument("unknown ranking solver: " + solver);
         }

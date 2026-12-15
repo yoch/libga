@@ -124,7 +124,7 @@ private:
         if (a == b) return 0.0;
         const double dx = points_[a].x - points_[b].x, dy = points_[a].y - points_[b].y;
         const double m = std::max(std::abs(dx), std::abs(dy));
-        const double d = (m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+        const double d = (m > 1e-150 && m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
         return integer_distances_ ? std::floor(d + 0.5) : d;
     }
     const double* row_or_null(int u) const noexcept {
@@ -653,8 +653,9 @@ private:
     }
 
 #ifndef GA_CODINGAME
-    // Exact 2D uniform spatial grid k-NN builder in O(N * k) expected time and O(N) memory.
-    // Handles degenerate collinear/coincident point sets and large coordinate spans without int-cast overflow.
+    // Exact 2D uniform spatial grid k-NN builder: O(N * k) expected on well-spaced 2D point sets and O(N) auxiliary grid
+    // memory (worst-case quadratic on degenerate/coincident point sets; candidate storage is O(N * k)).
+    // Handles degenerate collinear/coincident point sets and extreme coordinate spans without int-cast overflow or cell underflow.
     void build_sparse_grid_candidates() {
         double min_x = points_[0].x, max_x = points_[0].x;
         double min_y = points_[0].y, max_y = points_[0].y;
@@ -664,8 +665,8 @@ private:
         }
         const double span_x = max_x - min_x, span_y = max_y - min_y;
         const int G = std::min(256, std::max(4, int(std::sqrt(double(n_) / 4.0))));
-        const bool has_x = (span_x > 0.0);
-        const bool has_y = (span_y > 0.0);
+        const bool has_x = (span_x > 0.0) && ((span_x / double(G)) > 0.0);
+        const bool has_y = (span_y > 0.0) && ((span_y / double(G)) > 0.0);
         const int Gx = has_x ? G : 1;
         const int Gy = has_y ? G : 1;
         const double cell_w = has_x ? (span_x / double(Gx)) : 1.0;

@@ -18,10 +18,11 @@ struct GcpConfig {
     double mutation = 0.05;
 };
 
-// Graph Coloring Problem (GCP, DIMACS .col format: minimize monochromatic conflicting edges for K colors):
+// Graph Coloring Problem (GCP, simple undirected graphs, DIMACS .col format: minimize monochromatic conflicting edges for K colors):
+// - Self-loops (u == v) are rejected explicitly (uncolorable); duplicate/reversed undirected edges are deduplicated.
 // - Galinier & Hao (1999) Hybrid Evolutionary Algorithm (HEA):
 //   * Greedy Partition Crossover (GPX) alternating maximum-cardinality color classes from Parent A and B
-//   * O(1)-delta incremental TabuCol maintaining adj_col[v * K + c] (neighbor counts per color)
+//   * Incremental TabuCol with O(1) per-pair delta lookup (`adj_col[v * K + c]`), O(N*K) move scan, O(deg(v)) move update
 //   * O(n + k) color-partition canonicalization, canonical-invariant hash() and same() breaking K! symmetry
 // Zero heap allocations inside run(); const-safe with Workspace for concurrent multi-thread sharing.
 class Gcp {
@@ -52,9 +53,11 @@ private:
     Workspace default_ws_;
 
     static int validate_n(int n, int k, GcpConfig const& cfg) {
-        if (n < 1 || n > 10000 || k < 2 || k > 1000 || cfg.tabu_steps < 0 || cfg.tabu_base_tenure < 0 ||
+        if (n < 1 || n > 10000 || k < 2 || k > 1000 ||
+            cfg.tabu_steps < 0 || cfg.tabu_steps > 10000000 ||
+            cfg.tabu_base_tenure < 0 || cfg.tabu_base_tenure > 1000000 ||
             !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
-            throw std::invalid_argument("GCP requires n in 1..10000, num_colors in 2..1000 and valid config");
+            throw std::invalid_argument("GCP requires n in 1..10000, num_colors in 2..1000 and bounded valid config");
         return n;
     }
 
@@ -73,7 +76,7 @@ public:
         std::vector<std::vector<int>> tmp(n_);
         for (auto const& [u, v] : edges) {
             if (u < 0 || u >= n_ || v < 0 || v >= n_) throw std::invalid_argument("GCP edge vertex out of range");
-            if (u == v) continue; // Simple graph: ignore self-loops
+            if (u == v) throw std::invalid_argument("GCP self-loop edge (u == v) is invalid for simple graph coloring");
             tmp[u].push_back(v);
             tmp[v].push_back(u);
         }

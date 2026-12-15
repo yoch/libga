@@ -26,11 +26,16 @@ struct VrptwConfig {
     double mutation = 0.25;
 };
 
-// Capacitated Vehicle Routing Problem with Hard Time Windows (VRPTW, Solomon format):
+// Capacitated Vehicle Routing Problem with Time Windows (VRPTW, Solomon format):
+// - Model contract: hard vehicle capacity (`load <= capacity`) + penalized time-warp
+//   (`dist + tw_penalty * tw`); Split DP is exact over all 2^(n-1) capacity-feasible partitions
+//   for this penalized objective (a finite tw_penalty does not forbid infeasible-TW partitions when
+//   cheaper than splitting; feasibility is reported explicitly).
 // - Associative O(1) Time-Warp Segment Monoid (Vidal et al., Operations Research 2013) with 64-bit loads
 //   and separate depot_start / depot_end (exact even when depot.service > 0 and depot.ready > 0).
+// - Bounded numeric domain (|coords|, |ready|, |due|, service, penalties <= 1e100) guaranteeing finite
+//   distances, monoid states, and penalized tour costs without overflow.
 // - True O(1) inter-route Relocate(1,0), Swap(1,1) and 2-opt* via per-route cached prefix/suffix monoid tables.
-// - Exact Time-Window Split DP decoding giant tours into capacity- and TW-feasible routes.
 // - Genuine Selective Route Exchange (SREX by angular sector) alternating with OX + directed-arc route-set distance.
 // Zero heap allocations inside run(); const-safe with Workspace for concurrent multi-thread sharing.
 class Vrptw {
@@ -82,15 +87,19 @@ public:
 private:
     Workspace default_ws_;
 
+    static constexpr double MAX_DOMAIN_VAL = 1.0e100;
+
     static int validate_args(std::size_t sz, int capacity, VrptwNode const& depot, VrptwConfig const& cfg) {
         if (sz < 1 || sz > 2000 || capacity < 1 ||
             !std::isfinite(depot.x) || !std::isfinite(depot.y) ||
+            std::abs(depot.x) > MAX_DOMAIN_VAL || std::abs(depot.y) > MAX_DOMAIN_VAL ||
             !std::isfinite(depot.ready) || !std::isfinite(depot.due) || !std::isfinite(depot.service) ||
-            depot.due < depot.ready || depot.service < 0.0 ||
-            !std::isfinite(cfg.tw_penalty) || cfg.tw_penalty < 0.0 ||
-            !std::isfinite(cfg.cap_penalty) || cfg.cap_penalty < 0.0 ||
+            std::abs(depot.ready) > MAX_DOMAIN_VAL || std::abs(depot.due) > MAX_DOMAIN_VAL ||
+            depot.due < depot.ready || depot.service < 0.0 || depot.service > MAX_DOMAIN_VAL ||
+            !std::isfinite(cfg.tw_penalty) || cfg.tw_penalty < 0.0 || cfg.tw_penalty > MAX_DOMAIN_VAL ||
+            !std::isfinite(cfg.cap_penalty) || cfg.cap_penalty < 0.0 || cfg.cap_penalty > MAX_DOMAIN_VAL ||
             !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
-            throw std::invalid_argument("invalid VRPTW depot, dimensions or configuration");
+            throw std::invalid_argument("invalid VRPTW depot, dimensions, numeric domain or configuration");
         return int(sz);
     }
 
@@ -140,10 +149,13 @@ public:
         nodes_[0].demand = 0;
         for (int i = 0; i < n_; ++i) {
             const auto& c = customers[i];
-            if (!std::isfinite(c.x) || !std::isfinite(c.y) || c.demand < 0 || c.demand > capacity_ ||
+            if (!std::isfinite(c.x) || !std::isfinite(c.y) ||
+                std::abs(c.x) > MAX_DOMAIN_VAL || std::abs(c.y) > MAX_DOMAIN_VAL ||
+                c.demand < 0 || c.demand > capacity_ ||
                 !std::isfinite(c.ready) || !std::isfinite(c.due) || !std::isfinite(c.service) ||
-                c.due < c.ready || c.service < 0.0)
-                throw std::invalid_argument("invalid VRPTW customer attributes");
+                std::abs(c.ready) > MAX_DOMAIN_VAL || std::abs(c.due) > MAX_DOMAIN_VAL ||
+                c.due < c.ready || c.service < 0.0 || c.service > MAX_DOMAIN_VAL)
+                throw std::invalid_argument("invalid VRPTW customer attributes or numeric domain");
             nodes_[i + 1] = c;
         }
         const int V = n_ + 1;
@@ -246,11 +258,14 @@ public:
     }
     bool valid(ga::ConstGenes x) { return valid(x, default_ws_); }
 
+    // Exact penalized Split DP over all 2^(n-1) capacity-feasible partitions of giant tour x.
+    // Hard vehicle capacity (`load <= capacity_`) is the sole exact monotonic pruning bound.
     double split_cost(ga::ConstGenes x, Workspace& ws, bool record_pred = false) const noexcept {
         ++ws.split_calls;
         const Segment dep_s = singleton(0);
         const Segment dep_e = depot_end();
         std::fill(ws.dp_v.begin(), ws.dp_v.end(), std::numeric_limits<double>::infinity());
+        if (record_pred) std::fill(ws.dp_pred.begin(), ws.dp_pred.end(), -1);
         ws.dp_v[0] = 0.0;
         for (int j = 0; j < n_; ++j) {
             const double base = ws.dp_v[j];
@@ -258,25 +273,32 @@ public:
             Segment cur = dep_s;
             for (int i = j + 1; i <= n_; ++i) {
                 const int u = x[i - 1];
-                if (cur.load + std::int64_t(nodes_[u].demand) > std::int64_t(capacity_) && i > j + 1) break;
+                if (cur.load + std::int64_t(nodes_[u].demand) > std::int64_t(capacity_)) break;
                 cur = concat(cur, singleton(u));
                 const Segment closed = concat(cur, dep_e);
                 const double r_cost = route_penalized_cost(closed);
-                if (base + r_cost < ws.dp_v[i]) {
+                if (std::isfinite(r_cost) && base + r_cost < ws.dp_v[i]) {
                     ws.dp_v[i] = base + r_cost;
                     if (record_pred) ws.dp_pred[i] = j;
                 }
-                if (cur.tw > 1e-9 && i > j + 1) break;
             }
         }
         return ws.dp_v[n_];
     }
 
-    double decode_routes(ga::ConstGenes x, Workspace& ws) const noexcept {
+    double decode_routes(ga::ConstGenes x, Workspace& ws) const {
         const double cost = split_cost(x, ws, true);
+        if (!std::isfinite(cost)) {
+            ws.num_routes = 0;
+            throw std::domain_error("VRPTW Split produced non-finite cost");
+        }
         int r_cnt = 0, cur = n_;
         while (cur > 0) {
             const int prev = ws.dp_pred[cur];
+            if (prev < 0 || prev >= cur || r_cnt >= n_) {
+                ws.num_routes = 0;
+                throw std::domain_error("VRPTW Split failed to reconstruct valid route chain");
+            }
             ws.temp[r_cnt++] = prev;
             cur = prev;
         }
@@ -307,7 +329,7 @@ public:
     double evaluate(ga::ConstGenes x, Workspace& ws) const noexcept { return split_cost(x, ws, false); }
     double evaluate(ga::ConstGenes x) noexcept { return split_cost(x, default_ws_, false); }
 
-    std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const noexcept {
+    std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const {
         decode_routes(x, ws);
         std::uint64_t h = 0;
         for (int r = 0; r < ws.num_routes; ++r) {
@@ -323,10 +345,10 @@ public:
         }
         return h ? h : 1;
     }
-    std::uint64_t hash(ga::ConstGenes x) noexcept { return hash(x, default_ws_); }
+    std::uint64_t hash(ga::ConstGenes x) { return hash(x, default_ws_); }
 
     // Exact directed-arc route-set distance: distance(a, b) == 0 iff a and b decode to the exact same directed routes.
-    double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const noexcept {
+    double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const {
         if (n_ < 2) return 0.0;
         decode_routes(a, ws);
         for (int r = 0; r < ws.num_routes; ++r) {
@@ -387,8 +409,8 @@ public:
                 cur = dep_s;
                 for (int u = 1; u <= n_; ++u) if (ws.seen[u] != st) {
                     const double score = nodes_[u].due + 0.5 * distance_at(0, u);
-                    if (score < sc1) { sc2 = sc1; best2 = best1; sc1 = score; best1 = u; }
-                    else if (score < sc2) { sc2 = score; best2 = u; }
+                    if (best1 < 0 || score < sc1) { sc2 = sc1; best2 = best1; sc1 = score; best1 = u; }
+                    else if (best2 < 0 || score < sc2) { sc2 = score; best2 = u; }
                 }
             }
             const int pick = (best2 >= 0 && (ordinal % 2 == 1) && (rng.next() & 1)) ? best2 : best1;

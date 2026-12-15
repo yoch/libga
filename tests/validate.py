@@ -287,7 +287,7 @@ if True:
                         input=vrptw_in, capture_output=True, text=True, check=True)
     assert v1.stdout == v2.stdout
     vstats = json.loads(v1.stderr)
-    assert vstats['loop_allocations'] == 0 and vstats['time_warp'] == 0.0
+    assert vstats['loop_allocations'] == 0 and vstats['time_warp'] == 0.0 and vstats['feasible'] is True and vstats['capacity_excess'] == 0
     vout = [l.split() for l in v1.stdout.splitlines() if l.strip()]
     vdist_rep = float(vout[0][0]); vnr = int(vout[0][1]); vtw_rep = float(vout[0][2])
     assert vtw_rep == 0.0 and len(vout) - 1 == vnr
@@ -316,6 +316,14 @@ if True:
 assert (build / 'gcp').exists()
 if True:
     assert subprocess.run([str(build / 'gcp'), '--colors', '1'], input='p edge 3 1\ne 1 2\n', capture_output=True, text=True).returncode != 0
+    # A06 / Codex #3 negative CLI checks: self-loop, truncated edges, duplicate header, INT_MIN overflow
+    for bad_gcp in [
+        'p edge 1 1\ne 1 1\n',
+        'p edge 3 2\ne 1 2\n',
+        'p edge 3 1\np edge 3 1\ne 1 2\n',
+        'p edge 3 1\ne -2147483648 1\n',
+    ]:
+        assert subprocess.run([str(build / 'gcp'), '--colors', '2', '--work', '0'], input=bad_gcp, capture_output=True, text=True).returncode != 0
     edges_g = [(u, v) for u in range(1, 16) for v in range(u + 1, 16) if (u % 3) != (v % 3)]
     gcp_in = f"p edge 15 {len(edges_g)} 3\n" + "\n".join(f"e {u} {v}" for u, v in edges_g) + "\n"
     g1 = subprocess.run([str(build / 'gcp'), '--seed', '77', '--work', '10000', '--json'],
@@ -351,7 +359,7 @@ if True:
                             input=rk_in, capture_output=True, text=True, check=True)
         assert k1.stdout == k2.stdout
         kstats = json.loads(k1.stderr)
-        assert kstats['loop_allocations'] == 0 and kstats['ndcg'] >= 0.99
+        assert kstats['loop_allocations'] == 0 and kstats['evaluations'] == int(w_b) and kstats['ndcg'] >= 0.99
     result['ranking_check'] = {'solvers': ['lshade', 'sepcma', 'brkga', 'bo', 'sa-lshade', 'sa-sepcma'], 'deterministic': True, 'loop_allocations': 0}
 
 assert (build / 'surrogate').exists()

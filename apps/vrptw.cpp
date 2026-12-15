@@ -84,10 +84,14 @@ int main(int argc, char** argv) {
         if (!problem.valid(engine.best(), ws)) throw std::logic_error("invalid VRPTW giant tour");
         const double penalized_cost = problem.decode_routes(engine.best(), ws);
         double total_dist = 0.0, total_tw = 0.0;
+        std::int64_t total_cap_excess = 0;
         for (int r = 0; r < ws.num_routes; ++r) {
             total_dist += ws.r_seg[r].dist;
             total_tw += ws.r_seg[r].tw;
+            if (ws.r_seg[r].load > std::int64_t(problem.capacity()))
+                total_cap_excess += ws.r_seg[r].load - std::int64_t(problem.capacity());
         }
+        const bool feasible = (total_cap_excess == 0 && total_tw <= 1e-9);
 
         std::cout << std::setprecision(12) << total_dist << ' ' << ws.num_routes << ' ' << total_tw << '\n';
         for (int r = 0; r < ws.num_routes; ++r) {
@@ -102,6 +106,8 @@ int main(int argc, char** argv) {
             std::cerr << std::setprecision(17) << "{\"cost\":" << penalized_cost
                       << ",\"distance\":" << total_dist
                       << ",\"time_warp\":" << total_tw
+                      << ",\"capacity_excess\":" << total_cap_excess
+                      << ",\"feasible\":" << (feasible ? "true" : "false")
                       << ",\"routes\":" << ws.num_routes
                       << ",\"elapsed\":" << elapsed
                       << ",\"work\":" << budget.work

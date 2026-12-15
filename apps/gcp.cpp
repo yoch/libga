@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
         }
 
         int V = 0, E = 0, K = cli_colors;
-        bool dimacs = false;
+        bool header_seen = false, dimacs = false;
         std::vector<std::pair<int, int>> edges;
         std::string line;
         while (std::getline(std::cin, line)) {
@@ -86,6 +86,7 @@ int main(int argc, char** argv) {
             if (!(iss >> tok)) continue;
             if (tok == "c" || tok[0] == '#') continue;
             if (tok == "p") {
+                if (header_seen) throw std::invalid_argument("duplicate GCP header line");
                 std::string fmt, sV, sE, sK, extra;
                 if (!(iss >> fmt >> sV >> sE) || (fmt != "edge" && fmt != "col"))
                     throw std::invalid_argument("invalid DIMACS p line");
@@ -96,14 +97,18 @@ int main(int argc, char** argv) {
                     const int opt_k = parse_i32(sK);
                     if (cli_colors == 0) K = opt_k;
                 }
+                if (V < 1 || V > 10000 || E < 0 || E > 50000000) throw std::invalid_argument("invalid GCP header dimensions");
+                header_seen = true;
                 dimacs = true;
-                if (E < 0 || E > 50000000) throw std::invalid_argument("invalid edge count");
                 edges.reserve(std::size_t(E));
             } else if (tok == "e") {
+                if (!header_seen || !dimacs) throw std::invalid_argument("unexpected DIMACS e line before p header");
                 std::string su, sv, extra;
                 if (!(iss >> su >> sv) || (iss >> extra)) throw std::invalid_argument("invalid DIMACS e line");
-                edges.emplace_back(parse_i32(su) - 1, parse_i32(sv) - 1);
-            } else if (V == 0) {
+                const int u1 = parse_i32(su), v1 = parse_i32(sv);
+                if (u1 < 1 || u1 > V || v1 < 1 || v1 > V) throw std::invalid_argument("DIMACS edge endpoint out of 1..V range");
+                edges.emplace_back(u1 - 1, v1 - 1);
+            } else if (!header_seen) {
                 std::string sE, sK, extra;
                 V = parse_i32(tok);
                 if (!(iss >> sE)) throw std::invalid_argument("expected V E [K]");
@@ -113,17 +118,22 @@ int main(int argc, char** argv) {
                     const int opt_k = parse_i32(sK);
                     if (cli_colors == 0) K = opt_k;
                 }
-                if (E < 0 || E > 50000000) throw std::invalid_argument("invalid edge count");
+                if (V < 1 || V > 10000 || E < 0 || E > 50000000) throw std::invalid_argument("invalid GCP header dimensions");
+                header_seen = true;
                 edges.reserve(std::size_t(E));
             } else {
+                if (dimacs) throw std::invalid_argument("unexpected non-DIMACS edge line after p header");
                 std::string sv, extra;
                 const int u = parse_i32(tok);
                 if (!(iss >> sv) || (iss >> extra)) throw std::invalid_argument("invalid edge pair");
                 const int v = parse_i32(sv);
-                edges.emplace_back(dimacs ? (u - 1) : u, dimacs ? (v - 1) : v);
+                if (u < 0 || u >= V || v < 0 || v >= V) throw std::invalid_argument("edge endpoint out of 0..V-1 range");
+                edges.emplace_back(u, v);
             }
         }
-        if (V < 1 || K < 2) throw std::invalid_argument("GCP requires V >= 1 and K >= 2 (pass --colors K)");
+        if (!header_seen || V < 1 || K < 2) throw std::invalid_argument("GCP requires valid header with V >= 1 and K >= 2 (pass --colors K)");
+        if (edges.size() != std::size_t(E))
+            throw std::invalid_argument("GCP edge count mismatch: declared E != edges read");
 
         ga::Budget budget = fixed ? ga::Budget(work) : ga::Budget(start, seconds);
         problems::Gcp problem(V, K, edges, gcp_cfg);
@@ -162,6 +172,8 @@ int main(int argc, char** argv) {
 
         if (!problem.valid({best.data(), best.size()})) throw std::logic_error("invalid coloring");
         const auto conf_int = static_cast<long long>(std::llround(best_conf));
+        const auto ver_conf = static_cast<long long>(std::llround(problem.evaluate({best.data(), best.size()})));
+        if (conf_int != ver_conf) throw std::logic_error("GCP conflict count mismatch");
         std::cout << conf_int << ' ' << K << '\n';
         for (int v = 0; v < V; ++v) {
             if (v) std::cout << ' ';

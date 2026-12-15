@@ -19,11 +19,11 @@ struct PfspConfig {
 };
 
 // Permutation Flowshop Scheduling Problem (PFSP, Taillard instances: minimize makespan C_max):
-// - NEH (Nawaz-Enscore-Ham) constructive heuristic + randomized NEH tie/window initialization
-// - Exact Taillard O(n * m) bidirectional acceleration (heads e, tails q, completion f) evaluating
+// - NEH (Nawaz-Enscore-Ham) O(n^2 * m) constructive heuristic + randomized NEH tie/window initialization
+// - Exact Taillard O(L * m) bidirectional acceleration (heads e, tails q, completion f) evaluating
 //   all (L + 1) insertion slots of a job in O(L * m) instead of O(L^2 * m)
 // - Exhaustive Taillard-accelerated 1-job insertion local search + optional adjacent swap polish
-// - Similar Job Order Crossover (SJOX) + Ruiz-Stuetzle Iterated Greedy (IG) destruction/NEH-reconstruction
+// - Similar Job Order Crossover (SJOX) + Ruiz-Stuetzle Iterated Greedy (IG) destruction (O(n) index reset + O(d) partial Fisher-Yates) & NEH-reconstruction
 // Zero heap allocations inside run(); const-safe with Workspace for concurrent multi-thread sharing.
 class Pfsp {
     int n_, m_;

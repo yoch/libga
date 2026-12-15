@@ -14,8 +14,13 @@ struct RankingQuery {
     std::vector<double> features;  // flat [num_docs * num_features]
 };
 
-// Non-Differentiable Learning-to-Rank / Multi-Field Search Weight Calibration (NDCG@k maximization):
-// Evaluates discontinuous staircase IR metrics (mean NDCG@k across Q queries) without gradient surrogates.
+// Non-Differentiable Learning-to-Rank / Multi-Field Linear Score Calibration (NDCG@k maximization):
+// Evaluates discontinuous staircase IR metrics (mean NDCG@k across evaluable queries with IDCG@k > 0)
+// without gradient surrogates.
+// Contract:
+// - Deterministic tie-breaking by document index (smaller index ranks higher on equal linear scores).
+// - Queries with IDCG@k == 0 (no relevant documents) are skipped; if every query has IDCG@k == 0,
+//   evaluate_ndcg returns 1.0 by convention.
 // Compatible with L-SHADE, sep-CMA-ES, BayesOpt, SA-L-SHADE, SA-sep-CMA-ES, and BRKGA-IPR, with zero heap
 // allocations inside evaluate()/decode(). Use evaluate_ndcg(..., Scratch&) const for concurrent thread safety.
 class RankingCalibration {
