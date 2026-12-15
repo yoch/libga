@@ -599,6 +599,12 @@ public:
         copy(readonly(x), View<double>{ws.candidate.data(), n_});
         bool modified = false;
         for (std::size_t pos = 0; pos + blk < ndiff; pos += blk) {
+            // Reserve 1 tick for Engine::polish()'s verification re-evaluate() on first modification
+            // so total real decode calls stay 1-to-1 with a fixed work Budget.
+            if (!modified && !budget.is_timed() &&
+                budget.limit() < std::numeric_limits<std::uint64_t>::max() &&
+                (budget.work >= budget.limit() || (budget.limit() - budget.work) < 2))
+                break;
             if (!budget.tick()) break;
             for (std::size_t k = 0; k < blk; ++k) {
                 const std::size_t idx = ws.diff_idx[pos + k];
@@ -607,6 +613,7 @@ public:
             const double sc = call_decode({ws.candidate.data(), n_}, ws);
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite BRKGA IPR fitness");
             if (better(sc, score)) {
+                if (!modified) (void)budget.tick();
                 score = sc;
                 copy(View<const double>{ws.candidate.data(), n_}, x);
                 modified = true;
@@ -665,12 +672,14 @@ public:
         lambda_(cfg.lambda ? cfg.lambda : std::max<std::size_t>(6, 4 + static_cast<std::size_t>(
             3.0 * std::log(double(std::max<std::size_t>(2, problem.size())))))),
         mu_(lambda_ / 2) {
-        if (!n_ || lambda_ < 4 || cfg.initial_sigma <= 0.0 || !std::isfinite(cfg.initial_sigma))
-            throw std::invalid_argument("SepCmaEs requires dim >= 1, lambda >= 4 and positive finite initial_sigma");
+        if (!n_ || lambda_ < 4 || cfg.initial_sigma <= 0.0 || !std::isfinite(cfg.initial_sigma) || cfg.initial_sigma > 1e6)
+            throw std::invalid_argument("SepCmaEs requires dim >= 1, lambda >= 4 and positive finite initial_sigma <= 1e6");
         for (std::size_t d = 0; d < n_; ++d) {
             const double lo = problem_.lower(d), hi = problem_.upper(d);
-            if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi) || !std::isfinite(hi - lo))
-                throw std::invalid_argument("SepCmaEs requires finite bounds lo < hi");
+            const double span = hi - lo;
+            if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi) ||
+                !std::isfinite(span) || !(span >= std::numeric_limits<double>::min()))
+                throw std::invalid_argument("SepCmaEs requires finite normal-span bounds lo < hi");
         }
 
         mean_.resize(n_);
@@ -717,7 +726,7 @@ public:
             std::fill(pc_.begin(), pc_.end(), 0.0);
             for (std::size_t d = 0; d < n_; ++d) {
                 const double lo = problem_.lower(d), hi = problem_.upper(d);
-                scale_[d] = std::max(1e-12, hi - lo);
+                scale_[d] = hi - lo;
                 mean_[d] = lo + (0.25 + 0.5 * rng_.unit()) * (hi - lo);
                 diag_c_[d] = 1.0;
                 diag_d_[d] = 1.0;
@@ -767,7 +776,8 @@ public:
             const double cc_fac = std::sqrt(cc_ * (2.0 - cc_) * mueff_);
             double ps_norm2 = 0.0;
             for (std::size_t d = 0; d < n_; ++d) {
-                const double step_std = (mean_[d] - old_mean_[d]) / (sigma_ * scale_[d] * std::max(1e-30, diag_d_[d]));
+                const double denom = sigma_ * scale_[d] * std::max(1e-30, diag_d_[d]);
+                const double step_std = (denom > 0.0) ? ((mean_[d] - old_mean_[d]) / denom) : 0.0;
                 ps_[d] = (1.0 - cs_) * ps_[d] + cs_fac * step_std;
                 ps_norm2 += ps_[d] * ps_[d];
             }
@@ -777,12 +787,13 @@ public:
             const double hsig = (ps_norm < hsig_thresh) ? 1.0 : 0.0;
 
             for (std::size_t d = 0; d < n_; ++d) {
-                const double step_cov = (mean_[d] - old_mean_[d]) / (sigma_ * scale_[d]);
+                const double denom_c = sigma_ * scale_[d];
+                const double step_cov = (denom_c > 0.0) ? ((mean_[d] - old_mean_[d]) / denom_c) : 0.0;
                 pc_[d] = (1.0 - cc_) * pc_[d] + hsig * cc_fac * step_cov;
                 double rank_mu = 0.0;
                 for (std::size_t i = 0; i < mu_; ++i) {
                     const double* xk = samples_.data() + order_[i] * n_;
-                    const double y = (xk[d] - old_mean_[d]) / (sigma_ * scale_[d]);
+                    const double y = (denom_c > 0.0) ? ((xk[d] - old_mean_[d]) / denom_c) : 0.0;
                     rank_mu += weights_[i] * y * y;
                 }
                 const double old_loss = (1.0 - hsig) * cc_ * (2.0 - cc_);
@@ -795,7 +806,8 @@ public:
 
             const double exponent = clamp_box((cs_ / damps_) * (ps_norm / chi_n_ - 1.0), -2.0, 2.0);
             sigma_ *= std::exp(exponent);
-            if (!std::isfinite(sigma_) || sigma_ < 1e-15 || sigma_ > 1e3) {
+            const double max_sigma = std::max(1e3, 4.0 * cfg_.initial_sigma);
+            if (!std::isfinite(sigma_) || sigma_ < 1e-15 || sigma_ > max_sigma) {
                 sigma_ = cfg_.initial_sigma * 0.5;
                 std::fill(ps_.begin(), ps_.end(), 0.0);
                 std::fill(pc_.begin(), pc_.end(), 0.0);
@@ -808,6 +820,10 @@ public:
 
     bool has_best() const noexcept { return has_best_; }
     std::uint64_t generations() const noexcept { return gen_; }
+    std::size_t lambda() const noexcept { return lambda_; }
+    double sigma() const noexcept { return sigma_; }
+    View<const double> mean() const noexcept { return {mean_.data(), n_}; }
+    View<const double> diag_cov() const noexcept { return {diag_c_.data(), n_}; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
 };

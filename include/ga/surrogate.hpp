@@ -71,12 +71,21 @@ inline std::size_t checked_mul(std::size_t a, std::size_t b) {
     return a * b;
 }
 
+inline std::size_t safe_round_size(double x, std::size_t hi_cap) noexcept {
+    if (!std::isfinite(x) || x <= 0.0) return 0;
+    const double cap_d = double(std::min<std::size_t>(hi_cap, std::size_t(1) << 52));
+    if (x >= cap_d) return hi_cap;
+    return static_cast<std::size_t>(std::llround(x));
+}
+
 template<class Problem>
 void validate_box_bounds(Problem const& problem, std::size_t n) {
     for (std::size_t d = 0; d < n; ++d) {
         const double lo = problem.lower(d), hi = problem.upper(d);
-        if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi) || !std::isfinite(hi - lo))
-            throw std::invalid_argument("ContinuousProblem requires finite bounds lo < hi");
+        const double span = hi - lo;
+        if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi) ||
+            !std::isfinite(span) || !(span >= std::numeric_limits<double>::min()))
+            throw std::invalid_argument("ContinuousProblem requires finite normal-span bounds lo < hi");
     }
 }
 
@@ -156,9 +165,11 @@ public:
         m_ = 0;
         step_ = 0;
         fitted_ = false;
+        y_min_warped_ = 0.0;
+        std::fill(alpha_.begin(), alpha_.end(), 0.0);
         for (std::size_t j = 0; j < d_; ++j) {
             lo_[j] = problem.lower(j);
-            span_[j] = std::max(1e-12, problem.upper(j) - lo_[j]);
+            span_[j] = problem.upper(j) - lo_[j];
             ell_[j] = std::sqrt(double(d_)) * 0.35;
         }
     }
@@ -166,6 +177,7 @@ public:
     std::size_t size() const noexcept { return m_; }
     std::size_t capacity() const noexcept { return cap_; }
     bool ready() const noexcept { return fitted_ && m_ >= 4; }
+    double active_nugget() const noexcept { return active_nugget_; }
 
     // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations.
     void add_sample(View<const double> x, double oriented_y) noexcept {
@@ -199,7 +211,13 @@ public:
 
     // Fits rank-warped targets, ARD lengthscales, and Cholesky factorization in place. Zero allocations.
     bool fit() noexcept {
-        if (m_ < 4) { fitted_ = false; return false; }
+        auto fail_fit = [&]() noexcept -> bool {
+            fitted_ = false;
+            y_min_warped_ = 0.0;
+            std::fill(alpha_.begin(), alpha_.end(), 0.0);
+            return false;
+        };
+        if (m_ < 4) return fail_fit();
 
         std::iota(order_.begin(), order_.begin() + m_, 0);
         std::sort(order_.begin(), order_.begin() + m_, [&](std::size_t a, std::size_t b) {
@@ -212,36 +230,57 @@ public:
                 std::size_t r_end = r + 1;
                 // Exact equality preserves strict monotone invariance across arbitrary objective scales (1e-300..1e300).
                 while (r_end < m_ && y_oriented_[order_[r_end]] == y_oriented_[order_[r]]) ++r_end;
+                // Blom's formula for 1-based rank i = r + 1: p = (i - 3/8) / (m + 1/4) = (r_0based + 0.625) / (m + 0.25).
+                // Symmetric around 0.5: an all-tied archive maps exactly to p = 0.5 (z = 0.0).
                 const double avg_rank = 0.5 * double(r + r_end - 1);
-                const double p = (avg_rank + 0.375) / (double(m_) + 0.25);
+                const double p = (avg_rank + 0.625) / (double(m_) + 0.25);
                 const double z = detail::norm_inv_cdf(p);
                 for (std::size_t t = r; t < r_end; ++t) y_warped_[order_[t]] = z;
                 r = r_end;
             }
         } else {
-            // Overflow-safe z-score standardization (rescale by max_abs_diff so df*df never overflows at 1e160+)
+            // Overflow- and subnormal-safe z-score standardization:
+            // - Never forms 1/span (which overflows for subnormal spans like 1e-310).
+            // - Handles opposite-sign +/-DBL_MAX spans (where y_hi - y_lo overflows) via 0.5 rescaling.
             const double y_lo = y_oriented_[order_[0]];
             const double y_hi = y_oriented_[order_[m_ - 1]];
-            const double span = y_hi - y_lo;
-            if (!std::isfinite(span) || span <= 0.0) {
+            if (y_lo == y_hi) {
                 std::fill(y_warped_.begin(), y_warped_.begin() + m_, 0.0);
             } else {
-                const double inv_span = 1.0 / span;
-                double mean_u = 0.0;
-                for (std::size_t i = 0; i < m_; ++i) mean_u += (y_oriented_[i] - y_lo) * inv_span;
-                mean_u /= double(m_);
-                double var_u = 0.0;
-                for (std::size_t i = 0; i < m_; ++i) {
-                    const double df = (y_oriented_[i] - y_lo) * inv_span - mean_u;
-                    var_u += df * df;
-                }
-                const double sd_u = std::max(1e-12, std::sqrt(var_u / double(m_)));
-                for (std::size_t i = 0; i < m_; ++i) {
-                    y_warped_[i] = ((y_oriented_[i] - y_lo) * inv_span - mean_u) / sd_u;
+                const double span = y_hi - y_lo;
+                const bool finite_span = std::isfinite(span) && span > 0.0;
+                const double half_lo = 0.5 * y_lo;
+                const double half_span = 0.5 * y_hi - half_lo;
+                auto to_unit_y = [&](double y) noexcept -> double {
+                    if (finite_span) return (y - y_lo) / span;
+                    return (0.5 * y - half_lo) / half_span;
+                };
+                if (!finite_span && (!std::isfinite(half_span) || !(half_span > 0.0))) {
+                    std::fill(y_warped_.begin(), y_warped_.begin() + m_, 0.0);
+                } else {
+                    double mean_u = 0.0;
+                    for (std::size_t i = 0; i < m_; ++i) mean_u += to_unit_y(y_oriented_[i]);
+                    mean_u /= double(m_);
+                    double var_u = 0.0;
+                    for (std::size_t i = 0; i < m_; ++i) {
+                        const double df = to_unit_y(y_oriented_[i]) - mean_u;
+                        var_u += df * df;
+                    }
+                    const double sd_u = std::sqrt(var_u / double(m_));
+                    if (!std::isfinite(sd_u) || sd_u <= 1e-15) {
+                        std::fill(y_warped_.begin(), y_warped_.begin() + m_, 0.0);
+                    } else {
+                        for (std::size_t i = 0; i < m_; ++i) {
+                            y_warped_[i] = (to_unit_y(y_oriented_[i]) - mean_u) / sd_u;
+                        }
+                    }
                 }
             }
         }
 
+        for (std::size_t i = 0; i < m_; ++i) {
+            if (!std::isfinite(y_warped_[i])) return fail_fit();
+        }
         y_min_warped_ = y_warped_[order_[0]];
 
         const double base_scale = std::sqrt(double(d_));
@@ -283,18 +322,22 @@ public:
             }
             if (!spd_ok) nug *= 10.0;
         }
-        if (!spd_ok) { fitted_ = false; return false; }
+        if (!spd_ok) return fail_fit();
         active_nugget_ = nug;
 
         for (std::size_t i = 0; i < m_; ++i) {
             double s = y_warped_[i];
             for (std::size_t k = 0; k < i; ++k) s -= L_[i * cap_ + k] * default_q_.v_q[k];
-            default_q_.v_q[i] = s / L_[i * cap_ + i];
+            const double vi = s / L_[i * cap_ + i];
+            if (!std::isfinite(vi)) return fail_fit();
+            default_q_.v_q[i] = vi;
         }
         for (std::size_t ii = m_; ii-- > 0;) {
             double s = default_q_.v_q[ii];
             for (std::size_t k = ii + 1; k < m_; ++k) s -= L_[k * cap_ + ii] * alpha_[k];
-            alpha_[ii] = s / L_[ii * cap_ + ii];
+            const double ai = s / L_[ii * cap_ + ii];
+            if (!std::isfinite(ai)) return fail_fit();
+            alpha_[ii] = ai;
         }
         fitted_ = true;
         return true;
@@ -391,10 +434,10 @@ public:
     BayesOpt(ContinuousProblem& problem, std::uint64_t seed, BayesOptConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
         init_n_(cfg.init_samples ? cfg.init_samples
-                                 : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * problem.size() + 2))),
+                                 : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
         gp_(std::max<std::size_t>(1, problem.size()), SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0, 1e-5, true}),
         tr_radius_(cfg.init_trust_radius) {
-        if (!n_ || cfg.candidates_per_step < 8 ||
+        if (!n_ || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 ||
             !std::isfinite(cfg.min_trust_radius) || !std::isfinite(cfg.init_trust_radius) || !std::isfinite(cfg.max_trust_radius) ||
             !(cfg.min_trust_radius > 0.0 && cfg.min_trust_radius <= cfg.init_trust_radius && cfg.init_trust_radius <= cfg.max_trust_radius))
             throw std::invalid_argument("BayesOpt invalid configuration");
@@ -529,7 +572,10 @@ struct SurrogateLShadeConfig {
 
 // Surrogate-Assisted L-SHADE (SA-L-SHADE): generates K current-to-pbest/1/bin trials per slot, selects the single
 // best trial via Rank-Warped Matérn-5/2 GP LCB, and runs only 1 real problem.evaluate() per slot.
-// Zero allocations in run(); chunk-invariant resumable generation cursor & LPSR; overflow-safe Lehmer mean.
+// Zero allocations in run(); resumable generation cursor & overflow-safe Lehmer mean.
+// Bit-for-bit chunk-invariance across multiple run() calls holds when an explicit LPSR horizon
+// (`cfg.base.lpsr_evaluations > 0`) is configured; in default adaptive mode (`lpsr_evaluations == 0`),
+// LPSR tracks the active work Budget's horizon (`budget.work / budget.limit()`).
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class SurrogateLShade {
     ContinuousProblem& problem_;
     SurrogateLShadeConfig cfg_;
@@ -544,6 +590,33 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     std::vector<std::size_t> order_;
     std::vector<double> best_;
     double best_score_;
+
+    static constexpr std::size_t max_safe_pop_ = std::size_t(1) << 30;
+
+    static std::size_t compute_arch_size(std::size_t pop, double rate) {
+        const double raw = rate * double(pop);
+        if (!std::isfinite(raw) || raw < 0.0 || raw > double(max_safe_pop_))
+            throw std::invalid_argument("SurrogateLShade archive size overflow");
+        return detail::safe_round_size(raw, max_safe_pop_);
+    }
+
+    static std::size_t validate_max_pop(ContinuousProblem const& problem, SurrogateLShadeConfig const& cfg) {
+        const std::size_t dim = problem.size();
+        if (!dim || dim > max_safe_pop_ / 8)
+            throw std::invalid_argument("SurrogateLShade invalid dimension");
+        const std::size_t mp = cfg.base.init_pop ? cfg.base.init_pop
+                                                 : std::min<std::size_t>(48, std::max<std::size_t>(14, 3 * dim));
+        if (mp < 4 || mp > max_safe_pop_ || cfg.base.min_pop < 4 || cfg.base.history_size < 1 || cfg.pre_candidates < 1 ||
+            !std::isfinite(cfg.base.archive_rate) || cfg.base.archive_rate < 0.0 || cfg.base.archive_rate > 100.0 ||
+            !std::isfinite(cfg.base.p_best_rate) || cfg.base.p_best_rate <= 0.0 || cfg.base.p_best_rate > 1.0 ||
+            !std::isfinite(cfg.epsilon_random) || cfg.epsilon_random < 0.0 || cfg.epsilon_random > 1.0)
+            throw std::invalid_argument("SurrogateLShade invalid configuration");
+        const std::size_t ma = compute_arch_size(mp, cfg.base.archive_rate);
+        (void)detail::checked_mul(mp, dim);
+        (void)detail::checked_mul(std::max<std::size_t>(1, ma), dim);
+        detail::validate_box_bounds(problem, dim);
+        return mp;
+    }
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -576,18 +649,11 @@ public:
 
     SurrogateLShade(ContinuousProblem& problem, std::uint64_t seed, SurrogateLShadeConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
-        max_pop_(cfg.base.init_pop ? cfg.base.init_pop : std::min<std::size_t>(48, std::max<std::size_t>(14, 3 * problem.size()))),
+        max_pop_(validate_max_pop(problem, cfg)),
         cur_pop_(max_pop_),
-        max_arch_(static_cast<std::size_t>(std::llround(std::max(0.0, std::isfinite(cfg.base.archive_rate) ? std::min(100.0, cfg.base.archive_rate) : 0.0) * double(max_pop_)))),
+        max_arch_(compute_arch_size(max_pop_, cfg.base.archive_rate)),
         cur_max_arch_(max_arch_),
-        gp_(std::max<std::size_t>(1, problem.size()),
-            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, cfg.lcb_kappa, 1e-5, true}) {
-        if (!n_ || max_pop_ < 4 || cfg.base.min_pop < 4 || cfg.base.history_size < 1 || cfg.pre_candidates < 1 ||
-            !std::isfinite(cfg.base.archive_rate) || cfg.base.archive_rate < 0.0 || cfg.base.archive_rate > 100.0 ||
-            !std::isfinite(cfg.base.p_best_rate) || cfg.base.p_best_rate <= 0.0 || cfg.base.p_best_rate > 1.0 ||
-            !std::isfinite(cfg.epsilon_random) || cfg.epsilon_random < 0.0 || cfg.epsilon_random > 1.0)
-            throw std::invalid_argument("SurrogateLShade invalid configuration");
-        detail::validate_box_bounds(problem_, n_);
+        gp_(n_, SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, cfg.lcb_kappa, 1e-5, true}) {
         pop_.resize(detail::checked_mul(max_pop_, n_));
         next_pop_.resize(detail::checked_mul(max_pop_, n_));
         archive_.resize(detail::checked_mul(std::max<std::size_t>(1, max_arch_), n_));
@@ -614,7 +680,7 @@ public:
         const std::size_t min_p = std::min(max_pop_, std::max<std::size_t>(4, cfg_.base.min_pop));
 
         while (init_done_ < max_pop_) {
-            if (init_done_ > 0 && !budget.tick()) return;
+            if (init_done_ > 0 && !budget.tick()) break;
             if (init_done_ == 0) (void)budget.tick();
             const std::size_t i = init_done_;
             auto xi = indiv(pop_, i);
@@ -627,6 +693,7 @@ public:
             fitness_[i] = sc;
             ++evaluations;
             ++init_done_;
+            if (!lpsr_started_) cur_pop_ = init_done_;
             gp_.add_sample(readonly(xi), orient(sc));
             if (!has_best_ || better(sc, best_score_)) {
                 best_score_ = sc;
@@ -635,7 +702,7 @@ public:
             }
         }
         if (!lpsr_started_) cur_pop_ = init_done_;
-        if (cur_pop_ < 4) return;
+        if (init_done_ < max_pop_ || cur_pop_ < 4) return;
 
         while (!budget.stopped()) {
             if (!gen_sorted_) {
@@ -650,7 +717,7 @@ public:
                 gen_max_gain_ = 0.0;
             }
             const std::size_t p_top = std::max<std::size_t>(2,
-                std::min(cur_pop_, static_cast<std::size_t>(std::llround(cfg_.base.p_best_rate * double(cur_pop_)))));
+                std::min(cur_pop_, detail::safe_round_size(cfg_.base.p_best_rate * double(cur_pop_), cur_pop_)));
 
             for (; gen_cursor_ < cur_pop_; ++gen_cursor_) {
                 if (!budget.tick()) break;
@@ -687,9 +754,17 @@ public:
                     for (std::size_t d = 0; d < n_; ++d) {
                         if (d == j_rand || rng_.unit() < CR) {
                             const double lo = problem_.lower(d), hi = problem_.upper(d);
-                            double v = xi[d] + F * (xp[d] - xi[d]) + F * (x1[d] - x2[d]);
-                            if (v < lo) v = 0.5 * (lo + xi[d]);
-                            else if (v > hi) v = 0.5 * (hi + xi[d]);
+                            double v;
+                            const double d1 = xp[d] - xi[d];
+                            const double d2 = x1[d] - x2[d];
+                            if (std::isfinite(d1) && std::isfinite(d2)) {
+                                v = xi[d] + F * d1 + F * d2;
+                            } else {
+                                const double step_half = F * (0.5 * xp[d] - 0.5 * xi[d]) + F * (0.5 * x1[d] - 0.5 * x2[d]);
+                                v = (xi[d] + step_half) + step_half;
+                            }
+                            if (v < lo) v = real::safe_midpoint(lo, xi[d]);
+                            else if (v > hi) v = real::safe_midpoint(hi, xi[d]);
                             cand_[d] = real::clamp_box(v, lo, hi);
                         } else {
                             cand_[d] = xi[d];
@@ -748,24 +823,26 @@ public:
                 fitness_[i] = next_fitness_[i];
             }
 
-            if (gen_n_succ_ > 0 && gen_max_gain_ > 0.0) {
-                double sum_norm = 0.0;
-                for (std::size_t k = 0; k < gen_n_succ_; ++k) sum_norm += weights_[k] / gen_max_gain_;
-                double num_f = 0.0, den_f = 0.0, num_cr = 0.0, den_cr = 0.0;
+            if (gen_n_succ_ > 0) {
+                const bool finite_scale = std::isfinite(gen_max_gain_) && gen_max_gain_ > 0.0;
+                double sw = 0.0, num_f = 0.0, den_f = 0.0, num_cr = 0.0, den_cr = 0.0;
                 double max_cr = 0.0;
                 for (std::size_t k = 0; k < gen_n_succ_; ++k) {
-                    const double w = (weights_[k] / gen_max_gain_) / sum_norm;
-                    num_f += w * s_f_[k] * s_f_[k];
-                    den_f += w * s_f_[k];
-                    num_cr += w * s_cr_[k] * s_cr_[k];
-                    den_cr += w * s_cr_[k];
+                    const double wk = finite_scale ? (weights_[k] / gen_max_gain_) : 1.0;
+                    sw += wk;
+                    num_f += wk * s_f_[k] * s_f_[k];
+                    den_f += wk * s_f_[k];
+                    num_cr += wk * s_cr_[k] * s_cr_[k];
+                    den_cr += wk * s_cr_[k];
                     if (s_cr_[k] > max_cr) max_cr = s_cr_[k];
                 }
-                const double nf = (den_f > 1e-15) ? (num_f / den_f) : 0.5;
-                mem_f_[mem_idx_] = real::clamp_box(nf, 1e-4, 1.0);
-                mem_cr_[mem_idx_] = (max_cr == 0.0 || mem_cr_[mem_idx_] < 0.0) ? -1.0
-                                  : ((den_cr > 1e-15) ? real::clamp_box(num_cr / den_cr, 0.0, 1.0) : 0.0);
-                mem_idx_ = (mem_idx_ + 1) % mem_f_.size();
+                if (sw > 0.0) {
+                    const double nf = (den_f > 1e-15) ? (num_f / den_f) : 0.5;
+                    mem_f_[mem_idx_] = real::clamp_box(nf, 1e-4, 1.0);
+                    mem_cr_[mem_idx_] = (max_cr == 0.0 || mem_cr_[mem_idx_] < 0.0) ? -1.0
+                                      : ((den_cr > 1e-15) ? real::clamp_box(num_cr / den_cr, 0.0, 1.0) : 0.0);
+                    mem_idx_ = (mem_idx_ + 1) % mem_f_.size();
+                }
             }
 
             gen_cursor_ = 0;
@@ -782,7 +859,7 @@ public:
             }
             if (frac >= 0.0) {
                 const std::size_t target_pop = std::max(min_p,
-                    static_cast<std::size_t>(std::llround(double(max_pop_) - frac * double(max_pop_ - min_p))));
+                    detail::safe_round_size(double(max_pop_) - frac * double(max_pop_ - min_p), max_pop_));
                 if (target_pop < cur_pop_) {
                     std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
                     std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
@@ -798,14 +875,14 @@ public:
                     }
                     cur_pop_ = target_pop;
                     lpsr_started_ = true;
-                    shrink_archive(static_cast<std::size_t>(std::llround(std::max(0.0, cfg_.base.archive_rate) * double(cur_pop_))));
+                    shrink_archive(detail::safe_round_size(std::max(0.0, cfg_.base.archive_rate) * double(cur_pop_), max_arch_));
                 }
             }
         }
     }
 
     bool has_best() const noexcept { return has_best_; }
-    std::size_t population_size() const noexcept { return init_done_ ? cur_pop_ : 0; }
+    std::size_t population_size() const noexcept { return lpsr_started_ ? cur_pop_ : init_done_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
 };
@@ -858,7 +935,7 @@ public:
         gp_(std::max<std::size_t>(1, problem.size()),
             SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, cfg.lcb_kappa, 1e-5, true}) {
         if (!n_ || lambda_ < 4 || cfg.base.initial_sigma <= 0.0 || !std::isfinite(cfg.base.initial_sigma) ||
-            cfg.oversample_factor < 1)
+            cfg.base.initial_sigma > 1e6 || cfg.oversample_factor < 1)
             throw std::invalid_argument("SurrogateSepCmaEs invalid configuration");
         detail::validate_box_bounds(problem_, n_);
 
@@ -910,7 +987,7 @@ public:
             std::fill(pc_.begin(), pc_.end(), 0.0);
             for (std::size_t d = 0; d < n_; ++d) {
                 const double lo = problem_.lower(d), hi = problem_.upper(d);
-                scale_[d] = std::max(1e-12, hi - lo);
+                scale_[d] = hi - lo;
                 mean_[d] = lo + (0.25 + 0.5 * rng_.unit()) * (hi - lo);
                 diag_c_[d] = 1.0;
                 diag_d_[d] = 1.0;
@@ -990,7 +1067,8 @@ public:
             const double cc_fac = std::sqrt(cc_ * (2.0 - cc_) * mueff_);
             double ps_norm2 = 0.0;
             for (std::size_t d = 0; d < n_; ++d) {
-                const double step_std = (mean_[d] - old_mean_[d]) / (sigma_ * scale_[d] * std::max(1e-30, diag_d_[d]));
+                const double denom = sigma_ * scale_[d] * std::max(1e-30, diag_d_[d]);
+                const double step_std = (denom > 0.0) ? ((mean_[d] - old_mean_[d]) / denom) : 0.0;
                 ps_[d] = (1.0 - cs_) * ps_[d] + cs_fac * step_std;
                 ps_norm2 += ps_[d] * ps_[d];
             }
@@ -1000,12 +1078,13 @@ public:
             const double hsig = (ps_norm < hsig_thresh) ? 1.0 : 0.0;
 
             for (std::size_t d = 0; d < n_; ++d) {
-                const double step_cov = (mean_[d] - old_mean_[d]) / (sigma_ * scale_[d]);
+                const double denom_c = sigma_ * scale_[d];
+                const double step_cov = (denom_c > 0.0) ? ((mean_[d] - old_mean_[d]) / denom_c) : 0.0;
                 pc_[d] = (1.0 - cc_) * pc_[d] + hsig * cc_fac * step_cov;
                 double rank_mu = 0.0;
                 for (std::size_t i = 0; i < mu_; ++i) {
                     const double* xk = samples_.data() + order_[i] * n_;
-                    const double y = (xk[d] - old_mean_[d]) / (sigma_ * scale_[d]);
+                    const double y = (denom_c > 0.0) ? ((xk[d] - old_mean_[d]) / denom_c) : 0.0;
                     rank_mu += weights_[i] * y * y;
                 }
                 const double old_loss = (1.0 - hsig) * cc_ * (2.0 - cc_);
@@ -1018,7 +1097,8 @@ public:
 
             const double exponent = real::clamp_box((cs_ / damps_) * (ps_norm / eff_chi - 1.0), -2.0, 2.0);
             sigma_ *= std::exp(exponent);
-            if (!std::isfinite(sigma_) || sigma_ < 1e-15 || sigma_ > 1e3) {
+            const double max_sigma = std::max(1e3, 4.0 * cfg_.base.initial_sigma);
+            if (!std::isfinite(sigma_) || sigma_ < 1e-15 || sigma_ > max_sigma) {
                 sigma_ = cfg_.base.initial_sigma * 0.5;
                 std::fill(ps_.begin(), ps_.end(), 0.0);
                 std::fill(pc_.begin(), pc_.end(), 0.0);

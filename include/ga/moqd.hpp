@@ -57,8 +57,7 @@ template<class QDProblem, Objective Direction = Objective::minimize> class MapEl
         }
         return idx;
     }
-    bool try_place(ConstGenes cand, double sc) {
-        const std::size_t cell = cell_index();
+    bool place_at(std::size_t cell, ConstGenes cand, double sc) noexcept {
         if (!occupied_[cell]) {
             occupied_[cell] = 1;
             active_cells_.push_back(cell);
@@ -98,9 +97,10 @@ public:
             problem_.initialize({child_.data(), n_}, rng_, init_done_);
             const double sc = problem_.evaluate(ConstGenes{child_.data(), n_}, {desc_.data(), d_dim_});
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite MapElites fitness");
+            const std::size_t cell = cell_index();
             ++evaluations;
             ++init_done_;
-            if (try_place(ConstGenes{child_.data(), n_}, sc)) ++updates;
+            if (place_at(cell, ConstGenes{child_.data(), n_}, sc)) ++updates;
         }
         if (active_cells_.empty()) return;
 
@@ -117,14 +117,20 @@ public:
             problem_.mutate({child_.data(), n_}, rng_);
             const double sc = problem_.evaluate(ConstGenes{child_.data(), n_}, {desc_.data(), d_dim_});
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite MapElites fitness");
+            const std::size_t cell = cell_index();
             ++evaluations;
-            if (try_place(ConstGenes{child_.data(), n_}, sc)) ++updates;
+            if (place_at(cell, ConstGenes{child_.data(), n_}, sc)) ++updates;
         }
     }
 
     std::size_t capacity() const noexcept { return total_cells_; }
     std::size_t filled_cells() const noexcept { return active_cells_.size(); }
+    std::size_t initialized_count() const noexcept { return init_done_; }
     double coverage() const noexcept { return double(active_cells_.size()) / double(total_cells_); }
+    bool cell_occupied(std::size_t cell) const noexcept { return cell < total_cells_ && occupied_[cell] != 0; }
+    double cell_fitness(std::size_t cell) const noexcept { return fitness_[cell]; }
+    ConstGenes cell_genome(std::size_t cell) const noexcept { return {archive_.data() + cell * n_, n_}; }
+    std::vector<std::size_t> const& active_cells() const noexcept { return active_cells_; }
     double qd_score(double floor_offset = 0.0) const noexcept {
         double sum = 0.0;
         for (std::size_t c : active_cells_) {
@@ -147,6 +153,7 @@ struct MoeadConfig {
 
 // Zero-allocation Multi-Objective Evolutionary Algorithm based on Tchebycheff Decomposition (MOEA/D, Zhang & Li).
 // Uses shuffled replacement order (unbiased MOEA/D-DE); resumable across run() calls.
+// Chunk-invariance across multiple run() calls holds when crossover() does not depend on partial budget termination.
 // MultiObjProblem (minimization of M objectives) exposes:
 //   - size(), num_objectives()
 //   - initialize(View<Gene>, Random&, size_t)
@@ -172,14 +179,25 @@ template<class MultiObjProblem> class MoeaD {
             throw std::invalid_argument("MoeaD buffer size overflow");
         return a * b;
     }
-    double tchebycheff(const double* f, const double* w) const noexcept {
-        double mx = -1.0;
+    bool tchebycheff_le(const double* fa, const double* fb, const double* w) const noexcept {
+        bool scale_half = false;
+        for (std::size_t j = 0; j < m_; ++j) {
+            if (!std::isfinite(fa[j] - ideal_[j]) || !std::isfinite(fb[j] - ideal_[j])) {
+                scale_half = true;
+                break;
+            }
+        }
+        double mxa = -1.0, mxb = -1.0;
         for (std::size_t j = 0; j < m_; ++j) {
             const double wj = (w[j] < 1e-6) ? 1e-6 : w[j];
-            const double val = wj * std::abs(f[j] - ideal_[j]);
-            if (val > mx) mx = val;
+            const double da = scale_half ? std::abs(0.5 * fa[j] - 0.5 * ideal_[j]) : std::abs(fa[j] - ideal_[j]);
+            const double db = scale_half ? std::abs(0.5 * fb[j] - 0.5 * ideal_[j]) : std::abs(fb[j] - ideal_[j]);
+            const double va = wj * da;
+            const double vb = wj * db;
+            if (va > mxa) mxa = va;
+            if (vb > mxb) mxb = vb;
         }
-        return mx;
+        return mxa <= mxb;
     }
 public:
     std::uint64_t evaluations = 0;
@@ -267,9 +285,12 @@ public:
                 if (!budget.tick()) return;
                 const std::size_t i = perm_[step_cursor_];
                 const bool use_nb = (rng_.unit() < cfg_.neighbor_mating_prob);
-                const std::size_t p1 = use_nb ? neighbors_[i * T_ + rng_.index(T_)] : rng_.index(pop_);
-                std::size_t p2 = use_nb ? neighbors_[i * T_ + rng_.index(T_)] : rng_.index(pop_);
-                if (p2 == p1) p2 = (p1 + 1) % pop_;
+                const std::size_t mate_pool = use_nb ? T_ : pop_;
+                const std::size_t r1 = rng_.index(mate_pool);
+                std::size_t r2 = rng_.index(mate_pool - 1);
+                if (r2 >= r1) ++r2;
+                const std::size_t p1 = use_nb ? neighbors_[i * T_ + r1] : r1;
+                const std::size_t p2 = use_nb ? neighbors_[i * T_ + r2] : r2;
 
                 problem_.crossover(ConstGenes{pop_genes_.data() + p1 * n_, n_},
                                    ConstGenes{pop_genes_.data() + p2 * n_, n_},
@@ -298,7 +319,7 @@ public:
                 for (std::size_t t = 0; t < pool_sz && replaced < cfg_.max_replacements; ++t) {
                     const std::size_t k = upd_order_[t];
                     const double* wk = weights_.data() + k * m_;
-                    if (tchebycheff(child_objs_.data(), wk) <= tchebycheff(objs_.data() + k * m_, wk)) {
+                    if (tchebycheff_le(child_objs_.data(), objs_.data() + k * m_, wk)) {
                         copy(ConstGenes{child_.data(), n_}, Genes{pop_genes_.data() + k * n_, n_});
                         std::copy(child_objs_.begin(), child_objs_.end(), objs_.begin() + k * m_);
                         ++replaced;
