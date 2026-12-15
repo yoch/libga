@@ -8,9 +8,9 @@ La **version 4** étend l'architecture et les solveurs bien au-delà du TSP init
 - **Boîte à outils continue & clés aléatoires (`include/ga/real.hpp`)** : croisements **SBX**, **Laplace (LX)**, **PCX** multi-parents orthogonal, mutation polynomiale, évolution différentielle auto-adaptative **L-SHADE** (mémoire de Lehmer + archive + LPSR) et adaptateur universel **BRKGA-IPR** (*Biased Random-Key GA with Implicit Path Relinking*).
 - **Apprentissage de liaisons discret (`include/ga/linkage.hpp`)** : **Linkage Tree / GOMEA** (*Nearest-Neighbor Chain UPGMA* en $O(n^2)$ sur l'information mutuelle empirique + *Gene-pool Optimal Mixing* et *Forced Improvement*).
 - **Cinq applications CLI prêtes à l'emploi** :
-  1. **`tsp`** (`include/problems/tsp.hpp`, jusqu'à **3 000 villes**) : cascade hybride **EAX Stage I/II (`Block2` minimisant les portails `#C`) + GPX2 (*Generalized Partition Crossover 2*) en $O(n)$**, candidats $\alpha$-nearness de Held-Karp, Or-opt(1..3) en $O(|\Delta|)$, Lin-Kernighan jusqu'à profondeur 7 et 4-opt non-séquentiel.
-  2. **`cvrp`** (`include/problems/cvrp.hpp`) : routage de véhicules capacitaire hybride HGS — tour géant, décodage exact **`Split` en $O(n)$ à file monotone**, croisement SREX/OX, recherche locale 2-opt, relocate et **SWAP\*** (Vidal).
-  3. **`maxsat`** (`include/problems/maxsat.hpp`) : MAX-$k$SAT pondéré (DIMACS WCNF) et réduction Max-Cut en boîte grise — **Partition Crossover (PX)** exact sur $2^q$ composantes connexes + recherche locale WalkSAT/Tabou incrémentale en $O(\text{deg})$.
+  1. **`tsp`** (`include/problems/tsp.hpp`, jusqu'à **3 000 villes**) : cascade hybride **EAX Stage I/II (`Block2` tabou minimisant `#C`) + GPX2 (*Generalized Partition Crossover 2*, Tinós et al. 2018) en $O(n)$**, bandit UCB1 normalisé par travail par bras, candidats $\alpha$-nearness de Held-Karp, Or-opt(1..3) en $O(|\Delta|)$, Lin-Kernighan jusqu'à profondeur 7 et 4-opt non-séquentiel.
+  2. **`cvrp`** (`include/problems/cvrp.hpp`) : routage de véhicules capacitaire hybride HGS — tour géant, décodage exact **`Split` en $O(n)$ à file monotone** (`int64_t`), croisement **SREX** (*Selective Route Exchange*) / OX, recherche locale sur routes doublement chaînées à épissures $O(1)$ et **SWAP\*** (Vidal) avec cache Top-3 en mémoire $O(n)$.
+  3. **`maxsat`** (`include/problems/maxsat.hpp`) : Partial Weighted MAX-$k$SAT (DIMACS WCNF classique avec `top`, format 2022+ `h ... 0`, en-tête nu) et réduction Max-Cut — objectif **lexicographique exact `(hard_unsat, soft_unsat)`** (`int64_t` exact jusqu'à `INT64_MAX`, flottant sans dérive sinon), **Partition Crossover (PX)** exact en $O(n + \sum |c|)$ et WalkSAT/Tabou incrémental avec `good_list` + BMS(32) en $O(1)$ par sélection.
   4. **`qap`** (`include/problems/qap.hpp`) : Problème d'Affectation Quadratique (QAPLIB) — matrice de deltas **Taillard en $O(1)$** par paire, recherche tabou robuste et **Path Relinking**.
   5. **`assignment`** (`include/problems/assignment.hpp`) : problème d'affectation historique purement génétique (`const`-safe avec `Workspace` et Zobrist $O(1)$).
 
@@ -21,7 +21,7 @@ Voir [docs/RAPPORT-V4.md](docs/RAPPORT-V4.md) pour la campagne complète V4, ain
 - `include/ga/` : `core.hpp` (`Engine`, `IslandEngine`, `OperatorBandit`, `Random`, `Budget`, `View`), `real.hpp` (`LShade`, `BrkgaProblem`, SBX/PCX/LX), `linkage.hpp` (`LinkageTree` / GOMEA), `alloc_tracker.hpp`.
 - `include/problems/` : adaptateurs `tsp.hpp`, `cvrp.hpp`, `maxsat.hpp`, `qap.hpp`, `assignment.hpp`, `historical_tsp.hpp`.
 - `apps/` : exécutables CLI (`tsp.cpp`, `cvrp.cpp`, `maxsat.cpp`, `qap.cpp`, `assignment.cpp`).
-- `tests/` : tests unitaires, de propriétés, d'oracles exacts et de concurrence C++ (`test.cpp`) + validation globale Python (`validate.py`).
+- `tests/` : tests unitaires, de propriétés, d'oracles exacts, d'audit indépendant et de concurrence C++ (`test.cpp`, `audit_test.cpp`) + validation globale Python (`validate.py`).
 - `tools/export_codingame.py` : générateur de fichier autonome C++17 sans dépendance locale (< 100 Ko).
 - `codingame/` : soumissions autonomes pour *CodinGame — Travelling Salesman* (`travelling_salesman.cpp`, `travelling_salesman_v4.cpp`, `travelling_salesman_v3.cpp`, `travelling_salesman_v2.cpp`, `versions/travelling_salesman_v1.cpp`).
 - `benchmarks/` : corpus gelés (synthétiques, TSPLIB, CVRP, WCNF, QAPLIB), scripts de mesure/rapport et résultats V1 à V4.
@@ -71,7 +71,7 @@ python3 tools/export_codingame.py
 c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o travelling-salesman
 ```
 
-L'export V4 ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires pleine ligne et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome de ~87 Ko (~13 Ko sous la limite CodinGame de 100 Ko).
+L'export V4 ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome de ~97 Ko sous la limite CodinGame de 100 Ko.
 
 ## Contrôles mémoire et validation globale
 

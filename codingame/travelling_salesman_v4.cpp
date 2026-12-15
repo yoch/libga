@@ -104,6 +104,7 @@ return expired_;
 }
 bool is_timed() const noexcept { return timed_; }
 std::uint64_t limit() const noexcept { return limit_; }
+std::uint64_t remaining() const noexcept { return (expired_ || work >= limit_) ? 0 : (limit_ - work); }
 double seconds_left() const noexcept {
 return timed_ ? std::chrono::duration<double>(deadline_ - Clock::now()).count()
 : std::numeric_limits<double>::infinity();
@@ -113,15 +114,24 @@ if (expired_ || work >= limit_) { expired_ = true; return false; }
 if (timed_ && (work & 1023) == 0 && Clock::now() >= deadline_) { expired_ = true; return false; }
 ++work; return true;
 }
-Budget slice(std::uint64_t max_slice) noexcept {
+Budget slice(std::uint64_t max_slice, double max_seconds = std::numeric_limits<double>::infinity()) noexcept {
 if (stopped()) return Budget(deadline_, 0, timed_, true);
 const std::uint64_t rem = limit_ - work;
 const std::uint64_t cap = (max_slice < rem) ? max_slice : rem;
-return Budget(deadline_, cap, timed_, false);
+Clock::time_point dl = deadline_;
+if (timed_ && std::isfinite(max_seconds)) {
+const auto sub_dl = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+std::chrono::duration<double>(max_seconds > 0.0 ? max_seconds : 0.0));
+if (sub_dl < dl) dl = sub_dl;
+}
+return Budget(dl, cap, timed_, false);
 }
 void absorb(Budget const& child) noexcept {
+if (child.work > std::numeric_limits<std::uint64_t>::max() - work)
+work = std::numeric_limits<std::uint64_t>::max();
+else
 work += child.work;
-if (work >= limit_ || (timed_ && child.expired_ && child.work < child.limit_)) expired_ = true;
+if (work >= limit_ || (timed_ && Clock::now() >= deadline_)) expired_ = true;
 }
 };
 template<std::size_t K> class OperatorBandit {
@@ -186,8 +196,8 @@ bool diversity = true;
 bool crowding = false;
 bool renewal = true;
 std::uint64_t stagnation = 600;
-double elite_fraction = 0.15;    // Protected top-quality fraction in Vidal HGS biased fitness
-double diversity_weight = -1.0;  // < 0 selects automatic HGS weight (1 - n_elite / total), else explicit weight
+double elite_fraction = 0.15;
+double diversity_weight = -1.0;
 };
 struct Stats {
 std::uint64_t children = 0, accepted = 0, duplicates = 0, renewals = 0, improvements = 0, migrations = 0;
@@ -197,13 +207,42 @@ template<class P, class = void> struct GeneOf { using type = int; };
 template<class P> struct GeneOf<P, std::void_t<typename P::Gene>> { using type = typename P::Gene; };
 template<class P> using MutableGenome = View<typename GeneOf<P>::type>;
 template<class P> using ImmutableGenome = View<const typename GeneOf<P>::type>;
+template<class P, class = void> struct HasWorkspaceType : std::false_type {};
+template<class P> struct HasWorkspaceType<P, std::void_t<typename P::Workspace>> : std::true_type {};
 template<class P, class = void> struct HasWorkspace : std::false_type {};
 template<class P> struct HasWorkspace<P, std::void_t<typename P::Workspace,
-std::enable_if_t<std::is_convertible<decltype(std::declval<const P&>().make_workspace()), typename P::Workspace>::value>>> : std::true_type {};
+std::enable_if_t<
+std::is_same<std::decay_t<decltype(std::declval<const P&>().make_workspace())>, typename P::Workspace>::value ||
+std::is_convertible<decltype(std::declval<const P&>().make_workspace()), typename P::Workspace>::value
+>>> : std::true_type {};
 template<class P, bool = HasWorkspace<P>::value> struct WorkspaceOf { using type = EmptyWorkspace; };
 template<class P> struct WorkspaceOf<P, true> { using type = typename P::Workspace; };
 template<class P> using WorkspaceRef = typename WorkspaceOf<P>::type&;
 namespace detail {
+template<class P> using PlainRef = std::conditional_t<HasWorkspace<P>::value, const P&, P&>;
+template<class S, class = void> struct ScoreTraits {
+static bool is_finite(S const& s) noexcept {
+if constexpr (std::is_floating_point<S>::value) return std::isfinite(s);
+else return true;
+}
+template<Objective D> static S worst() noexcept {
+if constexpr (std::is_floating_point<S>::value) {
+return (D == Objective::minimize) ? std::numeric_limits<S>::infinity()
+: -std::numeric_limits<S>::infinity();
+} else {
+return (D == Objective::minimize) ? std::numeric_limits<S>::max()
+: std::numeric_limits<S>::lowest();
+}
+}
+};
+template<class S> struct ScoreTraits<S, std::void_t<
+decltype(S::worst_min()), decltype(S::worst_max()), decltype(std::declval<S const&>().is_finite())>> {
+static bool is_finite(S const& s) noexcept { return static_cast<bool>(s.is_finite()); }
+template<Objective D> static S worst() noexcept {
+if constexpr (D == Objective::minimize) return S::worst_min();
+else return S::worst_max();
+}
+};
 template<class P, class = void> struct HasInitWs : std::false_type {};
 template<class P> struct HasInitWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
 decltype(std::declval<P&>().initialize(
@@ -212,6 +251,12 @@ template<class P, class = void> struct HasEvalWs : std::false_type {};
 template<class P> struct HasEvalWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
 decltype(std::declval<P&>().evaluate(
 std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>> : std::true_type {};
+template<class P, bool = HasEvalWs<P>::value> struct ScoreOf {
+using type = std::decay_t<decltype(std::declval<PlainRef<P>>().evaluate(std::declval<ImmutableGenome<P>>()))>;
+};
+template<class P> struct ScoreOf<P, true> {
+using type = std::decay_t<decltype(std::declval<P&>().evaluate(std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>;
+};
 template<class P, class = void> struct HasCrossWs : std::false_type {};
 template<class P> struct HasCrossWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
 decltype(std::declval<P&>().crossover(
@@ -227,50 +272,66 @@ decltype(std::declval<P&>().recombine(
 std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<MutableGenome<P>>(),
 std::declval<WorkspaceRef<P>>(), std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
 template<class P, class = void> struct HasRecombinePlain : std::false_type {};
-template<class P> struct HasRecombinePlain<P, std::void_t<decltype(std::declval<P&>().recombine(
+template<class P> struct HasRecombinePlain<P, std::void_t<decltype(std::declval<PlainRef<P>>().recombine(
 std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<MutableGenome<P>>(),
 std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
 template<class P, class = void> struct HasFeedbackWs : std::false_type {};
 template<class P> struct HasFeedbackWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
 decltype(std::declval<P&>().on_polished(
-std::declval<WorkspaceRef<P>>(), 0.0, 0.0))>> : std::true_type {};
+std::declval<WorkspaceRef<P>>(), std::declval<typename ScoreOf<P>::type const&>(), std::declval<typename ScoreOf<P>::type const&>()))>> : std::true_type {};
 template<class P, class = void> struct HasImproveWs : std::false_type {};
 template<class P> struct HasImproveWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
 decltype(std::declval<P&>().improve(
-std::declval<MutableGenome<P>>(), std::declval<double&>(), std::declval<WorkspaceRef<P>>(),
+std::declval<MutableGenome<P>>(), std::declval<typename ScoreOf<P>::type&>(), std::declval<WorkspaceRef<P>>(),
 std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
 template<class P, class = void> struct HasImprovePlain : std::false_type {};
-template<class P> struct HasImprovePlain<P, std::void_t<decltype(std::declval<P&>().improve(
-std::declval<MutableGenome<P>>(), std::declval<double&>(), std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
+template<class P> struct HasImprovePlain<P, std::void_t<decltype(std::declval<PlainRef<P>>().improve(
+std::declval<MutableGenome<P>>(), std::declval<typename ScoreOf<P>::type&>(), std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
 template<class P, class = void> struct HasDistanceWs : std::false_type {};
 template<class P> struct HasDistanceWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
-decltype(std::declval<P&>().distance(
-std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>> : std::true_type {};
+std::enable_if_t<std::is_convertible<decltype(std::declval<P&>().distance(
+std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>())), double>::value>>> : std::true_type {};
 template<class P, class = void> struct HasDistancePlain : std::false_type {};
-template<class P> struct HasDistancePlain<P, std::void_t<decltype(std::declval<P&>().distance(
-std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>()))>> : std::true_type {};
+template<class P> struct HasDistancePlain<P, std::void_t<
+std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().distance(
+std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>())), double>::value>>> : std::true_type {};
 template<class P, class = void> struct HasSameWs : std::false_type {};
 template<class P> struct HasSameWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
-decltype(std::declval<P&>().same(
-std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>> : std::true_type {};
+std::enable_if_t<std::is_convertible<decltype(std::declval<P&>().same(
+std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>())), bool>::value>>> : std::true_type {};
 template<class P, class = void> struct HasSamePlain : std::false_type {};
-template<class P> struct HasSamePlain<P, std::void_t<decltype(std::declval<P&>().same(
-std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>()))>> : std::true_type {};
+template<class P> struct HasSamePlain<P, std::void_t<
+std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().same(
+std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>())), bool>::value>>> : std::true_type {};
 template<class P, class = void> struct HasHashWs : std::false_type {};
 template<class P> struct HasHashWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
-decltype(std::declval<P&>().hash(
-std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>> : std::true_type {};
+std::enable_if_t<std::is_convertible<decltype(std::declval<P&>().hash(
+std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>())), std::uint64_t>::value>>> : std::true_type {};
 template<class P, class = void> struct HasHashPlain : std::false_type {};
-template<class P> struct HasHashPlain<P, std::void_t<decltype(std::declval<P&>().hash(
-std::declval<ImmutableGenome<P>>()))>> : std::true_type {};
-} // namespace detail
+template<class P> struct HasHashPlain<P, std::void_t<
+std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().hash(
+std::declval<ImmutableGenome<P>>())), std::uint64_t>::value>>> : std::true_type {};
+template<class P, class = void> struct HasValidWs : std::false_type {};
+template<class P> struct HasValidWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
+std::enable_if_t<std::is_convertible<decltype(std::declval<P&>().valid(
+std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>())), bool>::value>>> : std::true_type {};
+template<class P, class = void> struct HasValidPlain : std::false_type {};
+template<class P> struct HasValidPlain<P, std::void_t<
+std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().valid(
+std::declval<ImmutableGenome<P>>())), bool>::value>>> : std::true_type {};
+}
 template<class P, class = void> struct HasImprove : std::bool_constant<detail::HasImproveWs<P>::value || detail::HasImprovePlain<P>::value> {};
 template<class P, class = void> struct HasDistance : std::bool_constant<detail::HasDistanceWs<P>::value || detail::HasDistancePlain<P>::value> {};
 template<class P, class = void> struct HasSame : std::bool_constant<detail::HasSameWs<P>::value || detail::HasSamePlain<P>::value> {};
 template<class P, class = void> struct HasHash : std::bool_constant<detail::HasHashWs<P>::value || detail::HasHashPlain<P>::value> {};
 template<class P, class = void> struct HasRecombine : std::bool_constant<detail::HasRecombineWs<P>::value || detail::HasRecombinePlain<P>::value> {};
+template<class P, class = void> struct HasValid : std::bool_constant<detail::HasValidWs<P>::value || detail::HasValidPlain<P>::value> {};
+template<class P> using ScoreOf = typename detail::ScoreOf<P>::type;
 template<class Problem, Objective Direction = Objective::minimize> class Engine {
+static_assert(!HasWorkspaceType<Problem>::value || HasWorkspace<Problem>::value,
+"Problem defines struct Workspace but lacks 'Workspace make_workspace() const'");
 using Gene = typename GeneOf<Problem>::type;
+using Score = ScoreOf<Problem>;
 using Genes = View<Gene>;
 using ConstGenes = View<const Gene>;
 using Ws = typename WorkspaceOf<Problem>::type;
@@ -279,19 +340,35 @@ Problem& problem_;
 Config config_;
 bool track_diversity_;
 Random rng_;
-std::size_t n_, count_ = 0;
+std::size_t n_, count_ = 0, init_ordinal_ = 0;
+bool init_exhausted_ = false;
 Ws workspace_;
 std::vector<Gene> population_, child_, best_;
-std::vector<double> fitness_, distances_, child_dist_, novelty_;
+std::vector<Score> fitness_;
+std::vector<double> distances_, child_dist_, novelty_;
 std::vector<std::size_t> order_, diversity_order_, diversity_rank_;
 std::vector<std::uint64_t> hashes_;
-std::vector<std::size_t> hash_table_; // Open-addressed table storing (slot + 1), 0 = empty
+std::vector<std::size_t> hash_table_;
 std::size_t hash_mask_ = 0;
-double best_score_;
+Score best_score_;
 std::uint64_t stale_ = 0;
 static Ws init_ws(Problem& p) {
 if constexpr (HasWorkspace<Problem>::value) return p.make_workspace();
 else { (void)p; return EmptyWorkspace{}; }
+}
+static std::size_t validate_config(std::size_t n, Config const& cfg) {
+if (!n || cfg.population < 2 || cfg.tournament < 1 || (cfg.renewal && cfg.stagnation < 1) ||
+!std::isfinite(cfg.elite_fraction) || cfg.elite_fraction < 0.0 || cfg.elite_fraction > 1.0 ||
+!std::isfinite(cfg.diversity_weight))
+throw std::invalid_argument("nonempty genome, population >=2, tournament >=1, stagnation >=1, elite_fraction in [0,1] and finite diversity_weight required");
+if (cfg.population > std::numeric_limits<std::size_t>::max() - 1)
+throw std::invalid_argument("population overflow");
+return n;
+}
+static std::size_t checked_mul(std::size_t a, std::size_t b) {
+if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a)
+throw std::invalid_argument("buffer size overflow");
+return a * b;
 }
 static std::size_t next_pow2_table(std::size_t pop) {
 if (pop > (std::numeric_limits<std::size_t>::max() >> 3))
@@ -300,53 +377,64 @@ std::size_t cap = 8;
 while (cap < pop * 4) cap <<= 1;
 return cap;
 }
-bool better(double a, double b) const noexcept {
+static bool better(Score const& a, Score const& b) noexcept {
 if constexpr (Direction == Objective::minimize) return a < b;
 else return a > b;
+}
+static bool score_finite(Score const& s) noexcept {
+return detail::ScoreTraits<Score>::is_finite(s);
 }
 Genes individual(std::size_t i) noexcept { return {population_.data() + i * n_, n_}; }
 ConstGenes individual(std::size_t i) const noexcept { return {population_.data() + i * n_, n_}; }
 void call_initialize(Genes x, std::size_t ordinal) {
 if constexpr (detail::HasInitWs<Problem>::value) problem_.initialize(x, workspace_, rng_, ordinal);
-else problem_.initialize(x, rng_, ordinal);
+else static_cast<detail::PlainRef<Problem>>(problem_).initialize(x, rng_, ordinal);
 }
-double call_evaluate(ConstGenes x) {
+Score call_evaluate(ConstGenes x) {
 if constexpr (detail::HasEvalWs<Problem>::value) return problem_.evaluate(x, workspace_);
-else return problem_.evaluate(x);
+else return static_cast<detail::PlainRef<Problem>>(problem_).evaluate(x);
+}
+bool call_valid(ConstGenes x) {
+if constexpr (detail::HasValidWs<Problem>::value) return static_cast<bool>(problem_.valid(x, workspace_));
+else if constexpr (detail::HasValidPlain<Problem>::value) return static_cast<bool>(static_cast<detail::PlainRef<Problem>>(problem_).valid(x));
+else { (void)x; return true; }
 }
 void call_variation(ConstGenes a, ConstGenes b, Genes out, Budget& budget) {
 if constexpr (detail::HasRecombineWs<Problem>::value) {
 problem_.recombine(a, b, out, workspace_, rng_, budget);
 } else if constexpr (detail::HasRecombinePlain<Problem>::value) {
-problem_.recombine(a, b, out, rng_, budget);
+static_cast<detail::PlainRef<Problem>>(problem_).recombine(a, b, out, rng_, budget);
 } else {
 if constexpr (detail::HasCrossWs<Problem>::value) problem_.crossover(a, b, out, workspace_, rng_, budget);
-else problem_.crossover(a, b, out, rng_, budget);
+else static_cast<detail::PlainRef<Problem>>(problem_).crossover(a, b, out, rng_, budget);
 if constexpr (detail::HasMutateWs<Problem>::value) problem_.mutate(out, workspace_, rng_);
-else problem_.mutate(out, rng_);
+else static_cast<detail::PlainRef<Problem>>(problem_).mutate(out, rng_);
 }
 }
 double distance(ConstGenes a, ConstGenes b) {
-if constexpr (detail::HasDistanceWs<Problem>::value) return problem_.distance(a, b, workspace_);
-else if constexpr (detail::HasDistancePlain<Problem>::value) return problem_.distance(a, b);
+double d;
+if constexpr (detail::HasDistanceWs<Problem>::value) d = problem_.distance(a, b, workspace_);
+else if constexpr (detail::HasDistancePlain<Problem>::value) d = static_cast<detail::PlainRef<Problem>>(problem_).distance(a, b);
 else {
 std::size_t diff = 0;
 for (std::size_t i = 0; i < n_; ++i) diff += (a[i] != b[i]);
-return double(diff) / n_;
+d = double(diff) / double(n_);
 }
+if (!std::isfinite(d) || d < 0.0) throw std::domain_error("invalid nonfinite or negative distance");
+return d;
 }
 bool same_genome(ConstGenes a, ConstGenes b) {
-if constexpr (detail::HasSameWs<Problem>::value) return problem_.same(a, b, workspace_);
-else if constexpr (detail::HasSamePlain<Problem>::value) return problem_.same(a, b);
-else if constexpr (HasDistance<Problem>::value) return distance(a, b) == 0;
+if constexpr (detail::HasSameWs<Problem>::value) return static_cast<bool>(problem_.same(a, b, workspace_));
+else if constexpr (detail::HasSamePlain<Problem>::value) return static_cast<bool>(static_cast<detail::PlainRef<Problem>>(problem_).same(a, b));
+else if constexpr (HasDistance<Problem>::value) return distance(a, b) == 0.0;
 else return std::equal(a.begin(), a.end(), b.begin());
 }
 std::uint64_t compute_hash(ConstGenes x) {
 if constexpr (detail::HasHashWs<Problem>::value) {
-const std::uint64_t h = problem_.hash(x, workspace_);
+const std::uint64_t h = static_cast<std::uint64_t>(problem_.hash(x, workspace_));
 return h ? h : 1;
 } else if constexpr (detail::HasHashPlain<Problem>::value) {
-const std::uint64_t h = problem_.hash(x);
+const std::uint64_t h = static_cast<std::uint64_t>(static_cast<detail::PlainRef<Problem>>(problem_).hash(x));
 return h ? h : 1;
 } else {
 (void)x;
@@ -385,24 +473,24 @@ hash_table_[empty] = 0;
 hashes_[slot] = 0;
 } else { (void)slot; }
 }
-bool hash_contains_duplicate(ConstGenes x, std::uint64_t h, std::size_t skip) {
+bool hash_contains_duplicate(ConstGenes x, std::uint64_t h, std::size_t skip, bool count_dup) {
 if constexpr (use_hash_) {
 std::size_t pos = static_cast<std::size_t>(h) & hash_mask_;
 while (hash_table_[pos] != 0) {
 const std::size_t s = hash_table_[pos] - 1;
 if (s != skip && hashes_[s] == h && same_genome(x, readonly(individual(s)))) {
-++stats.duplicates;
+if (count_dup) ++stats.duplicates;
 return true;
 }
 pos = (pos + 1) & hash_mask_;
 }
 return false;
 } else {
-(void)x; (void)h; (void)skip;
+(void)x; (void)h; (void)skip; (void)count_dup;
 return false;
 }
 }
-void record(ConstGenes x, double score) {
+void record(ConstGenes x, Score const& score) {
 if (better(score, best_score_)) {
 copy(x, {best_.data(), n_});
 best_score_ = score;
@@ -410,16 +498,19 @@ best_score_ = score;
 stale_ = 0;
 }
 }
-double polish(Genes x, Budget& budget) {
-double score = call_evaluate(readonly(x));
+Score polish(Genes x, Budget& budget) {
+Score score = call_evaluate(readonly(x));
+if (!score_finite(score)) throw std::domain_error("nonfinite fitness");
+if (!budget.stopped()) {
 if constexpr (detail::HasImproveWs<Problem>::value) {
 problem_.improve(x, score, workspace_, rng_, budget);
 score = call_evaluate(readonly(x));
 } else if constexpr (detail::HasImprovePlain<Problem>::value) {
-problem_.improve(x, score, rng_, budget);
+static_cast<detail::PlainRef<Problem>>(problem_).improve(x, score, rng_, budget);
 score = call_evaluate(readonly(x));
 }
-if (!std::isfinite(score)) throw std::domain_error("nonfinite fitness");
+if (!score_finite(score)) throw std::domain_error("nonfinite fitness");
+}
 return score;
 }
 std::size_t parent() {
@@ -430,14 +521,14 @@ if (!better(fitness_[selected], fitness_[candidate])) selected = candidate;
 }
 return selected;
 }
-bool is_duplicate(ConstGenes x, std::uint64_t h, std::size_t skip) {
+bool is_duplicate(ConstGenes x, std::uint64_t h, std::size_t skip, bool count_dup = true) {
 if constexpr (use_hash_) {
-if (hash_contains_duplicate(x, h, skip)) return true;
+if (hash_contains_duplicate(x, h, skip, count_dup)) return true;
 if (track_diversity_) {
 for (std::size_t i = 0; i < count_; ++i) {
 if (i == skip) continue;
 const double d = distance(x, readonly(individual(i)));
-if (d == 0) { ++stats.duplicates; return true; }
+if (d == 0.0) { if (count_dup) ++stats.duplicates; return true; }
 child_dist_[i] = d;
 }
 }
@@ -447,21 +538,24 @@ for (std::size_t i = 0; i < count_; ++i) {
 if (i == skip) continue;
 if (track_diversity_) {
 const double d = distance(x, readonly(individual(i)));
-if (d == 0) { ++stats.duplicates; return true; }
+if (d == 0.0) { if (count_dup) ++stats.duplicates; return true; }
 child_dist_[i] = d;
 } else if (same_genome(x, readonly(individual(i)))) {
-++stats.duplicates; return true;
+if (count_dup) ++stats.duplicates;
+return true;
 }
 }
 return false;
 }
 }
-void commit(std::size_t slot, ConstGenes x, double score, std::uint64_t h) {
+void commit(std::size_t slot, ConstGenes x, Score const& score, std::uint64_t h, bool count_acc = true) {
+const bool appending = (slot == count_);
 if constexpr (use_hash_) {
-if (slot < count_) hash_erase(slot);
+if (!appending) hash_erase(slot);
 }
 copy(x, individual(slot));
 fitness_[slot] = score;
+if (appending) ++count_;
 if constexpr (use_hash_) hash_insert(slot, h);
 if (track_diversity_) {
 const auto P = config_.population;
@@ -470,21 +564,27 @@ const double d = (j == slot) ? 0.0 : child_dist_[j];
 distances_[slot * P + j] = distances_[j * P + slot] = d;
 }
 }
-++stats.accepted;
+if (count_acc) ++stats.accepted;
 }
-bool insert(ConstGenes cand, double score) {
+bool insert(ConstGenes cand, Score const& score, bool count_dup = true) {
+if (count_ < config_.population) {
+const auto h = compute_hash(cand);
+if (is_duplicate(cand, h, count_, count_dup)) return false;
+commit(count_, cand, score, h);
+return true;
+}
 if (!track_diversity_ || count_ <= 2) {
 std::size_t victim = 0;
 for (std::size_t i = 1; i < count_; ++i)
 if (better(fitness_[victim], fitness_[i]) || (fitness_[victim] == fitness_[i] && i > victim)) victim = i;
 if (!better(score, fitness_[victim])) return false;
 const auto h = compute_hash(cand);
-if (is_duplicate(cand, h, count_)) return false;
+if (is_duplicate(cand, h, count_, count_dup)) return false;
 commit(victim, cand, score, h);
 return true;
 }
 const auto h = compute_hash(cand);
-if (is_duplicate(cand, h, count_)) return false;
+if (is_duplicate(cand, h, count_, count_dup)) return false;
 const auto P = config_.population;
 const std::size_t total = count_ + 1;
 const double inf = std::numeric_limits<double>::infinity();
@@ -533,9 +633,10 @@ public:
 Stats stats;
 Engine(Problem& problem, std::uint64_t seed, Config config = {}) :
 problem_(problem), config_(config), track_diversity_(config.diversity && !config.crowding),
-rng_(seed), n_(problem.size()), workspace_(init_ws(problem)),
-population_(config.population * n_), child_(n_), best_(n_), fitness_(config.population + 1),
-distances_(track_diversity_ ? config.population * config.population : 0, 0.0),
+rng_(seed), n_(validate_config(problem.size(), config)), workspace_(init_ws(problem)),
+population_(checked_mul(config.population, n_)), child_(n_), best_(n_),
+fitness_(config.population + 1, detail::ScoreTraits<Score>::template worst<Direction>()),
+distances_(track_diversity_ ? checked_mul(config.population, config.population) : 0, 0.0),
 child_dist_(track_diversity_ ? config.population : 0),
 novelty_(track_diversity_ ? config.population + 1 : 0),
 order_(config.population + 1),
@@ -544,32 +645,30 @@ diversity_rank_(track_diversity_ ? config.population + 1 : 0),
 hashes_(use_hash_ ? config.population : 0, 0),
 hash_table_(use_hash_ ? next_pow2_table(config.population) : 0, 0),
 hash_mask_(use_hash_ ? (hash_table_.size() - 1) : 0),
-best_score_(Direction == Objective::minimize ? std::numeric_limits<double>::infinity()
-: -std::numeric_limits<double>::infinity()) {
-if (!n_ || config.population < 2 || config.tournament < 1 || (config.renewal && config.stagnation < 1) ||
-!std::isfinite(config.elite_fraction) || config.elite_fraction < 0.0 || config.elite_fraction > 1.0 ||
-!std::isfinite(config.diversity_weight))
-throw std::invalid_argument("nonempty genome, population >=2, tournament >=1, stagnation >=1, elite_fraction in [0,1] and finite diversity_weight required");
-}
+best_score_(detail::ScoreTraits<Score>::template worst<Direction>()) {}
 void initialize(Budget& budget) {
-if (count_ >= config_.population) return;
-const std::size_t old_count = count_;
-for (std::size_t i = old_count; i < config_.population; ++i) {
-if (i && budget.stopped()) break;
-call_initialize(individual(i), i);
-fitness_[i] = polish(individual(i), budget);
-const auto h = compute_hash(readonly(individual(i)));
-++count_;
-if constexpr (use_hash_) hash_insert(i, h);
-record(readonly(individual(i)), fitness_[i]);
+if (count_ >= config_.population || init_exhausted_) return;
+const std::size_t max_consec_dups = std::max<std::size_t>(8, config_.population);
+std::size_t consec_dups = 0;
+while (count_ < config_.population) {
+if (count_ > 0) {
+if (budget.stopped() || !budget.tick()) break;
+} else {
+(void)budget.tick();
 }
-if (track_diversity_ && count_ > old_count) {
-const auto P = config_.population;
-for (std::size_t i = old_count; i < count_; ++i) {
-distances_[i * P + i] = 0.0;
-for (std::size_t j = 0; j < i; ++j) {
-const double d = distance(readonly(individual(i)), readonly(individual(j)));
-distances_[i * P + j] = distances_[j * P + i] = d;
+const Genes cv{child_.data(), n_};
+call_initialize(cv, init_ordinal_++);
+const Score score = polish(cv, budget);
+const ConstGenes ccv = readonly(cv);
+record(ccv, score);
+const auto h = compute_hash(ccv);
+if (!is_duplicate(ccv, h, count_, true)) {
+commit(count_, ccv, score, h, false);
+consec_dups = 0;
+} else {
+if (++consec_dups >= max_consec_dups) {
+init_exhausted_ = true;
+break;
 }
 }
 }
@@ -585,13 +684,15 @@ std::sort(order_.begin(), order_.begin() + count_, [&](auto a, auto b) {
 return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
 });
 const std::size_t k_renew = std::min(count_ - 1, std::max(std::size_t(1), count_ / 4));
-for (std::size_t i = 0; i < k_renew && !budget.stopped(); ++i) {
+for (std::size_t i = 0; i < k_renew; ++i) {
+if (i > 0 && (budget.stopped() || !budget.tick())) break;
 const std::size_t slot = order_[count_ - 1 - i];
-call_initialize({child_.data(), n_}, count_ + stats.renewals);
-const auto score = polish({child_.data(), n_}, budget);
-record({child_.data(), n_}, score);
-const auto h = compute_hash({child_.data(), n_});
-if (!is_duplicate({child_.data(), n_}, h, slot)) commit(slot, {child_.data(), n_}, score, h);
+call_initialize({child_.data(), n_}, init_ordinal_++);
+const Score score = polish({child_.data(), n_}, budget);
+const ConstGenes cv{child_.data(), n_};
+record(cv, score);
+const auto h = compute_hash(cv);
+if (!is_duplicate(cv, h, slot, true)) commit(slot, cv, score, h);
 ++stats.renewals;
 }
 crowd_pos = count_;
@@ -612,57 +713,40 @@ a = parent();
 b = parent();
 if (count_ > 1 && b == a) b = (a + 1 + rng_.index(count_ - 1)) % count_;
 }
-const double parent_score = fitness_[a];
+const Score parent_score = fitness_[a];
+const Score b_score = fitness_[b];
 call_variation(readonly(individual(a)), readonly(individual(b)), {child_.data(), n_}, budget);
-const auto score = polish({child_.data(), n_}, budget);
+const Score score = polish({child_.data(), n_}, budget);
 if constexpr (detail::HasFeedbackWs<Problem>::value) {
-const double ref_score = better(fitness_[b], parent_score) ? fitness_[b] : parent_score;
+const Score ref_score = better(b_score, parent_score) ? b_score : parent_score;
 problem_.on_polished(workspace_, ref_score, score);
 }
 ++stats.children;
-record({child_.data(), n_}, score);
 const ConstGenes cv{child_.data(), n_};
+record(cv, score);
 if (config_.crowding && count_ > 1) {
-if (better(score, fitness_[a])) {
+if (count_ < config_.population) {
 const auto h = compute_hash(cv);
-if (!is_duplicate(cv, h, count_)) commit(a, cv, score, h);
+if (!is_duplicate(cv, h, count_, true)) commit(count_, cv, score, h);
+} else if (better(score, fitness_[a])) {
+const auto h = compute_hash(cv);
+if (!is_duplicate(cv, h, count_, true)) commit(a, cv, score, h);
 }
 } else {
-insert(cv, score);
+insert(cv, score, true);
 }
 }
 }
-}
-bool inject(ConstGenes migrant, double score) {
-if (migrant.size != n_ || !std::isfinite(score) || count_ <= 1) return false;
-if (config_.crowding) {
-std::size_t victim = 0;
-for (std::size_t i = 1; i < count_; ++i)
-if (better(fitness_[victim], fitness_[i]) || (fitness_[victim] == fitness_[i] && i > victim)) victim = i;
-if (!better(score, fitness_[victim])) return false;
-const auto h = compute_hash(migrant);
-if (is_duplicate(migrant, h, count_)) return false;
-commit(victim, migrant, score, h);
-record(migrant, score);
-++stats.migrations;
-return true;
-}
-if (insert(migrant, score)) {
-record(migrant, score);
-++stats.migrations;
-return true;
-}
-return false;
 }
 Ws& workspace() noexcept { return workspace_; }
 const Ws& workspace() const noexcept { return workspace_; }
 ConstGenes best() const noexcept { return {best_.data(), n_}; }
-double best_score() const noexcept { return best_score_; }
+Score best_score() const noexcept { return best_score_; }
 std::size_t population_size() const noexcept { return count_; }
 ConstGenes member(std::size_t i) const noexcept { return individual(i); }
-double member_score(std::size_t i) const noexcept { return fitness_[i]; }
+Score member_score(std::size_t i) const noexcept { return fitness_[i]; }
 };
-} // namespace ga
+}
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -706,12 +790,22 @@ std::vector<int> eu, ev, colour, paired_u, paired_v;
 std::vector<int> cycle, edge_used, cycle_starts;
 std::vector<double> cycle_deltas;
 std::vector<int> v_links, tabu, active_eset, best_eset;
-std::vector<int> ar, head_minus, prev_minus, head_plus, prev_plus, gpx_buf;
-std::vector<std::uint64_t> pref_a, pref_b;
+std::vector<int> gpx_pos_a, gpx_ghost, gpx_real;
+std::vector<int> gpx_anext, gpx_aprev, gpx_bnext, gpx_bprev, gpx_aseq, gpx_bseq;
+std::vector<int> gpx_comp, gpx_q, gpx_mate, gpx_ca, gpx_cb, gpx_dsu, gpx_remap;
+std::vector<int> gpx_cut_u, gpx_cut_v, gpx_cut_head, gpx_cut_nxt, gpx_cut_to;
+std::vector<int> gpx_mstamp, gpx_mcnt, gpx_brev, gpx_buf;
+std::vector<double> gpx_cost_a, gpx_cost_b;
+std::vector<unsigned char> gpx_feas, gpx_use_b;
+std::vector<std::array<int, 2>> gpx_cadj;
+int gpx_stamp = 1;
 std::array<std::uint64_t, 256> polished_hashes{};
 std::size_t polished_pos = 0;
-ga::OperatorBandit<2> bandit{0.985, 0.25}; // Arm 0: EAX-1AB/Brood, Arm 1: EAX-Block2 + GPX2
+std::uint64_t dirty_tour_hash = 0;
+ga::OperatorBandit<2> bandit{0.985, 0.25};
 std::size_t last_arm = 0;
+std::uint64_t arm_work_start = 0, last_arm_work = 1;
+std::array<double, 2> arm_work_ema{{20000.0, 20000.0}};
 bool last_arm_valid = false;
 bool tadj_valid = false;
 bool dirty_valid = false;
@@ -725,15 +819,19 @@ adjacency(n), base_adj(n), incidence(n),
 eu(2 * n), ev(2 * n), colour(2 * n), paired_u(2 * n), paired_v(2 * n),
 cycle(2 * n), edge_used(2 * n), cycle_starts(n + 1), cycle_deltas(n),
 v_links(n, 0), tabu(n + 1, 0), active_eset(n + 1, 0), best_eset(n + 1, 0),
-ar(n + 1), head_minus(n, -1), prev_minus(n + 1, -1), head_plus(n, -1), prev_plus(n + 1, -1),
-gpx_buf(n), pref_a(n + 1, 0), pref_b(n + 1, 0) {}
+gpx_pos_a(n), gpx_ghost(n), gpx_real(2 * n),
+gpx_anext(2 * n), gpx_aprev(2 * n), gpx_bnext(2 * n), gpx_bprev(2 * n),
+gpx_aseq(2 * n), gpx_bseq(2 * n), gpx_comp(2 * n), gpx_q(2 * n), gpx_mate(2 * n),
+gpx_ca(2 * n), gpx_cb(2 * n), gpx_dsu(2 * n), gpx_remap(2 * n),
+gpx_cut_u(2 * n), gpx_cut_v(2 * n), gpx_cut_head(2 * n), gpx_cut_nxt(4 * n), gpx_cut_to(4 * n),
+gpx_mstamp(2 * n, 0), gpx_mcnt(2 * n, 0), gpx_brev(n), gpx_buf(n),
+gpx_cost_a(2 * n), gpx_cost_b(2 * n), gpx_feas(2 * n), gpx_use_b(2 * n), gpx_cadj(2 * n) {}
 };
 private:
 int n_, k_, ka_;
 TspConfig config_;
 std::vector<double> dist_;
 std::vector<Neighbor> near_, alpha_near_;
-std::vector<std::uint64_t> vzobrist_;
 static int validate_args(std::size_t sz, TspConfig const& cfg) {
 if (sz < 1 || sz > 3000 || cfg.neighbours < 1 || cfg.lk_depth < 0 || cfg.lk_depth > 7)
 throw std::invalid_argument("TSP size in 1..3000, positive neighbours and lk_depth in 0..7 required");
@@ -776,6 +874,7 @@ const int u = mod[i], v = mod[after(i)], p = ws.pos[u];
 if (base[after(p)] != v && base[before(p)] != v) { mark(u); mark(v); any_diff = true; }
 }
 ws.dirty_valid = any_diff || !reset;
+ws.dirty_tour_hash = ws.dirty_valid ? hash(mod) : 0;
 }
 void positions(ga::ConstGenes x, Workspace& ws) const noexcept {
 for (int i = 0; i < n_; ++i) ws.pos[x[i]] = i;
@@ -1412,119 +1511,255 @@ assert(p == n_);
 std::copy(ws.temp.begin(), ws.temp.end(), x.begin());
 normalize(x);
 }
-int gpx2_scan(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws, int rot,
-int* first_portal_out, ga::Budget* budget) const {
-for (int t = 0; t < n_; ++t) {
-int idx = rot + t; if (idx >= n_) idx -= n_;
-ws.ar[t] = a[idx];
-ws.pref_a[t + 1] = ws.pref_a[t] ^ vzobrist_[ws.ar[t]];
+int gpx2_pass(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws,
+bool split_deg4, double& gain_out, ga::Budget* budget) const {
+gain_out = 0.0;
+if (budget && !budget->tick()) return 0;
+for (int i = 0; i < n_; ++i) { ws.gpx_pos_a[a[i]] = i; ws.pos[b[i]] = i; }
+int V = n_;
+for (int v = 0; v < n_; ++v) {
+ws.gpx_ghost[v] = -1;
+ws.gpx_real[v] = v;
+if (split_deg4) {
+const int pa = ws.gpx_pos_a[v], pb = ws.pos[v];
+const int ap = a[before(pa)], an = a[after(pa)];
+const int bp = b[before(pb)], bn = b[after(pb)];
+const bool c_prev = (ap == bp || ap == bn);
+const bool c_next = (an == bp || an == bn);
+if (!c_prev && !c_next) {
+ws.gpx_ghost[v] = V;
+ws.gpx_real[V] = v;
+++V;
 }
-ws.ar[n_] = ws.ar[0];
-std::fill(ws.head_minus.begin(), ws.head_minus.end(), -1);
-std::fill(ws.head_plus.begin(), ws.head_plus.end(), -1);
-auto cyclic_xor_b = [&](int start, int cnt) noexcept -> std::uint64_t {
-if (cnt <= 0) return 0;
-const int end = start + cnt;
-if (end <= n_) return ws.pref_b[end] ^ ws.pref_b[start];
-return (ws.pref_b[n_] ^ ws.pref_b[start]) ^ ws.pref_b[end - n_];
+}
+}
+int len_a = 0, len_b = 0;
+for (int i = 0; i < n_; ++i) {
+const int v = a[i];
+ws.gpx_aseq[len_a++] = v;
+if (ws.gpx_ghost[v] >= 0) ws.gpx_aseq[len_a++] = ws.gpx_ghost[v];
+}
+for (int i = 0; i < n_; ++i) {
+const int v = b[i];
+ws.gpx_bseq[len_b++] = v;
+if (ws.gpx_ghost[v] >= 0) ws.gpx_bseq[len_b++] = ws.gpx_ghost[v];
+}
+assert(len_a == V && len_b == V);
+for (int i = 0; i < V; ++i) {
+const int u = ws.gpx_aseq[i], v = ws.gpx_aseq[(i + 1 == V) ? 0 : i + 1];
+ws.gpx_anext[u] = v; ws.gpx_aprev[v] = u;
+}
+for (int i = 0; i < V; ++i) {
+const int u = ws.gpx_bseq[i], v = ws.gpx_bseq[(i + 1 == V) ? 0 : i + 1];
+ws.gpx_bnext[u] = v; ws.gpx_bprev[v] = u;
+}
+auto is_common = [&](int u, int v) noexcept -> bool {
+return (ws.gpx_anext[u] == v || ws.gpx_aprev[u] == v) &&
+(ws.gpx_bnext[u] == v || ws.gpx_bprev[u] == v);
 };
-int cursor = 0, out_p = 0, switched = 0;
-auto push_bucket = [&](int t) noexcept {
-if (t >= n_) return;
-const int pb = ws.pos[ws.ar[t]];
-const int nxt_a = ws.ar[t + 1];
-if (b[after(pb)] != nxt_a) {
-int dm = pb - t; if (dm < 0) dm += n_;
-ws.prev_minus[t] = ws.head_minus[dm];
-ws.head_minus[dm] = t;
+std::fill(ws.gpx_comp.begin(), ws.gpx_comp.begin() + V, -1);
+int num_comps = 0;
+for (int u = 0; u < V; ++u) {
+if (ws.gpx_comp[u] >= 0) continue;
+if (is_common(u, ws.gpx_anext[u]) && is_common(u, ws.gpx_aprev[u])) continue;
+int qh = 0, qt = 0;
+ws.gpx_q[qt++] = u;
+ws.gpx_comp[u] = num_comps;
+while (qh < qt) {
+const int cur = ws.gpx_q[qh++];
+const int nbs[4] = {ws.gpx_anext[cur], ws.gpx_aprev[cur], ws.gpx_bnext[cur], ws.gpx_bprev[cur]};
+for (int w : nbs) {
+if (ws.gpx_comp[w] < 0 && !is_common(cur, w)) {
+ws.gpx_comp[w] = num_comps;
+ws.gpx_q[qt++] = w;
 }
-if (b[before(pb)] != nxt_a) {
-int dp = pb + t; if (dp >= n_) dp -= n_;
-ws.prev_plus[t] = ws.head_plus[dp];
-ws.head_plus[dp] = t;
 }
+}
+++num_comps;
+}
+if (num_comps < 2) return 0;
+auto find_entry = [&](std::vector<int> const& seq, std::vector<int> const& prv) noexcept -> int {
+for (int i = 0; i < V; ++i) {
+const int u = seq[i], p = prv[u];
+if (ws.gpx_comp[u] >= 0 && is_common(p, u)) {
+int cur = p;
+while (ws.gpx_comp[cur] < 0) cur = prv[cur];
+if (ws.gpx_comp[cur] != ws.gpx_comp[u]) return i;
+}
+}
+return -1;
 };
-push_bucket(0);
-for (int e = 1; e <= n_; ++e) {
-if (budget && (e & 15) == 0 && !budget->tick()) return 0;
-const int pb_e = ws.pos[ws.ar[e]];
-const int prev_a = ws.ar[e - 1];
-const int e_mod = (e == n_) ? 0 : e;
-int dm = pb_e - e_mod; if (dm < 0) dm += n_;
-int dp = pb_e + e_mod; if (dp >= n_) dp -= n_;
-int best_s = -1, best_dir = 0;
-double best_gain = 1e-11;
-for (int dir_pass = 0; dir_pass < 2; ++dir_pass) {
-const bool fwd = (dir_pass == 0);
-if (fwd ? (b[before(pb_e)] == prev_a) : (b[after(pb_e)] == prev_a)) continue;
-int s = fwd ? ws.head_minus[dm] : ws.head_plus[dp];
-int probes = 0;
-while (s >= cursor && probes < 16) {
-const int L = e - s;
-if (L >= 3 && L <= n_ - 2) {
-++probes;
-const std::uint64_t xa = ws.pref_a[e] ^ ws.pref_a[s + 1];
-const int pb_s = ws.pos[ws.ar[s]];
-const int b_start = fwd ? ((pb_s + 1 == n_) ? 0 : (pb_s + 1))
-: ((pb_s - (L - 1) < 0) ? (pb_s - (L - 1) + n_) : (pb_s - (L - 1)));
-if (xa == cyclic_xor_b(b_start, L - 1)) {
-const int end_b = fwd ? ((pb_s + L >= n_) ? (pb_s + L - n_) : (pb_s + L))
-: ((pb_s - L < 0) ? (pb_s - L + n_) : (pb_s - L));
-if (b[end_b] == ws.ar[e]) {
-const std::uint32_t st = next_stamp(ws);
-for (int t = s + 1; t < e; ++t) ws.seen[ws.ar[t]] = st;
-bool exact_set = true, diff = false;
-int bp = pb_s;
-for (int step = 1; step < L; ++step) {
-bp = fwd ? after(bp) : before(bp);
-const int vb = b[bp];
-if (ws.seen[vb] != st) { exact_set = false; break; }
-if (vb != ws.ar[s + step]) diff = true;
+int n_cuts = 0;
+auto evaluate_components = [&]() noexcept -> int {
+std::fill(ws.gpx_ca.begin(), ws.gpx_ca.begin() + num_comps, 0);
+std::fill(ws.gpx_cb.begin(), ws.gpx_cb.begin() + num_comps, 0);
+std::fill(ws.gpx_cost_a.begin(), ws.gpx_cost_a.begin() + num_comps, 0.0);
+std::fill(ws.gpx_cost_b.begin(), ws.gpx_cost_b.begin() + num_comps, 0.0);
+std::fill(ws.gpx_feas.begin(), ws.gpx_feas.begin() + num_comps, 1);
+std::fill(ws.gpx_mate.begin(), ws.gpx_mate.begin() + V, -1);
+n_cuts = 0;
+auto walk_parent = [&](std::vector<int> const& seq, std::vector<int> const& prv, bool is_b) noexcept -> bool {
+const int st = find_entry(seq, prv);
+if (st < 0) return false;
+int idx = st, cur_c = ws.gpx_comp[seq[idx]], entry_v = seq[idx], last_in_c = entry_v;
+double seg_cost = 0.0, chain_cost = 0.0;
+bool in_chain = false;
+for (int step = 0; step < V; ++step) {
+const int u = seq[idx];
+idx = (idx + 1 == V) ? 0 : idx + 1;
+const int nxt = seq[idx];
+const int ru = ws.gpx_real[u], rn = ws.gpx_real[nxt];
+const double w = (ru == rn) ? 0.0 : distance_at(ru, rn);
+if (ws.gpx_comp[nxt] < 0) {
+in_chain = true; chain_cost += w;
+} else if (ws.gpx_comp[nxt] == cur_c) {
+seg_cost += (in_chain ? chain_cost : 0.0) + w;
+chain_cost = 0.0; in_chain = false; last_in_c = nxt;
+} else {
+if (!is_b) {
+ws.gpx_mate[entry_v] = last_in_c; ws.gpx_mate[last_in_c] = entry_v;
+ws.gpx_cost_a[cur_c] += seg_cost; ++ws.gpx_ca[cur_c];
+ws.gpx_cut_u[n_cuts] = cur_c; ws.gpx_cut_v[n_cuts] = ws.gpx_comp[nxt]; ++n_cuts;
+} else {
+if (ws.gpx_mate[entry_v] != last_in_c) ws.gpx_feas[cur_c] = 0;
+ws.gpx_cost_b[cur_c] += seg_cost; ++ws.gpx_cb[cur_c];
 }
-if (exact_set && diff) {
-if (first_portal_out && *first_portal_out < 0) {
-int orig_idx = rot + s; if (orig_idx >= n_) orig_idx -= n_;
-*first_portal_out = orig_idx;
-}
-double ca = 0.0, cb = 0.0;
-int pa_v = ws.ar[s], pb_v = ws.ar[s], bp2 = pb_s;
-for (int step = 1; step <= L; ++step) {
-const int cur_a = ws.ar[s + step];
-ca += distance_at(pa_v, cur_a); pa_v = cur_a;
-bp2 = fwd ? after(bp2) : before(bp2);
-const int cur_b = b[bp2];
-cb += distance_at(pb_v, cur_b); pb_v = cur_b;
-}
-const double gain = ca - cb;
-if (gain > best_gain) {
-best_gain = gain;
-best_s = s;
-best_dir = fwd ? 1 : -1;
+cur_c = ws.gpx_comp[nxt]; entry_v = nxt; last_in_c = nxt;
+seg_cost = 0.0; chain_cost = 0.0; in_chain = false;
 }
 }
+return true;
+};
+if (!walk_parent(ws.gpx_aseq, ws.gpx_aprev, false) || !walk_parent(ws.gpx_bseq, ws.gpx_bprev, true))
+return -1;
+int infeas = 0;
+for (int c = 0; c < num_comps; ++c) {
+if (ws.gpx_ca[c] == 0 || ws.gpx_ca[c] != ws.gpx_cb[c]) ws.gpx_feas[c] = 0;
+if (!ws.gpx_feas[c]) ++infeas;
+}
+return infeas;
+};
+auto dsu_find = [&](int x) noexcept -> int {
+while (ws.gpx_dsu[x] != x) { ws.gpx_dsu[x] = ws.gpx_dsu[ws.gpx_dsu[x]]; x = ws.gpx_dsu[x]; }
+return x;
+};
+int infeas = evaluate_components();
+if (infeas < 0) return 0;
+for (int round = 0; round < 6 && infeas > 0 && num_comps > 1; ++round) {
+if (budget && !budget->tick()) return 0;
+std::fill(ws.gpx_cut_head.begin(), ws.gpx_cut_head.begin() + num_comps, -1);
+int ec = 0;
+for (int i = 0; i < n_cuts; ++i) {
+const int u = ws.gpx_cut_u[i], v = ws.gpx_cut_v[i];
+if (u == v) continue;
+ws.gpx_cut_to[ec] = v; ws.gpx_cut_nxt[ec] = ws.gpx_cut_head[u]; ws.gpx_cut_head[u] = ec++;
+ws.gpx_cut_to[ec] = u; ws.gpx_cut_nxt[ec] = ws.gpx_cut_head[v]; ws.gpx_cut_head[v] = ec++;
+}
+for (int c = 0; c < num_comps; ++c) ws.gpx_dsu[c] = c;
+bool merged_any = false;
+for (int c = 0; c < num_comps; ++c) {
+if (ws.gpx_feas[c]) continue;
+if (ws.gpx_stamp == std::numeric_limits<int>::max()) {
+std::fill(ws.gpx_mstamp.begin(), ws.gpx_mstamp.end(), 0);
+ws.gpx_stamp = 0;
+}
+const int cur_st = ++ws.gpx_stamp;
+int best_inf = -1, best_inf_cnt = 0;
+int best_any = -1, best_any_cnt = 0;
+for (int e = ws.gpx_cut_head[c]; e >= 0; e = ws.gpx_cut_nxt[e]) {
+const int nb = ws.gpx_cut_to[e];
+if (ws.gpx_mstamp[nb] != cur_st) { ws.gpx_mstamp[nb] = cur_st; ws.gpx_mcnt[nb] = 0; }
+const int cnt = ++ws.gpx_mcnt[nb];
+if (!ws.gpx_feas[nb] && cnt > best_inf_cnt) { best_inf_cnt = cnt; best_inf = nb; }
+if (cnt > best_any_cnt) { best_any_cnt = cnt; best_any = nb; }
+}
+const int target = (best_inf >= 0) ? best_inf : best_any;
+if (target >= 0) {
+const int r1 = dsu_find(c), r2 = dsu_find(target);
+if (r1 != r2) { ws.gpx_dsu[r1] = r2; merged_any = true; }
 }
 }
+if (!merged_any) break;
+int new_comps = 0;
+std::fill(ws.gpx_remap.begin(), ws.gpx_remap.begin() + num_comps, -1);
+for (int c = 0; c < num_comps; ++c) {
+const int r = dsu_find(c);
+if (ws.gpx_remap[r] < 0) ws.gpx_remap[r] = new_comps++;
+ws.gpx_remap[c] = ws.gpx_remap[r];
 }
-s = fwd ? ws.prev_minus[s] : ws.prev_plus[s];
+if (new_comps == num_comps) break;
+for (int u = 0; u < V; ++u) if (ws.gpx_comp[u] >= 0) ws.gpx_comp[u] = ws.gpx_remap[ws.gpx_comp[u]];
+num_comps = new_comps;
+if (num_comps <= 1) return 0;
+infeas = evaluate_components();
+if (infeas < 0) return 0;
 }
-}
-if (best_s >= 0) {
-for (int t = cursor; t <= best_s; ++t) ws.gpx_buf[out_p++] = ws.ar[t];
-int bp = ws.pos[ws.ar[best_s]];
-const int L = e - best_s;
-for (int step = 1; step < L; ++step) {
-bp = (best_dir > 0) ? after(bp) : before(bp);
-ws.gpx_buf[out_p++] = b[bp];
-}
+int switched = 0;
+double gain = 0.0;
+for (int c = 0; c < num_comps; ++c) {
+if (ws.gpx_feas[c] && ws.gpx_cost_b[c] < ws.gpx_cost_a[c] - 1e-11) {
+ws.gpx_use_b[c] = 1;
 ++switched;
-cursor = e;
+gain += ws.gpx_cost_a[c] - ws.gpx_cost_b[c];
+} else {
+ws.gpx_use_b[c] = 0;
 }
-push_bucket(e);
 }
-if (switched > 0) {
-for (int t = cursor; t < n_; ++t) ws.gpx_buf[out_p++] = ws.ar[t];
-assert(out_p == n_);
+if (switched == 0) return 0;
+for (int u = 0; u < V; ++u) ws.gpx_cadj[u] = {-1, -1};
+auto add_e = [&](int u, int v) noexcept {
+if (ws.gpx_cadj[u][0] < 0) ws.gpx_cadj[u][0] = v; else ws.gpx_cadj[u][1] = v;
+if (ws.gpx_cadj[v][0] < 0) ws.gpx_cadj[v][0] = u; else ws.gpx_cadj[v][1] = u;
+};
+auto emit_edges = [&](std::vector<int> const& seq, std::vector<int> const& prv, bool is_b) noexcept {
+const int st = find_entry(seq, prv);
+if (st < 0) return;
+int idx = st, cur_c = ws.gpx_comp[seq[idx]], chain_start = -1;
+for (int step = 0; step < V; ++step) {
+const int u = seq[idx];
+const int next_idx = (idx + 1 == V) ? 0 : idx + 1;
+const int nxt = seq[next_idx];
+if (ws.gpx_comp[nxt] < 0) {
+if (chain_start < 0) chain_start = idx;
+} else if (ws.gpx_comp[nxt] == cur_c) {
+if (is_b ? (ws.gpx_use_b[cur_c] != 0) : (ws.gpx_use_b[cur_c] == 0)) {
+if (chain_start >= 0) {
+for (int p = chain_start; p != next_idx; p = (p + 1 == V) ? 0 : p + 1)
+add_e(seq[p], seq[(p + 1 == V) ? 0 : p + 1]);
+} else {
+add_e(u, nxt);
 }
+}
+chain_start = -1;
+} else {
+if (!is_b) {
+const int s_idx = (chain_start >= 0) ? chain_start : idx;
+for (int p = s_idx; p != next_idx; p = (p + 1 == V) ? 0 : p + 1)
+add_e(seq[p], seq[(p + 1 == V) ? 0 : p + 1]);
+}
+chain_start = -1;
+cur_c = ws.gpx_comp[nxt];
+}
+idx = next_idx;
+}
+};
+emit_edges(ws.gpx_aseq, ws.gpx_aprev, false);
+emit_edges(ws.gpx_bseq, ws.gpx_bprev, true);
+int cur = 0, prev = -1, out_p = 0;
+for (int step = 0; step < V; ++step) {
+const int city = ws.gpx_real[cur];
+if (out_p == 0 || ws.gpx_buf[out_p - 1] != city) {
+if (!(out_p == n_ && city == ws.gpx_buf[0])) {
+if (out_p >= n_) return 0;
+ws.gpx_buf[out_p++] = city;
+}
+}
+const int nxt = (ws.gpx_cadj[cur][0] == prev) ? ws.gpx_cadj[cur][1] : ws.gpx_cadj[cur][0];
+if (nxt < 0) return 0;
+prev = cur; cur = nxt;
+}
+if (cur != 0 || out_p != n_) return 0;
+gain_out = gain;
 return switched;
 }
 bool build_block2_eset(Workspace& ws, int num_cycles, ga::Random& rng, ga::Budget& budget) const {
@@ -1546,7 +1781,7 @@ sum_delta += sign * ws.cycle_deltas[c];
 for (int idx = ws.cycle_starts[c]; idx < ws.cycle_starts[c + 1]; ++idx) {
 const int e = ws.cycle[idx];
 for (int v : {ws.eu[e], ws.ev[e]}) {
-if (ws.incidence[v][1] < 0) continue; // Only degree-4 G_AB vertices are mergeable C-portals
+if (ws.incidence[v][1] < 0) continue;
 const bool was_c = (ws.v_links[v] == 2);
 ws.v_links[v] += sign;
 const bool now_c = (ws.v_links[v] == 2);
@@ -1576,11 +1811,33 @@ ws.v_links[v] -= sign;
 }
 return dc;
 };
-int seed_c = int(rng.index(num_cycles));
-for (int tries = 0; tries < 2; ++tries) {
+auto shares_deg4_with_other = [&](int c) noexcept -> bool {
+for (int idx = ws.cycle_starts[c]; idx < ws.cycle_starts[c + 1]; ++idx) {
+const int e = ws.cycle[idx];
+for (int v : {ws.eu[e], ws.ev[e]}) {
+if (ws.incidence[v][1] < 0) continue;
+int hits = 0;
+for (int j = ws.cycle_starts[c]; j < ws.cycle_starts[c + 1]; ++j) {
+const int ej = ws.cycle[j];
+hits += int(ws.eu[ej] == v) + int(ws.ev[ej] == v);
+}
+if (hits < 4) return true;
+}
+}
+return false;
+};
+int seed_c = -1;
+for (int tries = 0; tries < 3; ++tries) {
 const int cand = int(rng.index(num_cycles));
-if (ws.cycle_starts[cand + 1] - ws.cycle_starts[cand] < ws.cycle_starts[seed_c + 1] - ws.cycle_starts[seed_c])
+if (!shares_deg4_with_other(cand)) continue;
+if (seed_c < 0 || ws.cycle_starts[cand + 1] - ws.cycle_starts[cand] < ws.cycle_starts[seed_c + 1] - ws.cycle_starts[seed_c])
 seed_c = cand;
+}
+if (seed_c < 0) {
+for (int c = 0; c < num_cycles; ++c) {
+if (shares_deg4_with_other(c)) { seed_c = c; break; }
+}
+if (seed_c < 0) return false;
 }
 toggle_cycle(seed_c);
 int best_c = std::numeric_limits<int>::max();
@@ -1632,15 +1889,10 @@ ka_(std::min(k_, 8)),
 config_(config),
 dist_(std::size_t(n_) * n_, 0.0),
 near_(std::size_t(n_) * k_),
-alpha_near_(std::size_t(n_) * ka_),
-vzobrist_(n_)
+alpha_near_(std::size_t(n_) * ka_)
 {
 for (auto const& pt : points)
 if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) throw std::invalid_argument("non-finite TSP coordinates");
-for (int i = 0; i < n_; ++i) {
-vzobrist_[i] = ga::mix64(static_cast<std::uint64_t>(i) ^ UINT64_C(0x94d049bb133111eb));
-if (!vzobrist_[i]) vzobrist_[i] = 1;
-}
 for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
 const double dx = points[i].x - points[j].x, dy = points[i].y - points[j].y;
 const double m = std::max(std::abs(dx), std::abs(dy));
@@ -1650,16 +1902,6 @@ dist_[std::size_t(i) * n_ + j] = dist_[std::size_t(j) * n_ + i] = integer_distan
 }
 build_candidates();
 }
-Tsp(Tsp const& other) :
-n_(other.n_), k_(other.k_), ka_(other.ka_), config_(other.config_),
-dist_(other.dist_), near_(other.near_), alpha_near_(other.alpha_near_),
-vzobrist_(other.vzobrist_)
-{}
-Tsp(Tsp&& other) noexcept :
-n_(other.n_), k_(other.k_), ka_(other.ka_), config_(other.config_),
-dist_(std::move(other.dist_)), near_(std::move(other.near_)), alpha_near_(std::move(other.alpha_near_)),
-vzobrist_(std::move(other.vzobrist_))
-{}
 Workspace make_workspace() const { return Workspace(std::max(1, n_)); }
 std::size_t size() const noexcept { return n_; }
 double distance_at(int a, int b) const noexcept { return dist_[std::size_t(a) * n_ + b]; }
@@ -1710,6 +1952,7 @@ ws.last_arm_valid = false;
 if (ordinal == 0) {
 ws.improve_calls = 0;
 ws.bandit.reset();
+ws.arm_work_ema = {{20000.0, 20000.0}};
 ws.polished_hashes.fill(0);
 ws.polished_pos = 0;
 }
@@ -1764,15 +2007,18 @@ cost += two_opt_delta(ga::readonly(x), i, j);
 std::reverse(x.begin() + i, x.begin() + j + 1);
 }
 void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
-if (n_ < 4 || budget.stopped()) { ws.dirty_valid = false; return; }
-const bool want_inc = config_.incremental_dlb && ws.dirty_valid && ((++ws.improve_calls & 7) != 0);
+if (n_ < 4 || budget.stopped()) { ws.dirty_valid = false; ws.dirty_tour_hash = 0; return; }
+const bool want_inc = config_.incremental_dlb && ws.dirty_valid &&
+(ws.dirty_tour_hash == hash(ga::readonly(x))) && ((++ws.improve_calls & 7) != 0);
 ws.dirty_valid = false;
+ws.dirty_tour_hash = 0;
 ws.tadj_valid = false;
 struct Normalizer {
 const Tsp& self; ga::Genes g; Workspace& w; ga::Budget& b; bool full;
 ~Normalizer() {
 self.normalize(g);
 if (full && !b.stopped()) record_polished(w, self.hash(ga::readonly(g)));
+w.last_arm_work = (b.work > w.arm_work_start) ? (b.work - w.arm_work_start) : 1;
 }
 } guard{*this, x, ws, budget, !want_inc};
 positions(ga::readonly(x), ws);
@@ -1822,49 +2068,40 @@ if (!changed && config_.nonseq_four_opt && !budget.stopped()) changed = nonseq_f
 bool gpx2(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Budget* budget = nullptr) const {
 ga::copy(a, out);
 ws.dirty_valid = false;
+ws.dirty_tour_hash = 0;
 ++ws.stats.gpx_calls;
 if (n_ < 6 || (budget && budget->stopped())) return false;
-positions(b, ws);
-ws.pref_b[0] = 0;
-for (int j = 0; j < n_; ++j) ws.pref_b[j + 1] = ws.pref_b[j] ^ vzobrist_[b[j]];
-int total_switched = 0;
-int portal = -1;
-ws.pref_a[0] = 0;
-const int c1 = gpx2_scan(ga::readonly(out), b, ws, 0, &portal, budget);
-if (c1 > 0) {
+double best_gain = 0.0;
+int best_sw = 0, best_mode = 0;
+auto try_mode = [&](ga::ConstGenes p1, ga::ConstGenes p2, bool s4, int mode) {
+if (budget && budget->stopped()) return;
+double g = 0.0;
+const int sw = gpx2_pass(p1, p2, ws, s4, g, budget);
+if (sw > 0 && g > best_gain + 1e-11) {
+best_gain = g;
+best_sw = sw;
+best_mode = mode;
 std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
-total_switched += c1;
 }
-if (budget && budget->stopped()) {
-if (total_switched > 0) { normalize(out); ws.stats.gpx_components += std::uint64_t(total_switched); ++ws.stats.gpx_success; return true; }
-return false;
-}
-if (portal > 0) {
-ws.pref_a[0] = 0;
-const int c2 = gpx2_scan(ga::readonly(out), b, ws, portal, nullptr, budget);
-if (c2 > 0) {
+};
+try_mode(a, b, false, 1);
+if (best_sw == 0 || same(ga::readonly(out), b)) {
+try_mode(a, b, true, 2);
+for (int i = 0; i < n_; ++i) ws.gpx_brev[i] = b[n_ - 1 - i];
+const ga::ConstGenes bv_rev{ws.gpx_brev.data(), std::size_t(n_)};
+try_mode(a, bv_rev, true, 3);
+if (best_sw > 0 && !(budget && budget->stopped())) {
+double g2 = 0.0;
+const int sw2 = gpx2_pass(ga::readonly(out), (best_mode == 3) ? b : bv_rev, ws, true, g2, budget);
+if (sw2 > 0 && g2 > 1e-11) {
 std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
-total_switched += c2;
-}
-} else {
-ws.pref_a[0] = 0;
-const int c2 = gpx2_scan(ga::readonly(out), b, ws, n_ / 2, &portal, budget);
-if (c2 > 0) {
-std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
-total_switched += c2;
-}
-if (portal >= 0 && portal != n_ / 2 && !(budget && budget->stopped())) {
-ws.pref_a[0] = 0;
-const int c3 = gpx2_scan(ga::readonly(out), b, ws, portal, nullptr, budget);
-if (c3 > 0) {
-std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
-total_switched += c3;
+best_sw += sw2;
 }
 }
 }
-if (total_switched <= 0) return false;
+if (best_sw <= 0) return false;
 normalize(out);
-ws.stats.gpx_components += static_cast<std::uint64_t>(total_switched);
+ws.stats.gpx_components += static_cast<std::uint64_t>(best_sw);
 ++ws.stats.gpx_success;
 return true;
 }
@@ -2009,13 +2246,6 @@ return false;
 std::copy(ws.best_cand.begin(), ws.best_cand.end(), out.begin());
 return true;
 }
-void eax(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
-const bool parent_ok = config_.incremental_dlb && is_polished(ws, hash(a));
-if (!eax_core(a, b, out, ws, rng, budget, false, std::max(1, config_.eax_brood))) {
-if (config_.mutation > 0.0 && !budget.stopped()) double_bridge(out, ws, rng);
-}
-if (parent_ok && !budget.stopped()) mark_dirty_diff(a, ga::readonly(out), ws, true);
-}
 void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
 ws.last_arm_valid = false;
 ws.dirty_valid = false;
@@ -2052,6 +2282,8 @@ return;
 }
 const std::size_t arm = ws.bandit.select(rng);
 ws.last_arm = arm;
+ws.arm_work_start = budget.work;
+ws.last_arm_work = 1;
 ws.last_arm_valid = true;
 bool produced = false;
 if (arm == 0) {
@@ -2060,7 +2292,10 @@ produced = eax_core(a, b, out, ws, rng, budget, false, std::max(1, config_.eax_b
 produced = eax_core(a, b, out, ws, rng, budget, true, std::max(1, config_.eax_brood));
 if (produced && !budget.stopped()) {
 std::copy(out.begin(), out.end(), ws.best_cand.begin());
-(void)gpx2({ws.best_cand.data(), std::size_t(n_)}, b, out, ws, &budget);
+if (gpx2({ws.best_cand.data(), std::size_t(n_)}, b, out, ws, &budget) &&
+(same(ga::readonly(out), a) || same(ga::readonly(out), b))) {
+std::copy(ws.best_cand.begin(), ws.best_cand.end(), out.begin());
+}
 } else if (!produced && !budget.stopped() && gpx2(a, b, out, ws, &budget) &&
 !same(ga::readonly(out), a) && !same(ga::readonly(out), b)) {
 produced = true;
@@ -2078,24 +2313,16 @@ if (parent_ok) mark_dirty_diff(a, ga::readonly(out), ws, true);
 void on_polished(Workspace& ws, double parent_score, double child_score) const noexcept {
 if (!ws.last_arm_valid) return;
 ws.last_arm_valid = false;
+const std::size_t arm = ws.last_arm;
+const double cw = std::max(1.0, static_cast<double>(ws.last_arm_work));
+ws.arm_work_ema[arm] = 0.95 * ws.arm_work_ema[arm] + 0.05 * cw;
 double reward = 0.0;
 if (parent_score > 1e-12 && child_score < parent_score - 1e-10) {
-reward = std::min(1.0, 0.20 + 300.0 * (parent_score - child_score) / parent_score);
+const double avg_all = 0.5 * (ws.arm_work_ema[0] + ws.arm_work_ema[1]);
+const double arm_scale = std::min(1.5, avg_all / std::max(1.0, ws.arm_work_ema[arm]));
+reward = std::min(1.0, (0.20 + 300.0 * (parent_score - child_score) / parent_score) * arm_scale);
 }
-ws.bandit.update(ws.last_arm, reward);
-}
-void crossover(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
-if (config_.crossover == Crossover::ox) ox(a, b, out, ws, rng);
-else if (config_.crossover == Crossover::gpx2) { if (!gpx2(a, b, out, ws, &budget)) ga::copy(a, out); }
-else if (config_.crossover == Crossover::eax || config_.crossover == Crossover::hybrid) eax(a, b, out, ws, rng, budget);
-else { ws.dirty_valid = false; ga::copy(a, out); }
-}
-void mutate(ga::Genes x, Workspace& ws, ga::Random& rng) const {
-if (n_ < 4 || rng.unit() >= config_.mutation) return;
-const bool keep_dirty = config_.incremental_dlb && ws.dirty_valid;
-if (keep_dirty) std::copy(x.begin(), x.end(), ws.best_cand.begin());
-double_bridge(x, ws, rng);
-if (keep_dirty) mark_dirty_diff({ws.best_cand.data(), std::size_t(n_)}, ga::readonly(x), ws, false);
+ws.bandit.update(arm, reward);
 }
 bool same(ga::ConstGenes a, ga::ConstGenes b) const noexcept {
 if (n_ < 3) return true;
@@ -2138,7 +2365,7 @@ u = v;
 return double(n_ - common) / n_;
 }
 };
-} // namespace problems
+}
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>

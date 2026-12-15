@@ -54,8 +54,41 @@ def strip_codingame_ifdefs(lines):
     assert not stack, 'Unbalanced #if/#endif while exporting'
     return out
 
+def strip_inline_comment(line):
+    """Strip trailing // comment safely outside string/char literals (not inside raw strings)."""
+    in_str = False
+    in_chr = False
+    esc = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if in_str:
+            if ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif in_chr:
+            if ch == '\\':
+                esc = True
+            elif ch == "'":
+                in_chr = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "'":
+                in_chr = True
+            elif ch == '/' and i + 1 < n and line[i + 1] == '/':
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
 def minify_lines(lines):
-    """Safe line minification: drops pure // lines and leading indentation outside raw strings / block comments."""
+    """Safe line minification: drops // comments and leading indentation outside raw strings / block comments."""
     out = []
     in_block_comment = False
     in_raw_string = False
@@ -87,6 +120,13 @@ def minify_lines(lines):
             continue
         if 'R"(' in stripped and ')"' not in stripped:
             in_raw_string = True
+            prev_backslash = stripped.endswith('\\')
+            out.append(stripped)
+            continue
+        if not stripped.endswith('\\'):
+            stripped = strip_inline_comment(stripped)
+            if not stripped:
+                continue
         prev_backslash = stripped.endswith('\\')
         out.append(stripped)
     return out

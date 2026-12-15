@@ -46,15 +46,25 @@ public:
         std::vector<int> eu, ev, colour, paired_u, paired_v;
         std::vector<int> cycle, edge_used, cycle_starts;
         std::vector<double> cycle_deltas;
-        // Block2 & GPX2 scratch buffers
+        // Block2 & true O(n) GPX2 scratch buffers (zero heap allocation inside run())
         std::vector<int> v_links, tabu, active_eset, best_eset;
-        std::vector<int> ar, head_minus, prev_minus, head_plus, prev_plus, gpx_buf;
-        std::vector<std::uint64_t> pref_a, pref_b;
+        std::vector<int> gpx_pos_a, gpx_ghost, gpx_real;
+        std::vector<int> gpx_anext, gpx_aprev, gpx_bnext, gpx_bprev, gpx_aseq, gpx_bseq;
+        std::vector<int> gpx_comp, gpx_q, gpx_mate, gpx_ca, gpx_cb, gpx_dsu, gpx_remap;
+        std::vector<int> gpx_cut_u, gpx_cut_v, gpx_cut_head, gpx_cut_nxt, gpx_cut_to;
+        std::vector<int> gpx_mstamp, gpx_mcnt, gpx_brev, gpx_buf;
+        std::vector<double> gpx_cost_a, gpx_cost_b;
+        std::vector<unsigned char> gpx_feas, gpx_use_b;
+        std::vector<std::array<int, 2>> gpx_cadj;
+        int gpx_stamp = 1;
         // Per-workspace ring cache of fully-polished tour Zobrist hashes (for sound incremental DLB).
         std::array<std::uint64_t, 256> polished_hashes{};
         std::size_t polished_pos = 0;
+        std::uint64_t dirty_tour_hash = 0;
         ga::OperatorBandit<2> bandit{0.985, 0.25}; // Arm 0: EAX-1AB/Brood, Arm 1: EAX-Block2 + GPX2
         std::size_t last_arm = 0;
+        std::uint64_t arm_work_start = 0, last_arm_work = 1;
+        std::array<double, 2> arm_work_ema{{20000.0, 20000.0}};
         bool last_arm_valid = false;
         bool tadj_valid = false;
         bool dirty_valid = false;
@@ -69,8 +79,13 @@ public:
             eu(2 * n), ev(2 * n), colour(2 * n), paired_u(2 * n), paired_v(2 * n),
             cycle(2 * n), edge_used(2 * n), cycle_starts(n + 1), cycle_deltas(n),
             v_links(n, 0), tabu(n + 1, 0), active_eset(n + 1, 0), best_eset(n + 1, 0),
-            ar(n + 1), head_minus(n, -1), prev_minus(n + 1, -1), head_plus(n, -1), prev_plus(n + 1, -1),
-            gpx_buf(n), pref_a(n + 1, 0), pref_b(n + 1, 0) {}
+            gpx_pos_a(n), gpx_ghost(n), gpx_real(2 * n),
+            gpx_anext(2 * n), gpx_aprev(2 * n), gpx_bnext(2 * n), gpx_bprev(2 * n),
+            gpx_aseq(2 * n), gpx_bseq(2 * n), gpx_comp(2 * n), gpx_q(2 * n), gpx_mate(2 * n),
+            gpx_ca(2 * n), gpx_cb(2 * n), gpx_dsu(2 * n), gpx_remap(2 * n),
+            gpx_cut_u(2 * n), gpx_cut_v(2 * n), gpx_cut_head(2 * n), gpx_cut_nxt(4 * n), gpx_cut_to(4 * n),
+            gpx_mstamp(2 * n, 0), gpx_mcnt(2 * n, 0), gpx_brev(n), gpx_buf(n),
+            gpx_cost_a(2 * n), gpx_cost_b(2 * n), gpx_feas(2 * n), gpx_use_b(2 * n), gpx_cadj(2 * n) {}
     };
 
 private:
@@ -78,7 +93,6 @@ private:
     TspConfig config_;
     std::vector<double> dist_;
     std::vector<Neighbor> near_, alpha_near_;
-    std::vector<std::uint64_t> vzobrist_;
 #ifndef GA_CODINGAME
     Workspace default_ws_;
 #endif
@@ -129,6 +143,7 @@ private:
             if (base[after(p)] != v && base[before(p)] != v) { mark(u); mark(v); any_diff = true; }
         }
         ws.dirty_valid = any_diff || !reset;
+        ws.dirty_tour_hash = ws.dirty_valid ? hash(mod) : 0;
     }
 
     void positions(ga::ConstGenes x, Workspace& ws) const noexcept {
@@ -788,134 +803,273 @@ private:
         normalize(x);
     }
 
-    // Helper for GPX2: scan rotated tour ar[0..n_] for disjoint boundary-matched common intervals.
-    // Only pushes/queries true diverging portals (preventing bucket pollution on long shared subpaths),
-    // never advances cursor on unswitched components (preserving enclosing components), and reports
-    // the first discovered portal so a follow-up scan rotated to it sees all components (including L > n/2).
-    int gpx2_scan(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws, int rot,
-                  int* first_portal_out, ga::Budget* budget) const {
-        for (int t = 0; t < n_; ++t) {
-            int idx = rot + t; if (idx >= n_) idx -= n_;
-            ws.ar[t] = a[idx];
-            ws.pref_a[t + 1] = ws.pref_a[t] ^ vzobrist_[ws.ar[t]];
+    // True O(n) Tinós-Whitley-Ochoa (2018) GPX2 pass:
+    // Builds union graph G_u' (optionally ghost-splitting degree-4 vertices when split_deg4 == true),
+    // finds connected components of G_u' \ E_common, verifies 2k-portal matching feasibility in O(n),
+    // runs bounded max-cut-edge fusion (<= 6 O(n) rounds) for infeasible partitions, and selects the
+    // exact minimum-cost parent independently across all 2^q combinations of feasible partitions.
+    int gpx2_pass(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws,
+                  bool split_deg4, double& gain_out, ga::Budget* budget) const {
+        gain_out = 0.0;
+        if (budget && !budget->tick()) return 0;
+        for (int i = 0; i < n_; ++i) { ws.gpx_pos_a[a[i]] = i; ws.pos[b[i]] = i; }
+
+        int V = n_;
+        for (int v = 0; v < n_; ++v) {
+            ws.gpx_ghost[v] = -1;
+            ws.gpx_real[v] = v;
+            if (split_deg4) {
+                const int pa = ws.gpx_pos_a[v], pb = ws.pos[v];
+                const int ap = a[before(pa)], an = a[after(pa)];
+                const int bp = b[before(pb)], bn = b[after(pb)];
+                const bool c_prev = (ap == bp || ap == bn);
+                const bool c_next = (an == bp || an == bn);
+                if (!c_prev && !c_next) {
+                    ws.gpx_ghost[v] = V;
+                    ws.gpx_real[V] = v;
+                    ++V;
+                }
+            }
         }
-        ws.ar[n_] = ws.ar[0];
 
-        std::fill(ws.head_minus.begin(), ws.head_minus.end(), -1);
-        std::fill(ws.head_plus.begin(), ws.head_plus.end(), -1);
+        int len_a = 0, len_b = 0;
+        for (int i = 0; i < n_; ++i) {
+            const int v = a[i];
+            ws.gpx_aseq[len_a++] = v;
+            if (ws.gpx_ghost[v] >= 0) ws.gpx_aseq[len_a++] = ws.gpx_ghost[v];
+        }
+        for (int i = 0; i < n_; ++i) {
+            const int v = b[i];
+            ws.gpx_bseq[len_b++] = v;
+            if (ws.gpx_ghost[v] >= 0) ws.gpx_bseq[len_b++] = ws.gpx_ghost[v];
+        }
+        assert(len_a == V && len_b == V);
+        for (int i = 0; i < V; ++i) {
+            const int u = ws.gpx_aseq[i], v = ws.gpx_aseq[(i + 1 == V) ? 0 : i + 1];
+            ws.gpx_anext[u] = v; ws.gpx_aprev[v] = u;
+        }
+        for (int i = 0; i < V; ++i) {
+            const int u = ws.gpx_bseq[i], v = ws.gpx_bseq[(i + 1 == V) ? 0 : i + 1];
+            ws.gpx_bnext[u] = v; ws.gpx_bprev[v] = u;
+        }
 
-        auto cyclic_xor_b = [&](int start, int cnt) noexcept -> std::uint64_t {
-            if (cnt <= 0) return 0;
-            const int end = start + cnt;
-            if (end <= n_) return ws.pref_b[end] ^ ws.pref_b[start];
-            return (ws.pref_b[n_] ^ ws.pref_b[start]) ^ ws.pref_b[end - n_];
+        auto is_common = [&](int u, int v) noexcept -> bool {
+            return (ws.gpx_anext[u] == v || ws.gpx_aprev[u] == v) &&
+                   (ws.gpx_bnext[u] == v || ws.gpx_bprev[u] == v);
         };
 
-        int cursor = 0, out_p = 0, switched = 0;
+        std::fill(ws.gpx_comp.begin(), ws.gpx_comp.begin() + V, -1);
+        int num_comps = 0;
+        for (int u = 0; u < V; ++u) {
+            if (ws.gpx_comp[u] >= 0) continue;
+            if (is_common(u, ws.gpx_anext[u]) && is_common(u, ws.gpx_aprev[u])) continue;
+            int qh = 0, qt = 0;
+            ws.gpx_q[qt++] = u;
+            ws.gpx_comp[u] = num_comps;
+            while (qh < qt) {
+                const int cur = ws.gpx_q[qh++];
+                const int nbs[4] = {ws.gpx_anext[cur], ws.gpx_aprev[cur], ws.gpx_bnext[cur], ws.gpx_bprev[cur]};
+                for (int w : nbs) {
+                    if (ws.gpx_comp[w] < 0 && !is_common(cur, w)) {
+                        ws.gpx_comp[w] = num_comps;
+                        ws.gpx_q[qt++] = w;
+                    }
+                }
+            }
+            ++num_comps;
+        }
+        if (num_comps < 2) return 0;
 
-        auto push_bucket = [&](int t) noexcept {
-            if (t >= n_) return;
-            const int pb = ws.pos[ws.ar[t]];
-            const int nxt_a = ws.ar[t + 1];
-            if (b[after(pb)] != nxt_a) {
-                int dm = pb - t; if (dm < 0) dm += n_;
-                ws.prev_minus[t] = ws.head_minus[dm];
-                ws.head_minus[dm] = t;
+        auto find_entry = [&](std::vector<int> const& seq, std::vector<int> const& prv) noexcept -> int {
+            for (int i = 0; i < V; ++i) {
+                const int u = seq[i], p = prv[u];
+                if (ws.gpx_comp[u] >= 0 && is_common(p, u)) {
+                    int cur = p;
+                    while (ws.gpx_comp[cur] < 0) cur = prv[cur];
+                    if (ws.gpx_comp[cur] != ws.gpx_comp[u]) return i;
+                }
             }
-            if (b[before(pb)] != nxt_a) {
-                int dp = pb + t; if (dp >= n_) dp -= n_;
-                ws.prev_plus[t] = ws.head_plus[dp];
-                ws.head_plus[dp] = t;
-            }
+            return -1;
         };
 
-        push_bucket(0);
+        int n_cuts = 0;
+        auto evaluate_components = [&]() noexcept -> int {
+            std::fill(ws.gpx_ca.begin(), ws.gpx_ca.begin() + num_comps, 0);
+            std::fill(ws.gpx_cb.begin(), ws.gpx_cb.begin() + num_comps, 0);
+            std::fill(ws.gpx_cost_a.begin(), ws.gpx_cost_a.begin() + num_comps, 0.0);
+            std::fill(ws.gpx_cost_b.begin(), ws.gpx_cost_b.begin() + num_comps, 0.0);
+            std::fill(ws.gpx_feas.begin(), ws.gpx_feas.begin() + num_comps, 1);
+            std::fill(ws.gpx_mate.begin(), ws.gpx_mate.begin() + V, -1);
+            n_cuts = 0;
 
-        for (int e = 1; e <= n_; ++e) {
-            if (budget && (e & 15) == 0 && !budget->tick()) return 0;
-            const int pb_e = ws.pos[ws.ar[e]];
-            const int prev_a = ws.ar[e - 1];
-            const int e_mod = (e == n_) ? 0 : e;
-            int dm = pb_e - e_mod; if (dm < 0) dm += n_;
-            int dp = pb_e + e_mod; if (dp >= n_) dp -= n_;
+            auto walk_parent = [&](std::vector<int> const& seq, std::vector<int> const& prv, bool is_b) noexcept -> bool {
+                const int st = find_entry(seq, prv);
+                if (st < 0) return false;
+                int idx = st, cur_c = ws.gpx_comp[seq[idx]], entry_v = seq[idx], last_in_c = entry_v;
+                double seg_cost = 0.0, chain_cost = 0.0;
+                bool in_chain = false;
+                for (int step = 0; step < V; ++step) {
+                    const int u = seq[idx];
+                    idx = (idx + 1 == V) ? 0 : idx + 1;
+                    const int nxt = seq[idx];
+                    const int ru = ws.gpx_real[u], rn = ws.gpx_real[nxt];
+                    const double w = (ru == rn) ? 0.0 : distance_at(ru, rn);
+                    if (ws.gpx_comp[nxt] < 0) {
+                        in_chain = true; chain_cost += w;
+                    } else if (ws.gpx_comp[nxt] == cur_c) {
+                        seg_cost += (in_chain ? chain_cost : 0.0) + w;
+                        chain_cost = 0.0; in_chain = false; last_in_c = nxt;
+                    } else {
+                        if (!is_b) {
+                            ws.gpx_mate[entry_v] = last_in_c; ws.gpx_mate[last_in_c] = entry_v;
+                            ws.gpx_cost_a[cur_c] += seg_cost; ++ws.gpx_ca[cur_c];
+                            ws.gpx_cut_u[n_cuts] = cur_c; ws.gpx_cut_v[n_cuts] = ws.gpx_comp[nxt]; ++n_cuts;
+                        } else {
+                            if (ws.gpx_mate[entry_v] != last_in_c) ws.gpx_feas[cur_c] = 0;
+                            ws.gpx_cost_b[cur_c] += seg_cost; ++ws.gpx_cb[cur_c];
+                        }
+                        cur_c = ws.gpx_comp[nxt]; entry_v = nxt; last_in_c = nxt;
+                        seg_cost = 0.0; chain_cost = 0.0; in_chain = false;
+                    }
+                }
+                return true;
+            };
+            if (!walk_parent(ws.gpx_aseq, ws.gpx_aprev, false) || !walk_parent(ws.gpx_bseq, ws.gpx_bprev, true))
+                return -1;
 
-            int best_s = -1, best_dir = 0;
-            double best_gain = 1e-11;
+            int infeas = 0;
+            for (int c = 0; c < num_comps; ++c) {
+                if (ws.gpx_ca[c] == 0 || ws.gpx_ca[c] != ws.gpx_cb[c]) ws.gpx_feas[c] = 0;
+                if (!ws.gpx_feas[c]) ++infeas;
+            }
+            return infeas;
+        };
 
-            for (int dir_pass = 0; dir_pass < 2; ++dir_pass) {
-                const bool fwd = (dir_pass == 0);
-                // Only query if incoming edge (ar[e-1], ar[e]) diverges from parent b in this orientation.
-                if (fwd ? (b[before(pb_e)] == prev_a) : (b[after(pb_e)] == prev_a)) continue;
-                int s = fwd ? ws.head_minus[dm] : ws.head_plus[dp];
-                int probes = 0;
-                while (s >= cursor && probes < 16) {
-                    const int L = e - s;
-                    if (L >= 3 && L <= n_ - 2) {
-                        ++probes;
-                        const std::uint64_t xa = ws.pref_a[e] ^ ws.pref_a[s + 1];
-                        const int pb_s = ws.pos[ws.ar[s]];
-                        const int b_start = fwd ? ((pb_s + 1 == n_) ? 0 : (pb_s + 1))
-                                                : ((pb_s - (L - 1) < 0) ? (pb_s - (L - 1) + n_) : (pb_s - (L - 1)));
-                        if (xa == cyclic_xor_b(b_start, L - 1)) {
-                            const int end_b = fwd ? ((pb_s + L >= n_) ? (pb_s + L - n_) : (pb_s + L))
-                                                  : ((pb_s - L < 0) ? (pb_s - L + n_) : (pb_s - L));
-                            if (b[end_b] == ws.ar[e]) {
-                                const std::uint32_t st = next_stamp(ws);
-                                for (int t = s + 1; t < e; ++t) ws.seen[ws.ar[t]] = st;
-                                bool exact_set = true, diff = false;
-                                int bp = pb_s;
-                                for (int step = 1; step < L; ++step) {
-                                    bp = fwd ? after(bp) : before(bp);
-                                    const int vb = b[bp];
-                                    if (ws.seen[vb] != st) { exact_set = false; break; }
-                                    if (vb != ws.ar[s + step]) diff = true;
-                                }
-                                if (exact_set && diff) {
-                                    if (first_portal_out && *first_portal_out < 0) {
-                                        int orig_idx = rot + s; if (orig_idx >= n_) orig_idx -= n_;
-                                        *first_portal_out = orig_idx;
-                                    }
-                                    double ca = 0.0, cb = 0.0;
-                                    int pa_v = ws.ar[s], pb_v = ws.ar[s], bp2 = pb_s;
-                                    for (int step = 1; step <= L; ++step) {
-                                        const int cur_a = ws.ar[s + step];
-                                        ca += distance_at(pa_v, cur_a); pa_v = cur_a;
-                                        bp2 = fwd ? after(bp2) : before(bp2);
-                                        const int cur_b = b[bp2];
-                                        cb += distance_at(pb_v, cur_b); pb_v = cur_b;
-                                    }
-                                    const double gain = ca - cb;
-                                    if (gain > best_gain) {
-                                        best_gain = gain;
-                                        best_s = s;
-                                        best_dir = fwd ? 1 : -1;
-                                    }
-                                }
-                            }
+        auto dsu_find = [&](int x) noexcept -> int {
+            while (ws.gpx_dsu[x] != x) { ws.gpx_dsu[x] = ws.gpx_dsu[ws.gpx_dsu[x]]; x = ws.gpx_dsu[x]; }
+            return x;
+        };
+
+        int infeas = evaluate_components();
+        if (infeas < 0) return 0;
+        for (int round = 0; round < 6 && infeas > 0 && num_comps > 1; ++round) {
+            if (budget && !budget->tick()) return 0;
+            std::fill(ws.gpx_cut_head.begin(), ws.gpx_cut_head.begin() + num_comps, -1);
+            int ec = 0;
+            for (int i = 0; i < n_cuts; ++i) {
+                const int u = ws.gpx_cut_u[i], v = ws.gpx_cut_v[i];
+                if (u == v) continue;
+                ws.gpx_cut_to[ec] = v; ws.gpx_cut_nxt[ec] = ws.gpx_cut_head[u]; ws.gpx_cut_head[u] = ec++;
+                ws.gpx_cut_to[ec] = u; ws.gpx_cut_nxt[ec] = ws.gpx_cut_head[v]; ws.gpx_cut_head[v] = ec++;
+            }
+            for (int c = 0; c < num_comps; ++c) ws.gpx_dsu[c] = c;
+            bool merged_any = false;
+            for (int c = 0; c < num_comps; ++c) {
+                if (ws.gpx_feas[c]) continue;
+                if (ws.gpx_stamp == std::numeric_limits<int>::max()) {
+                    std::fill(ws.gpx_mstamp.begin(), ws.gpx_mstamp.end(), 0);
+                    ws.gpx_stamp = 0;
+                }
+                const int cur_st = ++ws.gpx_stamp;
+                int best_inf = -1, best_inf_cnt = 0;
+                int best_any = -1, best_any_cnt = 0;
+                for (int e = ws.gpx_cut_head[c]; e >= 0; e = ws.gpx_cut_nxt[e]) {
+                    const int nb = ws.gpx_cut_to[e];
+                    if (ws.gpx_mstamp[nb] != cur_st) { ws.gpx_mstamp[nb] = cur_st; ws.gpx_mcnt[nb] = 0; }
+                    const int cnt = ++ws.gpx_mcnt[nb];
+                    if (!ws.gpx_feas[nb] && cnt > best_inf_cnt) { best_inf_cnt = cnt; best_inf = nb; }
+                    if (cnt > best_any_cnt) { best_any_cnt = cnt; best_any = nb; }
+                }
+                const int target = (best_inf >= 0) ? best_inf : best_any;
+                if (target >= 0) {
+                    const int r1 = dsu_find(c), r2 = dsu_find(target);
+                    if (r1 != r2) { ws.gpx_dsu[r1] = r2; merged_any = true; }
+                }
+            }
+            if (!merged_any) break;
+            int new_comps = 0;
+            std::fill(ws.gpx_remap.begin(), ws.gpx_remap.begin() + num_comps, -1);
+            for (int c = 0; c < num_comps; ++c) {
+                const int r = dsu_find(c);
+                if (ws.gpx_remap[r] < 0) ws.gpx_remap[r] = new_comps++;
+                ws.gpx_remap[c] = ws.gpx_remap[r];
+            }
+            if (new_comps == num_comps) break;
+            for (int u = 0; u < V; ++u) if (ws.gpx_comp[u] >= 0) ws.gpx_comp[u] = ws.gpx_remap[ws.gpx_comp[u]];
+            num_comps = new_comps;
+            if (num_comps <= 1) return 0;
+            infeas = evaluate_components();
+            if (infeas < 0) return 0;
+        }
+
+        int switched = 0;
+        double gain = 0.0;
+        for (int c = 0; c < num_comps; ++c) {
+            if (ws.gpx_feas[c] && ws.gpx_cost_b[c] < ws.gpx_cost_a[c] - 1e-11) {
+                ws.gpx_use_b[c] = 1;
+                ++switched;
+                gain += ws.gpx_cost_a[c] - ws.gpx_cost_b[c];
+            } else {
+                ws.gpx_use_b[c] = 0;
+            }
+        }
+        if (switched == 0) return 0;
+
+        for (int u = 0; u < V; ++u) ws.gpx_cadj[u] = {-1, -1};
+        auto add_e = [&](int u, int v) noexcept {
+            if (ws.gpx_cadj[u][0] < 0) ws.gpx_cadj[u][0] = v; else ws.gpx_cadj[u][1] = v;
+            if (ws.gpx_cadj[v][0] < 0) ws.gpx_cadj[v][0] = u; else ws.gpx_cadj[v][1] = u;
+        };
+        auto emit_edges = [&](std::vector<int> const& seq, std::vector<int> const& prv, bool is_b) noexcept {
+            const int st = find_entry(seq, prv);
+            if (st < 0) return;
+            int idx = st, cur_c = ws.gpx_comp[seq[idx]], chain_start = -1;
+            for (int step = 0; step < V; ++step) {
+                const int u = seq[idx];
+                const int next_idx = (idx + 1 == V) ? 0 : idx + 1;
+                const int nxt = seq[next_idx];
+                if (ws.gpx_comp[nxt] < 0) {
+                    if (chain_start < 0) chain_start = idx;
+                } else if (ws.gpx_comp[nxt] == cur_c) {
+                    if (is_b ? (ws.gpx_use_b[cur_c] != 0) : (ws.gpx_use_b[cur_c] == 0)) {
+                        if (chain_start >= 0) {
+                            for (int p = chain_start; p != next_idx; p = (p + 1 == V) ? 0 : p + 1)
+                                add_e(seq[p], seq[(p + 1 == V) ? 0 : p + 1]);
+                        } else {
+                            add_e(u, nxt);
                         }
                     }
-                    s = fwd ? ws.prev_minus[s] : ws.prev_plus[s];
+                    chain_start = -1;
+                } else {
+                    if (!is_b) {
+                        const int s_idx = (chain_start >= 0) ? chain_start : idx;
+                        for (int p = s_idx; p != next_idx; p = (p + 1 == V) ? 0 : p + 1)
+                            add_e(seq[p], seq[(p + 1 == V) ? 0 : p + 1]);
+                    }
+                    chain_start = -1;
+                    cur_c = ws.gpx_comp[nxt];
+                }
+                idx = next_idx;
+            }
+        };
+        emit_edges(ws.gpx_aseq, ws.gpx_aprev, false);
+        emit_edges(ws.gpx_bseq, ws.gpx_bprev, true);
+
+        int cur = 0, prev = -1, out_p = 0;
+        for (int step = 0; step < V; ++step) {
+            const int city = ws.gpx_real[cur];
+            if (out_p == 0 || ws.gpx_buf[out_p - 1] != city) {
+                if (!(out_p == n_ && city == ws.gpx_buf[0])) {
+                    if (out_p >= n_) return 0;
+                    ws.gpx_buf[out_p++] = city;
                 }
             }
-
-            if (best_s >= 0) {
-                for (int t = cursor; t <= best_s; ++t) ws.gpx_buf[out_p++] = ws.ar[t];
-                int bp = ws.pos[ws.ar[best_s]];
-                const int L = e - best_s;
-                for (int step = 1; step < L; ++step) {
-                    bp = (best_dir > 0) ? after(bp) : before(bp);
-                    ws.gpx_buf[out_p++] = b[bp];
-                }
-                ++switched;
-                cursor = e;
-            }
-            push_bucket(e);
+            const int nxt = (ws.gpx_cadj[cur][0] == prev) ? ws.gpx_cadj[cur][1] : ws.gpx_cadj[cur][0];
+            if (nxt < 0) return 0;
+            prev = cur; cur = nxt;
         }
-
-        if (switched > 0) {
-            for (int t = cursor; t < n_; ++t) ws.gpx_buf[out_p++] = ws.ar[t];
-            assert(out_p == n_);
-        }
+        if (cur != 0 || out_p != n_) return 0;
+        gain_out = gain;
         return switched;
     }
 
@@ -974,11 +1128,36 @@ private:
             return dc;
         };
 
-        int seed_c = int(rng.index(num_cycles));
-        for (int tries = 0; tries < 2; ++tries) {
+        // Seed from a short AB-cycle that actually shares a degree-4 vertex with another cycle
+        // (isolated AB-cycles have no mergeable neighbors for Block2).
+        auto shares_deg4_with_other = [&](int c) noexcept -> bool {
+            for (int idx = ws.cycle_starts[c]; idx < ws.cycle_starts[c + 1]; ++idx) {
+                const int e = ws.cycle[idx];
+                for (int v : {ws.eu[e], ws.ev[e]}) {
+                    if (ws.incidence[v][1] < 0) continue;
+                    // Count how many times cycle c touches v; if < 4, another cycle shares v!
+                    int hits = 0;
+                    for (int j = ws.cycle_starts[c]; j < ws.cycle_starts[c + 1]; ++j) {
+                        const int ej = ws.cycle[j];
+                        hits += int(ws.eu[ej] == v) + int(ws.ev[ej] == v);
+                    }
+                    if (hits < 4) return true;
+                }
+            }
+            return false;
+        };
+        int seed_c = -1;
+        for (int tries = 0; tries < 3; ++tries) {
             const int cand = int(rng.index(num_cycles));
-            if (ws.cycle_starts[cand + 1] - ws.cycle_starts[cand] < ws.cycle_starts[seed_c + 1] - ws.cycle_starts[seed_c])
+            if (!shares_deg4_with_other(cand)) continue;
+            if (seed_c < 0 || ws.cycle_starts[cand + 1] - ws.cycle_starts[cand] < ws.cycle_starts[seed_c + 1] - ws.cycle_starts[seed_c])
                 seed_c = cand;
+        }
+        if (seed_c < 0) {
+            for (int c = 0; c < num_cycles; ++c) {
+                if (shares_deg4_with_other(c)) { seed_c = c; break; }
+            }
+            if (seed_c < 0) return false;
         }
         toggle_cycle(seed_c);
         int best_c = std::numeric_limits<int>::max();
@@ -1027,7 +1206,8 @@ private:
 
 public:
 #ifndef GA_CODINGAME
-    TspStats& stats;
+    TspStats& stats() noexcept { return default_ws_.stats; }
+    TspStats const& stats() const noexcept { return default_ws_.stats; }
 #endif
 
     Tsp(std::vector<Point> const& points, bool integer_distances = false, TspConfig config = {}) :
@@ -1037,19 +1217,13 @@ public:
         config_(config),
         dist_(std::size_t(n_) * n_, 0.0),
         near_(std::size_t(n_) * k_),
-        alpha_near_(std::size_t(n_) * ka_),
-        vzobrist_(n_)
+        alpha_near_(std::size_t(n_) * ka_)
 #ifndef GA_CODINGAME
-        , default_ws_(std::max(1, n_)),
-        stats(default_ws_.stats)
+        , default_ws_(std::max(1, n_))
 #endif
     {
         for (auto const& pt : points)
             if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) throw std::invalid_argument("non-finite TSP coordinates");
-        for (int i = 0; i < n_; ++i) {
-            vzobrist_[i] = ga::mix64(static_cast<std::uint64_t>(i) ^ UINT64_C(0x94d049bb133111eb));
-            if (!vzobrist_[i]) vzobrist_[i] = 1;
-        }
         for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
             const double dx = points[i].x - points[j].x, dy = points[i].y - points[j].y;
             const double m = std::max(std::abs(dx), std::abs(dy));
@@ -1059,24 +1233,6 @@ public:
         }
         build_candidates();
     }
-
-    Tsp(Tsp const& other) :
-        n_(other.n_), k_(other.k_), ka_(other.ka_), config_(other.config_),
-        dist_(other.dist_), near_(other.near_), alpha_near_(other.alpha_near_),
-        vzobrist_(other.vzobrist_)
-#ifndef GA_CODINGAME
-        , default_ws_(other.default_ws_), stats(default_ws_.stats)
-#endif
-    {}
-
-    Tsp(Tsp&& other) noexcept :
-        n_(other.n_), k_(other.k_), ka_(other.ka_), config_(other.config_),
-        dist_(std::move(other.dist_)), near_(std::move(other.near_)), alpha_near_(std::move(other.alpha_near_)),
-        vzobrist_(std::move(other.vzobrist_))
-#ifndef GA_CODINGAME
-        , default_ws_(std::move(other.default_ws_)), stats(default_ws_.stats)
-#endif
-    {}
 
     Workspace make_workspace() const { return Workspace(std::max(1, n_)); }
 
@@ -1137,6 +1293,7 @@ public:
         if (ordinal == 0) {
             ws.improve_calls = 0;
             ws.bandit.reset();
+            ws.arm_work_ema = {{20000.0, 20000.0}};
             ws.polished_hashes.fill(0);
             ws.polished_pos = 0;
         }
@@ -1196,15 +1353,18 @@ public:
     }
 
     void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
-        if (n_ < 4 || budget.stopped()) { ws.dirty_valid = false; return; }
-        const bool want_inc = config_.incremental_dlb && ws.dirty_valid && ((++ws.improve_calls & 7) != 0);
+        if (n_ < 4 || budget.stopped()) { ws.dirty_valid = false; ws.dirty_tour_hash = 0; return; }
+        const bool want_inc = config_.incremental_dlb && ws.dirty_valid &&
+                              (ws.dirty_tour_hash == hash(ga::readonly(x))) && ((++ws.improve_calls & 7) != 0);
         ws.dirty_valid = false;
+        ws.dirty_tour_hash = 0;
         ws.tadj_valid = false;
         struct Normalizer {
             const Tsp& self; ga::Genes g; Workspace& w; ga::Budget& b; bool full;
             ~Normalizer() {
                 self.normalize(g);
                 if (full && !b.stopped()) record_polished(w, self.hash(ga::readonly(g)));
+                w.last_arm_work = (b.work > w.arm_work_start) ? (b.work - w.arm_work_start) : 1;
             }
         } guard{*this, x, ws, budget, !want_inc};
 
@@ -1258,59 +1418,54 @@ public:
     }
 #endif
 
-    // O(n) Generalized Partition Crossover 2 (GPX2): finds disjoint 2-portal recombining components
-    // (including L > n/2 components via discovered portal rotation) and assembles the optimal switch.
+    // True O(n) Generalized Partition Crossover 2 (Tinós, Whitley & Ochoa 2018):
+    // Evaluates three complementary O(n) union-graph decompositions on the original parents (a, b):
+    //   1) G_u \ (E_A ∩ E_B) without degree-4 splitting (exact common-edge 2k-portal matching + bounded fusion),
+    //   2) ghost-split degree-4 portals aligned with b forward,
+    //   3) ghost-split degree-4 portals aligned with b reversed;
+    // selects the strictly best improving candidate, then performs one refinement pass in the opposite orientation
+    // so mixed-orientation components are also combined. Zero heap allocations.
     bool gpx2(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Budget* budget = nullptr) const {
         ga::copy(a, out);
         ws.dirty_valid = false;
+        ws.dirty_tour_hash = 0;
         ++ws.stats.gpx_calls;
         if (n_ < 6 || (budget && budget->stopped())) return false;
 
-        positions(b, ws);
-        ws.pref_b[0] = 0;
-        for (int j = 0; j < n_; ++j) ws.pref_b[j + 1] = ws.pref_b[j] ^ vzobrist_[b[j]];
-
-        int total_switched = 0;
-        int portal = -1;
-        ws.pref_a[0] = 0;
-        const int c1 = gpx2_scan(ga::readonly(out), b, ws, 0, &portal, budget);
-        if (c1 > 0) {
-            std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
-            total_switched += c1;
-        }
-        if (budget && budget->stopped()) {
-            if (total_switched > 0) { normalize(out); ws.stats.gpx_components += std::uint64_t(total_switched); ++ws.stats.gpx_success; return true; }
-            return false;
-        }
-
-        if (portal > 0) {
-            // Rotate directly to the discovered portal so even complementary L > n/2 components cannot wrap.
-            ws.pref_a[0] = 0;
-            const int c2 = gpx2_scan(ga::readonly(out), b, ws, portal, nullptr, budget);
-            if (c2 > 0) {
+        double best_gain = 0.0;
+        int best_sw = 0, best_mode = 0;
+        auto try_mode = [&](ga::ConstGenes p1, ga::ConstGenes p2, bool s4, int mode) {
+            if (budget && budget->stopped()) return;
+            double g = 0.0;
+            const int sw = gpx2_pass(p1, p2, ws, s4, g, budget);
+            if (sw > 0 && g > best_gain + 1e-11) {
+                best_gain = g;
+                best_sw = sw;
+                best_mode = mode;
                 std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
-                total_switched += c2;
             }
-        } else {
-            ws.pref_a[0] = 0;
-            const int c2 = gpx2_scan(ga::readonly(out), b, ws, n_ / 2, &portal, budget);
-            if (c2 > 0) {
-                std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
-                total_switched += c2;
-            }
-            if (portal >= 0 && portal != n_ / 2 && !(budget && budget->stopped())) {
-                ws.pref_a[0] = 0;
-                const int c3 = gpx2_scan(ga::readonly(out), b, ws, portal, nullptr, budget);
-                if (c3 > 0) {
+        };
+
+        try_mode(a, b, false, 1);
+        // Run degree-4 ghost-split passes only when Pass 1 did not already yield a distinct hybrid.
+        if (best_sw == 0 || same(ga::readonly(out), b)) {
+            try_mode(a, b, true, 2);
+            for (int i = 0; i < n_; ++i) ws.gpx_brev[i] = b[n_ - 1 - i];
+            const ga::ConstGenes bv_rev{ws.gpx_brev.data(), std::size_t(n_)};
+            try_mode(a, bv_rev, true, 3);
+            if (best_sw > 0 && !(budget && budget->stopped())) {
+                double g2 = 0.0;
+                const int sw2 = gpx2_pass(ga::readonly(out), (best_mode == 3) ? b : bv_rev, ws, true, g2, budget);
+                if (sw2 > 0 && g2 > 1e-11) {
                     std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
-                    total_switched += c3;
+                    best_sw += sw2;
                 }
             }
         }
-        if (total_switched <= 0) return false;
+        if (best_sw <= 0) return false;
 
         normalize(out);
-        ws.stats.gpx_components += static_cast<std::uint64_t>(total_switched);
+        ws.stats.gpx_components += static_cast<std::uint64_t>(best_sw);
         ++ws.stats.gpx_success;
         return true;
     }
@@ -1473,6 +1628,7 @@ public:
         return true;
     }
 
+#ifndef GA_CODINGAME
     void eax(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
         const bool parent_ok = config_.incremental_dlb && is_polished(ws, hash(a));
         if (!eax_core(a, b, out, ws, rng, budget, false, std::max(1, config_.eax_brood))) {
@@ -1480,7 +1636,6 @@ public:
         }
         if (parent_ok && !budget.stopped()) mark_dirty_diff(a, ga::readonly(out), ws, true);
     }
-#ifndef GA_CODINGAME
     void eax(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, ga::Random& rng, ga::Budget& budget) {
         eax(a, b, out, default_ws_, rng, budget);
     }
@@ -1527,6 +1682,8 @@ public:
         // Crossover::hybrid (default V4):
         const std::size_t arm = ws.bandit.select(rng);
         ws.last_arm = arm;
+        ws.arm_work_start = budget.work;
+        ws.last_arm_work = 1;
         ws.last_arm_valid = true;
 
         bool produced = false;
@@ -1536,7 +1693,10 @@ public:
             produced = eax_core(a, b, out, ws, rng, budget, true, std::max(1, config_.eax_brood));
             if (produced && !budget.stopped()) {
                 std::copy(out.begin(), out.end(), ws.best_cand.begin());
-                (void)gpx2({ws.best_cand.data(), std::size_t(n_)}, b, out, ws, &budget);
+                if (gpx2({ws.best_cand.data(), std::size_t(n_)}, b, out, ws, &budget) &&
+                    (same(ga::readonly(out), a) || same(ga::readonly(out), b))) {
+                    std::copy(ws.best_cand.begin(), ws.best_cand.end(), out.begin());
+                }
             } else if (!produced && !budget.stopped() && gpx2(a, b, out, ws, &budget) &&
                        !same(ga::readonly(out), a) && !same(ga::readonly(out), b)) {
                 produced = true;
@@ -1556,24 +1716,29 @@ public:
     void on_polished(Workspace& ws, double parent_score, double child_score) const noexcept {
         if (!ws.last_arm_valid) return;
         ws.last_arm_valid = false;
+        const std::size_t arm = ws.last_arm;
+        const double cw = std::max(1.0, static_cast<double>(ws.last_arm_work));
+        ws.arm_work_ema[arm] = 0.95 * ws.arm_work_ema[arm] + 0.05 * cw;
         double reward = 0.0;
         if (parent_score > 1e-12 && child_score < parent_score - 1e-10) {
-            reward = std::min(1.0, 0.20 + 300.0 * (parent_score - child_score) / parent_score);
+            // Normalize by per-arm expected work cost (not single-child work, which would penalize deep LK basins).
+            const double avg_all = 0.5 * (ws.arm_work_ema[0] + ws.arm_work_ema[1]);
+            const double arm_scale = std::min(1.5, avg_all / std::max(1.0, ws.arm_work_ema[arm]));
+            reward = std::min(1.0, (0.20 + 300.0 * (parent_score - child_score) / parent_score) * arm_scale);
         }
-        ws.bandit.update(ws.last_arm, reward);
+        ws.bandit.update(arm, reward);
     }
 
+#ifndef GA_CODINGAME
     void crossover(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
         if (config_.crossover == Crossover::ox) ox(a, b, out, ws, rng);
         else if (config_.crossover == Crossover::gpx2) { if (!gpx2(a, b, out, ws, &budget)) ga::copy(a, out); }
         else if (config_.crossover == Crossover::eax || config_.crossover == Crossover::hybrid) eax(a, b, out, ws, rng, budget);
         else { ws.dirty_valid = false; ga::copy(a, out); }
     }
-#ifndef GA_CODINGAME
     void crossover(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, ga::Random& rng, ga::Budget& budget) {
         crossover(a, b, out, default_ws_, rng, budget);
     }
-#endif
 
     void mutate(ga::Genes x, Workspace& ws, ga::Random& rng) const {
         if (n_ < 4 || rng.unit() >= config_.mutation) return;
@@ -1582,7 +1747,6 @@ public:
         double_bridge(x, ws, rng);
         if (keep_dirty) mark_dirty_diff({ws.best_cand.data(), std::size_t(n_)}, ga::readonly(x), ws, false);
     }
-#ifndef GA_CODINGAME
     void mutate(ga::Genes x, ga::Random& rng) { mutate(x, default_ws_, rng); }
 #endif
 

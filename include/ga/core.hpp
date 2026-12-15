@@ -85,6 +85,12 @@ public:
     }
 };
 
+// Cooperative work/deadline budget:
+// - One tick represents one engine-level step (individual initialization, child generation, renewal,
+//   or migration barrier) or one problem-defined inner-loop step.
+// - At zero budget (Budget(0) or already-expired deadline), Engine::initialize still produces one
+//   valid individual without calling improve() so best() is always defined.
+// - Timed budgets poll steady_clock every 1024 ticks inside tick() and at outer stopped() checks.
 class Budget {
 public:
     using Clock = std::chrono::steady_clock;
@@ -96,7 +102,6 @@ private:
     Budget(Clock::time_point deadline, std::uint64_t limit, bool timed, bool expired = false) :
         deadline_(deadline), limit_(limit), timed_(timed), expired_(expired) {}
 public:
-    // A work unit is one problem-defined inner-loop attempt, or one engine step.
     explicit Budget(std::uint64_t limit) : limit_(limit), timed_(false) {}
     Budget(Clock::time_point start, double seconds) :
         limit_(std::numeric_limits<std::uint64_t>::max()), timed_(true) {
@@ -110,6 +115,7 @@ public:
     }
     bool is_timed() const noexcept { return timed_; }
     std::uint64_t limit() const noexcept { return limit_; }
+    std::uint64_t remaining() const noexcept { return (expired_ || work >= limit_) ? 0 : (limit_ - work); }
     double seconds_left() const noexcept {
         return timed_ ? std::chrono::duration<double>(deadline_ - Clock::now()).count()
                       : std::numeric_limits<double>::infinity();
@@ -119,16 +125,25 @@ public:
         if (timed_ && (work & 1023) == 0 && Clock::now() >= deadline_) { expired_ = true; return false; }
         ++work; return true;
     }
-    // Create a bounded child budget sharing this deadline and capped to at most max_slice ticks.
-    Budget slice(std::uint64_t max_slice) noexcept {
+    // Create a bounded child budget sharing this deadline (optionally capped to max_seconds) and at most max_slice ticks.
+    Budget slice(std::uint64_t max_slice, double max_seconds = std::numeric_limits<double>::infinity()) noexcept {
         if (stopped()) return Budget(deadline_, 0, timed_, true);
         const std::uint64_t rem = limit_ - work;
         const std::uint64_t cap = (max_slice < rem) ? max_slice : rem;
-        return Budget(deadline_, cap, timed_, false);
+        Clock::time_point dl = deadline_;
+        if (timed_ && std::isfinite(max_seconds)) {
+            const auto sub_dl = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double>(max_seconds > 0.0 ? max_seconds : 0.0));
+            if (sub_dl < dl) dl = sub_dl;
+        }
+        return Budget(dl, cap, timed_, false);
     }
     void absorb(Budget const& child) noexcept {
-        work += child.work;
-        if (work >= limit_ || (timed_ && child.expired_ && child.work < child.limit_)) expired_ = true;
+        if (child.work > std::numeric_limits<std::uint64_t>::max() - work)
+            work = std::numeric_limits<std::uint64_t>::max();
+        else
+            work += child.work;
+        if (work >= limit_ || (timed_ && Clock::now() >= deadline_)) expired_ = true;
     }
 };
 
@@ -210,15 +225,49 @@ template<class P> struct GeneOf<P, std::void_t<typename P::Gene>> { using type =
 template<class P> using MutableGenome = View<typename GeneOf<P>::type>;
 template<class P> using ImmutableGenome = View<const typename GeneOf<P>::type>;
 
+template<class P, class = void> struct HasWorkspaceType : std::false_type {};
+template<class P> struct HasWorkspaceType<P, std::void_t<typename P::Workspace>> : std::true_type {};
+
 template<class P, class = void> struct HasWorkspace : std::false_type {};
 template<class P> struct HasWorkspace<P, std::void_t<typename P::Workspace,
-    std::enable_if_t<std::is_convertible<decltype(std::declval<const P&>().make_workspace()), typename P::Workspace>::value>>> : std::true_type {};
+    std::enable_if_t<
+        std::is_same<std::decay_t<decltype(std::declval<const P&>().make_workspace())>, typename P::Workspace>::value ||
+        std::is_convertible<decltype(std::declval<const P&>().make_workspace()), typename P::Workspace>::value
+    >>> : std::true_type {};
 template<class P, bool = HasWorkspace<P>::value> struct WorkspaceOf { using type = EmptyWorkspace; };
 template<class P> struct WorkspaceOf<P, true> { using type = typename P::Workspace; };
 template<class P> using WorkspaceRef = typename WorkspaceOf<P>::type&;
 
 // Compile-time detection of workspace-aware vs legacy problem hooks (zero virtual overhead).
+// When HasWorkspace<P> is true, plain (non-Workspace) overloads are only matched if callable on `const P&`,
+// preventing silent fallback to legacy stateful hooks (e.g. default_ws_) when a reentrant architecture is intended.
 namespace detail {
+template<class P> using PlainRef = std::conditional_t<HasWorkspace<P>::value, const P&, P&>;
+
+template<class S, class = void> struct ScoreTraits {
+    static bool is_finite(S const& s) noexcept {
+        if constexpr (std::is_floating_point<S>::value) return std::isfinite(s);
+        else return true;
+    }
+    template<Objective D> static S worst() noexcept {
+        if constexpr (std::is_floating_point<S>::value) {
+            return (D == Objective::minimize) ? std::numeric_limits<S>::infinity()
+                                              : -std::numeric_limits<S>::infinity();
+        } else {
+            return (D == Objective::minimize) ? std::numeric_limits<S>::max()
+                                              : std::numeric_limits<S>::lowest();
+        }
+    }
+};
+template<class S> struct ScoreTraits<S, std::void_t<
+    decltype(S::worst_min()), decltype(S::worst_max()), decltype(std::declval<S const&>().is_finite())>> {
+    static bool is_finite(S const& s) noexcept { return static_cast<bool>(s.is_finite()); }
+    template<Objective D> static S worst() noexcept {
+        if constexpr (D == Objective::minimize) return S::worst_min();
+        else return S::worst_max();
+    }
+};
+
 template<class P, class = void> struct HasInitWs : std::false_type {};
 template<class P> struct HasInitWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
     decltype(std::declval<P&>().initialize(
@@ -228,6 +277,13 @@ template<class P, class = void> struct HasEvalWs : std::false_type {};
 template<class P> struct HasEvalWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
     decltype(std::declval<P&>().evaluate(
         std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>> : std::true_type {};
+
+template<class P, bool = HasEvalWs<P>::value> struct ScoreOf {
+    using type = std::decay_t<decltype(std::declval<PlainRef<P>>().evaluate(std::declval<ImmutableGenome<P>>()))>;
+};
+template<class P> struct ScoreOf<P, true> {
+    using type = std::decay_t<decltype(std::declval<P&>().evaluate(std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>;
+};
 
 template<class P, class = void> struct HasCrossWs : std::false_type {};
 template<class P> struct HasCrossWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
@@ -247,51 +303,64 @@ template<class P> struct HasRecombineWs<P, std::void_t<std::enable_if_t<HasWorks
         std::declval<WorkspaceRef<P>>(), std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
 
 template<class P, class = void> struct HasRecombinePlain : std::false_type {};
-template<class P> struct HasRecombinePlain<P, std::void_t<decltype(std::declval<P&>().recombine(
+template<class P> struct HasRecombinePlain<P, std::void_t<decltype(std::declval<PlainRef<P>>().recombine(
     std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<MutableGenome<P>>(),
     std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
 
 template<class P, class = void> struct HasFeedbackWs : std::false_type {};
 template<class P> struct HasFeedbackWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
     decltype(std::declval<P&>().on_polished(
-        std::declval<WorkspaceRef<P>>(), 0.0, 0.0))>> : std::true_type {};
+        std::declval<WorkspaceRef<P>>(), std::declval<typename ScoreOf<P>::type const&>(), std::declval<typename ScoreOf<P>::type const&>()))>> : std::true_type {};
 
 template<class P, class = void> struct HasImproveWs : std::false_type {};
 template<class P> struct HasImproveWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
     decltype(std::declval<P&>().improve(
-        std::declval<MutableGenome<P>>(), std::declval<double&>(), std::declval<WorkspaceRef<P>>(),
+        std::declval<MutableGenome<P>>(), std::declval<typename ScoreOf<P>::type&>(), std::declval<WorkspaceRef<P>>(),
         std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
 
 template<class P, class = void> struct HasImprovePlain : std::false_type {};
-template<class P> struct HasImprovePlain<P, std::void_t<decltype(std::declval<P&>().improve(
-    std::declval<MutableGenome<P>>(), std::declval<double&>(), std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
+template<class P> struct HasImprovePlain<P, std::void_t<decltype(std::declval<PlainRef<P>>().improve(
+    std::declval<MutableGenome<P>>(), std::declval<typename ScoreOf<P>::type&>(), std::declval<Random&>(), std::declval<Budget&>()))>> : std::true_type {};
 
 template<class P, class = void> struct HasDistanceWs : std::false_type {};
 template<class P> struct HasDistanceWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
-    decltype(std::declval<P&>().distance(
-        std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>> : std::true_type {};
+    std::enable_if_t<std::is_convertible<decltype(std::declval<P&>().distance(
+        std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>())), double>::value>>> : std::true_type {};
 
 template<class P, class = void> struct HasDistancePlain : std::false_type {};
-template<class P> struct HasDistancePlain<P, std::void_t<decltype(std::declval<P&>().distance(
-    std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>()))>> : std::true_type {};
+template<class P> struct HasDistancePlain<P, std::void_t<
+    std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().distance(
+        std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>())), double>::value>>> : std::true_type {};
 
 template<class P, class = void> struct HasSameWs : std::false_type {};
 template<class P> struct HasSameWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
-    decltype(std::declval<P&>().same(
-        std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>> : std::true_type {};
+    std::enable_if_t<std::is_convertible<decltype(std::declval<P&>().same(
+        std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>())), bool>::value>>> : std::true_type {};
 
 template<class P, class = void> struct HasSamePlain : std::false_type {};
-template<class P> struct HasSamePlain<P, std::void_t<decltype(std::declval<P&>().same(
-    std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>()))>> : std::true_type {};
+template<class P> struct HasSamePlain<P, std::void_t<
+    std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().same(
+        std::declval<ImmutableGenome<P>>(), std::declval<ImmutableGenome<P>>())), bool>::value>>> : std::true_type {};
 
 template<class P, class = void> struct HasHashWs : std::false_type {};
 template<class P> struct HasHashWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
-    decltype(std::declval<P&>().hash(
-        std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>()))>> : std::true_type {};
+    std::enable_if_t<std::is_convertible<decltype(std::declval<P&>().hash(
+        std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>())), std::uint64_t>::value>>> : std::true_type {};
 
 template<class P, class = void> struct HasHashPlain : std::false_type {};
-template<class P> struct HasHashPlain<P, std::void_t<decltype(std::declval<P&>().hash(
-    std::declval<ImmutableGenome<P>>()))>> : std::true_type {};
+template<class P> struct HasHashPlain<P, std::void_t<
+    std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().hash(
+        std::declval<ImmutableGenome<P>>())), std::uint64_t>::value>>> : std::true_type {};
+
+template<class P, class = void> struct HasValidWs : std::false_type {};
+template<class P> struct HasValidWs<P, std::void_t<std::enable_if_t<HasWorkspace<P>::value>,
+    std::enable_if_t<std::is_convertible<decltype(std::declval<P&>().valid(
+        std::declval<ImmutableGenome<P>>(), std::declval<WorkspaceRef<P>>())), bool>::value>>> : std::true_type {};
+
+template<class P, class = void> struct HasValidPlain : std::false_type {};
+template<class P> struct HasValidPlain<P, std::void_t<
+    std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().valid(
+        std::declval<ImmutableGenome<P>>())), bool>::value>>> : std::true_type {};
 } // namespace detail
 
 template<class P, class = void> struct HasImprove : std::bool_constant<detail::HasImproveWs<P>::value || detail::HasImprovePlain<P>::value> {};
@@ -299,34 +368,64 @@ template<class P, class = void> struct HasDistance : std::bool_constant<detail::
 template<class P, class = void> struct HasSame : std::bool_constant<detail::HasSameWs<P>::value || detail::HasSamePlain<P>::value> {};
 template<class P, class = void> struct HasHash : std::bool_constant<detail::HasHashWs<P>::value || detail::HasHashPlain<P>::value> {};
 template<class P, class = void> struct HasRecombine : std::bool_constant<detail::HasRecombineWs<P>::value || detail::HasRecombinePlain<P>::value> {};
+template<class P, class = void> struct HasValid : std::bool_constant<detail::HasValidWs<P>::value || detail::HasValidPlain<P>::value> {};
+template<class P> using ScoreOf = typename detail::ScoreOf<P>::type;
+
+#ifndef GA_CODINGAME
+template<class Problem, Objective Direction> class IslandEngine;
+#endif
 
 // Engine owns disjoint parents, child, global elite, optional Workspace and O(1) Zobrist hash table.
 // Buffers are prepared once; no allocation occurs inside run().
+// Population invariant: slots 0..count_-1 are pairwise distinct and bijectively indexed in hash_table_.
 template<class Problem, Objective Direction = Objective::minimize> class Engine {
+    static_assert(!HasWorkspaceType<Problem>::value || HasWorkspace<Problem>::value,
+                  "Problem defines struct Workspace but lacks 'Workspace make_workspace() const'");
     using Gene = typename GeneOf<Problem>::type;
+    using Score = ScoreOf<Problem>;
     using Genes = View<Gene>;
     using ConstGenes = View<const Gene>;
     using Ws = typename WorkspaceOf<Problem>::type;
     static constexpr bool use_hash_ = HasHash<Problem>::value;
 
+#ifndef GA_CODINGAME
+    friend class IslandEngine<Problem, Direction>;
+#endif
+
     Problem& problem_;
     Config config_;
     bool track_diversity_;
     Random rng_;
-    std::size_t n_, count_ = 0;
+    std::size_t n_, count_ = 0, init_ordinal_ = 0;
+    bool init_exhausted_ = false;
     Ws workspace_;
     std::vector<Gene> population_, child_, best_;
-    std::vector<double> fitness_, distances_, child_dist_, novelty_;
+    std::vector<Score> fitness_;
+    std::vector<double> distances_, child_dist_, novelty_;
     std::vector<std::size_t> order_, diversity_order_, diversity_rank_;
     std::vector<std::uint64_t> hashes_;
     std::vector<std::size_t> hash_table_; // Open-addressed table storing (slot + 1), 0 = empty
     std::size_t hash_mask_ = 0;
-    double best_score_;
+    Score best_score_;
     std::uint64_t stale_ = 0;
 
     static Ws init_ws(Problem& p) {
         if constexpr (HasWorkspace<Problem>::value) return p.make_workspace();
         else { (void)p; return EmptyWorkspace{}; }
+    }
+    static std::size_t validate_config(std::size_t n, Config const& cfg) {
+        if (!n || cfg.population < 2 || cfg.tournament < 1 || (cfg.renewal && cfg.stagnation < 1) ||
+            !std::isfinite(cfg.elite_fraction) || cfg.elite_fraction < 0.0 || cfg.elite_fraction > 1.0 ||
+            !std::isfinite(cfg.diversity_weight))
+            throw std::invalid_argument("nonempty genome, population >=2, tournament >=1, stagnation >=1, elite_fraction in [0,1] and finite diversity_weight required");
+        if (cfg.population > std::numeric_limits<std::size_t>::max() - 1)
+            throw std::invalid_argument("population overflow");
+        return n;
+    }
+    static std::size_t checked_mul(std::size_t a, std::size_t b) {
+        if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a)
+            throw std::invalid_argument("buffer size overflow");
+        return a * b;
     }
     static std::size_t next_pow2_table(std::size_t pop) {
         if (pop > (std::numeric_limits<std::size_t>::max() >> 3))
@@ -336,54 +435,65 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
         return cap;
     }
 
-    bool better(double a, double b) const noexcept {
+    static bool better(Score const& a, Score const& b) noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
         else return a > b;
+    }
+    static bool score_finite(Score const& s) noexcept {
+        return detail::ScoreTraits<Score>::is_finite(s);
     }
     Genes individual(std::size_t i) noexcept { return {population_.data() + i * n_, n_}; }
     ConstGenes individual(std::size_t i) const noexcept { return {population_.data() + i * n_, n_}; }
 
     void call_initialize(Genes x, std::size_t ordinal) {
         if constexpr (detail::HasInitWs<Problem>::value) problem_.initialize(x, workspace_, rng_, ordinal);
-        else problem_.initialize(x, rng_, ordinal);
+        else static_cast<detail::PlainRef<Problem>>(problem_).initialize(x, rng_, ordinal);
     }
-    double call_evaluate(ConstGenes x) {
+    Score call_evaluate(ConstGenes x) {
         if constexpr (detail::HasEvalWs<Problem>::value) return problem_.evaluate(x, workspace_);
-        else return problem_.evaluate(x);
+        else return static_cast<detail::PlainRef<Problem>>(problem_).evaluate(x);
+    }
+    bool call_valid(ConstGenes x) {
+        if constexpr (detail::HasValidWs<Problem>::value) return static_cast<bool>(problem_.valid(x, workspace_));
+        else if constexpr (detail::HasValidPlain<Problem>::value) return static_cast<bool>(static_cast<detail::PlainRef<Problem>>(problem_).valid(x));
+        else { (void)x; return true; }
     }
     void call_variation(ConstGenes a, ConstGenes b, Genes out, Budget& budget) {
         if constexpr (detail::HasRecombineWs<Problem>::value) {
             problem_.recombine(a, b, out, workspace_, rng_, budget);
         } else if constexpr (detail::HasRecombinePlain<Problem>::value) {
-            problem_.recombine(a, b, out, rng_, budget);
+            static_cast<detail::PlainRef<Problem>>(problem_).recombine(a, b, out, rng_, budget);
         } else {
             if constexpr (detail::HasCrossWs<Problem>::value) problem_.crossover(a, b, out, workspace_, rng_, budget);
-            else problem_.crossover(a, b, out, rng_, budget);
+            else static_cast<detail::PlainRef<Problem>>(problem_).crossover(a, b, out, rng_, budget);
             if constexpr (detail::HasMutateWs<Problem>::value) problem_.mutate(out, workspace_, rng_);
-            else problem_.mutate(out, rng_);
+            else static_cast<detail::PlainRef<Problem>>(problem_).mutate(out, rng_);
         }
     }
     double distance(ConstGenes a, ConstGenes b) {
-        if constexpr (detail::HasDistanceWs<Problem>::value) return problem_.distance(a, b, workspace_);
-        else if constexpr (detail::HasDistancePlain<Problem>::value) return problem_.distance(a, b);
+        double d;
+        if constexpr (detail::HasDistanceWs<Problem>::value) d = problem_.distance(a, b, workspace_);
+        else if constexpr (detail::HasDistancePlain<Problem>::value) d = static_cast<detail::PlainRef<Problem>>(problem_).distance(a, b);
         else {
             std::size_t diff = 0;
             for (std::size_t i = 0; i < n_; ++i) diff += (a[i] != b[i]);
-            return double(diff) / n_;
+            d = double(diff) / double(n_);
         }
+        if (!std::isfinite(d) || d < 0.0) throw std::domain_error("invalid nonfinite or negative distance");
+        return d;
     }
     bool same_genome(ConstGenes a, ConstGenes b) {
-        if constexpr (detail::HasSameWs<Problem>::value) return problem_.same(a, b, workspace_);
-        else if constexpr (detail::HasSamePlain<Problem>::value) return problem_.same(a, b);
-        else if constexpr (HasDistance<Problem>::value) return distance(a, b) == 0;
+        if constexpr (detail::HasSameWs<Problem>::value) return static_cast<bool>(problem_.same(a, b, workspace_));
+        else if constexpr (detail::HasSamePlain<Problem>::value) return static_cast<bool>(static_cast<detail::PlainRef<Problem>>(problem_).same(a, b));
+        else if constexpr (HasDistance<Problem>::value) return distance(a, b) == 0.0;
         else return std::equal(a.begin(), a.end(), b.begin());
     }
     std::uint64_t compute_hash(ConstGenes x) {
         if constexpr (detail::HasHashWs<Problem>::value) {
-            const std::uint64_t h = problem_.hash(x, workspace_);
+            const std::uint64_t h = static_cast<std::uint64_t>(problem_.hash(x, workspace_));
             return h ? h : 1;
         } else if constexpr (detail::HasHashPlain<Problem>::value) {
-            const std::uint64_t h = problem_.hash(x);
+            const std::uint64_t h = static_cast<std::uint64_t>(static_cast<detail::PlainRef<Problem>>(problem_).hash(x));
             return h ? h : 1;
         } else {
             (void)x;
@@ -424,25 +534,25 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
             hashes_[slot] = 0;
         } else { (void)slot; }
     }
-    bool hash_contains_duplicate(ConstGenes x, std::uint64_t h, std::size_t skip) {
+    bool hash_contains_duplicate(ConstGenes x, std::uint64_t h, std::size_t skip, bool count_dup) {
         if constexpr (use_hash_) {
             std::size_t pos = static_cast<std::size_t>(h) & hash_mask_;
             while (hash_table_[pos] != 0) {
                 const std::size_t s = hash_table_[pos] - 1;
                 if (s != skip && hashes_[s] == h && same_genome(x, readonly(individual(s)))) {
-                    ++stats.duplicates;
+                    if (count_dup) ++stats.duplicates;
                     return true;
                 }
                 pos = (pos + 1) & hash_mask_;
             }
             return false;
         } else {
-            (void)x; (void)h; (void)skip;
+            (void)x; (void)h; (void)skip; (void)count_dup;
             return false;
         }
     }
 
-    void record(ConstGenes x, double score) {
+    void record(ConstGenes x, Score const& score) {
         if (better(score, best_score_)) {
             copy(x, {best_.data(), n_});
             best_score_ = score;
@@ -450,16 +560,19 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
             stale_ = 0;
         }
     }
-    double polish(Genes x, Budget& budget) {
-        double score = call_evaluate(readonly(x));
-        if constexpr (detail::HasImproveWs<Problem>::value) {
-            problem_.improve(x, score, workspace_, rng_, budget);
-            score = call_evaluate(readonly(x));
-        } else if constexpr (detail::HasImprovePlain<Problem>::value) {
-            problem_.improve(x, score, rng_, budget);
-            score = call_evaluate(readonly(x));
+    Score polish(Genes x, Budget& budget) {
+        Score score = call_evaluate(readonly(x));
+        if (!score_finite(score)) throw std::domain_error("nonfinite fitness");
+        if (!budget.stopped()) {
+            if constexpr (detail::HasImproveWs<Problem>::value) {
+                problem_.improve(x, score, workspace_, rng_, budget);
+                score = call_evaluate(readonly(x));
+            } else if constexpr (detail::HasImprovePlain<Problem>::value) {
+                static_cast<detail::PlainRef<Problem>>(problem_).improve(x, score, rng_, budget);
+                score = call_evaluate(readonly(x));
+            }
+            if (!score_finite(score)) throw std::domain_error("nonfinite fitness");
         }
-        if (!std::isfinite(score)) throw std::domain_error("nonfinite fitness");
         return score;
     }
     std::size_t parent() {
@@ -472,14 +585,14 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
     }
 
     // Check uniqueness against all slots != skip; populate child_dist_ when tracking diversity.
-    bool is_duplicate(ConstGenes x, std::uint64_t h, std::size_t skip) {
+    bool is_duplicate(ConstGenes x, std::uint64_t h, std::size_t skip, bool count_dup = true) {
         if constexpr (use_hash_) {
-            if (hash_contains_duplicate(x, h, skip)) return true;
+            if (hash_contains_duplicate(x, h, skip, count_dup)) return true;
             if (track_diversity_) {
                 for (std::size_t i = 0; i < count_; ++i) {
                     if (i == skip) continue;
                     const double d = distance(x, readonly(individual(i)));
-                    if (d == 0) { ++stats.duplicates; return true; }
+                    if (d == 0.0) { if (count_dup) ++stats.duplicates; return true; }
                     child_dist_[i] = d;
                 }
             }
@@ -489,22 +602,25 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
                 if (i == skip) continue;
                 if (track_diversity_) {
                     const double d = distance(x, readonly(individual(i)));
-                    if (d == 0) { ++stats.duplicates; return true; }
+                    if (d == 0.0) { if (count_dup) ++stats.duplicates; return true; }
                     child_dist_[i] = d;
                 } else if (same_genome(x, readonly(individual(i)))) {
-                    ++stats.duplicates; return true;
+                    if (count_dup) ++stats.duplicates;
+                    return true;
                 }
             }
             return false;
         }
     }
 
-    void commit(std::size_t slot, ConstGenes x, double score, std::uint64_t h) {
+    void commit(std::size_t slot, ConstGenes x, Score const& score, std::uint64_t h, bool count_acc = true) {
+        const bool appending = (slot == count_);
         if constexpr (use_hash_) {
-            if (slot < count_) hash_erase(slot);
+            if (!appending) hash_erase(slot);
         }
         copy(x, individual(slot));
         fitness_[slot] = score;
+        if (appending) ++count_;
         if constexpr (use_hash_) hash_insert(slot, h);
         if (track_diversity_) {
             const auto P = config_.population;
@@ -513,22 +629,28 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
                 distances_[slot * P + j] = distances_[j * P + slot] = d;
             }
         }
-        ++stats.accepted;
+        if (count_acc) ++stats.accepted;
     }
 
-    bool insert(ConstGenes cand, double score) {
+    bool insert(ConstGenes cand, Score const& score, bool count_dup = true) {
+        if (count_ < config_.population) {
+            const auto h = compute_hash(cand);
+            if (is_duplicate(cand, h, count_, count_dup)) return false;
+            commit(count_, cand, score, h);
+            return true;
+        }
         if (!track_diversity_ || count_ <= 2) {
             std::size_t victim = 0;
             for (std::size_t i = 1; i < count_; ++i)
                 if (better(fitness_[victim], fitness_[i]) || (fitness_[victim] == fitness_[i] && i > victim)) victim = i;
             if (!better(score, fitness_[victim])) return false;
             const auto h = compute_hash(cand);
-            if (is_duplicate(cand, h, count_)) return false;
+            if (is_duplicate(cand, h, count_, count_dup)) return false;
             commit(victim, cand, score, h);
             return true;
         }
         const auto h = compute_hash(cand);
-        if (is_duplicate(cand, h, count_)) return false;
+        if (is_duplicate(cand, h, count_, count_dup)) return false;
         const auto P = config_.population;
         const std::size_t total = count_ + 1;
         const double inf = std::numeric_limits<double>::infinity();
@@ -574,13 +696,49 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
         commit(victim, cand, score, h);
         return true;
     }
+
+#ifndef GA_CODINGAME
+    // Trusted internal migration path (used by IslandEngine between sibling engines sharing the same Problem).
+    // Strictly side-effect-free on rejection (no stats or population mutation).
+    bool inject_trusted(ConstGenes migrant, Score const& score) {
+        if (migrant.size != n_ || !score_finite(score)) return false;
+        if (count_ < config_.population) {
+            const auto h = compute_hash(migrant);
+            if (is_duplicate(migrant, h, count_, false)) return false;
+            commit(count_, migrant, score, h);
+            record(migrant, score);
+            ++stats.migrations;
+            return true;
+        }
+        if (config_.crowding) {
+            std::size_t victim = 0;
+            for (std::size_t i = 1; i < count_; ++i)
+                if (better(fitness_[victim], fitness_[i]) || (fitness_[victim] == fitness_[i] && i > victim)) victim = i;
+            if (!better(score, fitness_[victim])) return false;
+            const auto h = compute_hash(migrant);
+            if (is_duplicate(migrant, h, count_, false)) return false;
+            commit(victim, migrant, score, h);
+            record(migrant, score);
+            ++stats.migrations;
+            return true;
+        }
+        if (insert(migrant, score, false)) {
+            record(migrant, score);
+            ++stats.migrations;
+            return true;
+        }
+        return false;
+    }
+#endif
+
 public:
     Stats stats;
     Engine(Problem& problem, std::uint64_t seed, Config config = {}) :
         problem_(problem), config_(config), track_diversity_(config.diversity && !config.crowding),
-        rng_(seed), n_(problem.size()), workspace_(init_ws(problem)),
-        population_(config.population * n_), child_(n_), best_(n_), fitness_(config.population + 1),
-        distances_(track_diversity_ ? config.population * config.population : 0, 0.0),
+        rng_(seed), n_(validate_config(problem.size(), config)), workspace_(init_ws(problem)),
+        population_(checked_mul(config.population, n_)), child_(n_), best_(n_),
+        fitness_(config.population + 1, detail::ScoreTraits<Score>::template worst<Direction>()),
+        distances_(track_diversity_ ? checked_mul(config.population, config.population) : 0, 0.0),
         child_dist_(track_diversity_ ? config.population : 0),
         novelty_(track_diversity_ ? config.population + 1 : 0),
         order_(config.population + 1),
@@ -589,34 +747,32 @@ public:
         hashes_(use_hash_ ? config.population : 0, 0),
         hash_table_(use_hash_ ? next_pow2_table(config.population) : 0, 0),
         hash_mask_(use_hash_ ? (hash_table_.size() - 1) : 0),
-        best_score_(Direction == Objective::minimize ? std::numeric_limits<double>::infinity()
-                                                     : -std::numeric_limits<double>::infinity()) {
-        if (!n_ || config.population < 2 || config.tournament < 1 || (config.renewal && config.stagnation < 1) ||
-            !std::isfinite(config.elite_fraction) || config.elite_fraction < 0.0 || config.elite_fraction > 1.0 ||
-            !std::isfinite(config.diversity_weight))
-            throw std::invalid_argument("nonempty genome, population >=2, tournament >=1, stagnation >=1, elite_fraction in [0,1] and finite diversity_weight required");
-    }
+        best_score_(detail::ScoreTraits<Score>::template worst<Direction>()) {}
 
     void initialize(Budget& budget) {
-        if (count_ >= config_.population) return;
-        const std::size_t old_count = count_;
-        // Always produce at least one valid genome even if preparation consumed the deadline.
-        for (std::size_t i = old_count; i < config_.population; ++i) {
-            if (i && budget.stopped()) break;
-            call_initialize(individual(i), i);
-            fitness_[i] = polish(individual(i), budget);
-            const auto h = compute_hash(readonly(individual(i)));
-            ++count_;
-            if constexpr (use_hash_) hash_insert(i, h);
-            record(readonly(individual(i)), fitness_[i]);
-        }
-        if (track_diversity_ && count_ > old_count) {
-            const auto P = config_.population;
-            for (std::size_t i = old_count; i < count_; ++i) {
-                distances_[i * P + i] = 0.0;
-                for (std::size_t j = 0; j < i; ++j) {
-                    const double d = distance(readonly(individual(i)), readonly(individual(j)));
-                    distances_[i * P + j] = distances_[j * P + i] = d;
+        if (count_ >= config_.population || init_exhausted_) return;
+        const std::size_t max_consec_dups = std::max<std::size_t>(8, config_.population);
+        std::size_t consec_dups = 0;
+        // Always produce at least one valid genome even if budget is zero or already expired.
+        while (count_ < config_.population) {
+            if (count_ > 0) {
+                if (budget.stopped() || !budget.tick()) break;
+            } else {
+                (void)budget.tick();
+            }
+            const Genes cv{child_.data(), n_};
+            call_initialize(cv, init_ordinal_++);
+            const Score score = polish(cv, budget);
+            const ConstGenes ccv = readonly(cv);
+            record(ccv, score);
+            const auto h = compute_hash(ccv);
+            if (!is_duplicate(ccv, h, count_, true)) {
+                commit(count_, ccv, score, h, false);
+                consec_dups = 0;
+            } else {
+                if (++consec_dups >= max_consec_dups) {
+                    init_exhausted_ = true;
+                    break;
                 }
             }
         }
@@ -633,13 +789,15 @@ public:
                     return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
                 });
                 const std::size_t k_renew = std::min(count_ - 1, std::max(std::size_t(1), count_ / 4));
-                for (std::size_t i = 0; i < k_renew && !budget.stopped(); ++i) {
+                for (std::size_t i = 0; i < k_renew; ++i) {
+                    if (i > 0 && (budget.stopped() || !budget.tick())) break;
                     const std::size_t slot = order_[count_ - 1 - i];
-                    call_initialize({child_.data(), n_}, count_ + stats.renewals);
-                    const auto score = polish({child_.data(), n_}, budget);
-                    record({child_.data(), n_}, score);
-                    const auto h = compute_hash({child_.data(), n_});
-                    if (!is_duplicate({child_.data(), n_}, h, slot)) commit(slot, {child_.data(), n_}, score, h);
+                    call_initialize({child_.data(), n_}, init_ordinal_++);
+                    const Score score = polish({child_.data(), n_}, budget);
+                    const ConstGenes cv{child_.data(), n_};
+                    record(cv, score);
+                    const auto h = compute_hash(cv);
+                    if (!is_duplicate(cv, h, slot, true)) commit(slot, cv, score, h);
                     ++stats.renewals;
                 }
                 crowd_pos = count_;
@@ -660,58 +818,49 @@ public:
                     b = parent();
                     if (count_ > 1 && b == a) b = (a + 1 + rng_.index(count_ - 1)) % count_;
                 }
-                const double parent_score = fitness_[a];
+                const Score parent_score = fitness_[a];
+                const Score b_score = fitness_[b];
                 call_variation(readonly(individual(a)), readonly(individual(b)), {child_.data(), n_}, budget);
-                const auto score = polish({child_.data(), n_}, budget);
+                const Score score = polish({child_.data(), n_}, budget);
                 if constexpr (detail::HasFeedbackWs<Problem>::value) {
-                    const double ref_score = better(fitness_[b], parent_score) ? fitness_[b] : parent_score;
+                    const Score ref_score = better(b_score, parent_score) ? b_score : parent_score;
                     problem_.on_polished(workspace_, ref_score, score);
                 }
                 ++stats.children;
-                record({child_.data(), n_}, score);
                 const ConstGenes cv{child_.data(), n_};
+                record(cv, score);
                 if (config_.crowding && count_ > 1) {
-                    if (better(score, fitness_[a])) {
+                    if (count_ < config_.population) {
                         const auto h = compute_hash(cv);
-                        if (!is_duplicate(cv, h, count_)) commit(a, cv, score, h);
+                        if (!is_duplicate(cv, h, count_, true)) commit(count_, cv, score, h);
+                    } else if (better(score, fitness_[a])) {
+                        const auto h = compute_hash(cv);
+                        if (!is_duplicate(cv, h, count_, true)) commit(a, cv, score, h);
                     }
                 } else {
-                    insert(cv, score);
+                    insert(cv, score, true);
                 }
             }
         }
     }
 
-    // Zero-allocation migration injection from another island (side-effect-free on rejection).
-    bool inject(ConstGenes migrant, double score) {
-        if (migrant.size != n_ || !std::isfinite(score) || count_ <= 1) return false;
-        if (config_.crowding) {
-            std::size_t victim = 0;
-            for (std::size_t i = 1; i < count_; ++i)
-                if (better(fitness_[victim], fitness_[i]) || (fitness_[victim] == fitness_[i] && i > victim)) victim = i;
-            if (!better(score, fitness_[victim])) return false;
-            const auto h = compute_hash(migrant);
-            if (is_duplicate(migrant, h, count_)) return false;
-            commit(victim, migrant, score, h);
-            record(migrant, score);
-            ++stats.migrations;
-            return true;
-        }
-        if (insert(migrant, score)) {
-            record(migrant, score);
-            ++stats.migrations;
-            return true;
-        }
-        return false;
+#ifndef GA_CODINGAME
+    // Verified public injection API: validates genome (if Problem defines valid()) and recomputes score.
+    // Side-effect-free on rejection (stats, best and population remain unchanged).
+    bool inject(ConstGenes migrant) {
+        if (migrant.size != n_ || !call_valid(migrant)) return false;
+        const Score score = call_evaluate(migrant);
+        return inject_trusted(migrant, score);
     }
+#endif
 
     Ws& workspace() noexcept { return workspace_; }
     const Ws& workspace() const noexcept { return workspace_; }
     ConstGenes best() const noexcept { return {best_.data(), n_}; }
-    double best_score() const noexcept { return best_score_; }
+    Score best_score() const noexcept { return best_score_; }
     std::size_t population_size() const noexcept { return count_; }
     ConstGenes member(std::size_t i) const noexcept { return individual(i); }
-    double member_score(std::size_t i) const noexcept { return fitness_[i]; }
+    Score member_score(std::size_t i) const noexcept { return fitness_[i]; }
 };
 
 #ifndef GA_CODINGAME
@@ -722,19 +871,20 @@ struct IslandConfig {
     bool heterogeneous = true; // Alternate crowding-exploitation and diversity-exploration islands
 };
 
-// Deterministic ring-topology multi-island evolutionary orchestrator.
+// Deterministic sequential ring-topology multi-island evolutionary orchestrator.
 // Zero allocations inside run(); fixed-work runs remain bit-for-bit reproducible.
 template<class Problem, Objective Direction = Objective::minimize> class IslandEngine {
     using Gene = typename GeneOf<Problem>::type;
+    using Score = ScoreOf<Problem>;
     using ConstGenes = View<const Gene>;
     Problem& problem_;
     IslandConfig cfg_;
     std::size_t n_;
     std::vector<Engine<Problem, Direction>> islands_;
     std::vector<Gene> best_, migrant_buf_;
-    double best_score_;
+    Score best_score_;
 
-    bool better(double a, double b) const noexcept {
+    static bool better(Score const& a, Score const& b) noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
         else return a > b;
     }
@@ -750,8 +900,7 @@ public:
     Stats stats;
     IslandEngine(Problem& problem, std::uint64_t seed, IslandConfig cfg = {}) :
         problem_(problem), cfg_(cfg), n_(problem.size()), best_(n_), migrant_buf_(n_),
-        best_score_(Direction == Objective::minimize ? std::numeric_limits<double>::infinity()
-                                                     : -std::numeric_limits<double>::infinity()) {
+        best_score_(detail::ScoreTraits<Score>::template worst<Direction>()) {
         if (cfg.islands < 1 || cfg.migration_work < 1)
             throw std::invalid_argument("islands >= 1 and migration_work >= 1 required");
         islands_.reserve(cfg.islands);
@@ -767,37 +916,43 @@ public:
 
     void run(Budget& budget) {
         const std::size_t M = islands_.size();
-        // Avoid starving islands 1..M-1 when total fixed-work budget is smaller than M * migration_work.
+        // Scale slice_work to remaining work (not total limit) so resumed or short budgets do not starve islands 1..M-1.
         std::uint64_t slice_work = cfg_.migration_work;
-        if (!budget.is_timed() && M > 1 && budget.limit() < slice_work * M) {
-            slice_work = std::max<std::uint64_t>(1, budget.limit() / (M * 2));
+        if (!budget.is_timed() && M > 1) {
+            const std::uint64_t rem = budget.remaining();
+            if (rem / M < slice_work) {
+                slice_work = std::max<std::uint64_t>(1, rem / (M * 2));
+            }
         }
         while (!budget.stopped()) {
+            const double time_cap = (budget.is_timed() && M > 1)
+                ? std::max(0.001, budget.seconds_left() / double(M * 2))
+                : std::numeric_limits<double>::infinity();
             for (std::size_t m = 0; m < M; ++m) {
                 if (budget.stopped()) break;
-                Budget sub = budget.slice(slice_work);
+                Budget sub = budget.slice(slice_work, time_cap);
                 islands_[m].run(sub);
                 budget.absorb(sub);
             }
             sync_best();
-            if (M > 1 && !budget.stopped()) {
+            if (M > 1 && !budget.stopped() && budget.tick()) {
                 // Synchronous ring migration: snapshot island 0 and shift backward so no island cascades.
-                const bool has0 = (islands_[0].population_size() > 0 && std::isfinite(islands_[0].best_score()));
-                const double score0 = has0 ? islands_[0].best_score() : 0.0;
+                const bool has0 = (islands_[0].population_size() > 0 && detail::ScoreTraits<Score>::is_finite(islands_[0].best_score()));
+                const Score score0 = has0 ? islands_[0].best_score() : detail::ScoreTraits<Score>::template worst<Direction>();
                 if (has0) copy(islands_[0].best(), {migrant_buf_.data(), n_});
                 for (std::size_t m = M - 1; m >= 1; --m) {
                     const auto& src = islands_[m];
                     auto& dst = islands_[(m + 1) % M];
-                    if (src.population_size() > 0 && std::isfinite(src.best_score())) {
-                        dst.inject(src.best(), src.best_score());
+                    if (src.population_size() > 0 && detail::ScoreTraits<Score>::is_finite(src.best_score())) {
+                        dst.inject_trusted(src.best(), src.best_score());
                     }
                 }
-                if (has0) islands_[1].inject({migrant_buf_.data(), n_}, score0);
+                if (has0) islands_[1].inject_trusted({migrant_buf_.data(), n_}, score0);
                 sync_best();
             }
         }
         // Guarantee at least island 0 produced a valid solution even on zero-budget start.
-        if (!std::isfinite(best_score_)) {
+        if (!detail::ScoreTraits<Score>::is_finite(best_score_)) {
             islands_[0].initialize(budget);
             sync_best();
         }
@@ -816,7 +971,7 @@ public:
     Engine<Problem, Direction>& island(std::size_t m) noexcept { return islands_[m]; }
     const Engine<Problem, Direction>& island(std::size_t m) const noexcept { return islands_[m]; }
     ConstGenes best() const noexcept { return {best_.data(), n_}; }
-    double best_score() const noexcept { return best_score_; }
+    Score best_score() const noexcept { return best_score_; }
 };
 #endif
 } // namespace ga

@@ -156,11 +156,34 @@ if True:
 
 assert (build / 'maxsat').exists() and (root / 'benchmarks/data/maxsat-60.wcnf').exists()
 if True:
-    # Negative & 2022+ WCNF CLI checks: p cnf and unterminated clause must fail; headerless h/... 0 must pass.
-    assert subprocess.run([str(build / 'maxsat'), '--work', '100'], input='p cnf 2 1\n1 2 0\n', capture_output=True, text=True).returncode != 0
-    assert subprocess.run([str(build / 'maxsat'), '--work', '100'], input='p wcnf 2 1 10\n5 1 2\n', capture_output=True, text=True).returncode != 0
-    m22 = subprocess.run([str(build / 'maxsat'), '--work', '5000'], input='c 2022+ format\nh 1 2 0\n5 -1 0\n3 -2 0\n', capture_output=True, text=True, check=True)
-    assert float(m22.stdout.splitlines()[0].split()[0]) == 14.0
+    # Negative & MS-01 WCNF CLI checks: strict parser rejections, classic top, 2022+ hard/1e16, hard contradiction.
+    for bad_wcnf in [
+        'p cnf 2 1\n1 2 0\n',
+        'p wcnf 2 1 10\n5 1 2\n',
+        'p wcnf 2 1 10 extra\n5 1 2 0\n',
+        'p wcnf 2 1 10\n5 1 2 0 extra\n',
+        'p wcnf 1 1 10\n5 2 0\n',
+        'p wcnf 2 1 10\nh 1 2 0\n',
+        'p wcnf 2 1 10\n-5 1 2 0\n',
+    ]:
+        assert subprocess.run([str(build / 'maxsat'), '--work', '100'], input=bad_wcnf, capture_output=True, text=True).returncode != 0
+    # MS-01 exact regression: h -1 0 + 10^16 (1) with --work 0 must satisfy hard clause (FEASIBLE, x1=-1)
+    ms_reg = subprocess.run([str(build / 'maxsat'), '--work', '0', '--json'],
+                            input='h -1 0\n10000000000000000 1 0\n', capture_output=True, text=True, check=True)
+    ms_l0 = ms_reg.stdout.splitlines()[0].split()
+    assert ms_l0 == ['0', '10000000000000000', '0', 'FEASIBLE'] and ms_reg.stdout.splitlines()[1].strip() == '-1'
+    # Classic WCNF top respected strictly (weight >= top is hard)
+    ms_top = subprocess.run([str(build / 'maxsat'), '--work', '1000'],
+                            input='p wcnf 1 3 100\n100 -1 0\n60 1 0\n60 1 0\n', capture_output=True, text=True, check=True)
+    assert ms_top.stdout.splitlines()[0].split() == ['0', '120', '0', 'FEASIBLE']
+    # 2022+ headerless hard + soft: h (1 v 2), 5 (-1), 3 (-2) -> optimal feasible is x1=-1, x2=+2 -> soft_sat=5, soft_unsat=3, hard=0
+    m22 = subprocess.run([str(build / 'maxsat'), '--work', '5000'],
+                         input='c 2022+ format\nh 1 2 0\n5 -1 0\n3 -2 0\n', capture_output=True, text=True, check=True)
+    assert m22.stdout.splitlines()[0].split() == ['5', '3', '0', 'FEASIBLE']
+    # Hard contradiction reports INFEASIBLE_INCUMBENT (never UNSAT without proof) while still optimizing soft clauses
+    m_inc = subprocess.run([str(build / 'maxsat'), '--work', '2000'],
+                           input='h 1 0\nh -1 0\n10 2 0\n', capture_output=True, text=True, check=True)
+    assert m_inc.stdout.splitlines()[0].split() == ['10', '0', '1', 'INFEASIBLE_INCUMBENT']
     wcnf = (root / 'benchmarks/data/maxsat-60.wcnf').read_text()
     clauses = []
     n_v = 0

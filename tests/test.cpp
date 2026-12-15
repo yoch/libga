@@ -70,7 +70,7 @@ static void tsp_properties() {
                 CHECK(std::abs(cost - problem.evaluate(ga::readonly(cv))) < 1e-7);
             }
         }
-        repairs += problem.stats.repairs;
+        repairs += problem.stats().repairs;
         std::reverse(a.begin() + 1, a.end());
         CHECK(problem.distance(ga::readonly(av), ga::readonly(av)) == 0);
         b = a;
@@ -90,10 +90,10 @@ static void tsp_properties() {
     ga::Budget budget(100000);
     CHECK(p.repair_cover(cover, tour, budget));
     CHECK(p.valid(ga::readonly(tour)));
-    CHECK(p.stats.repairs == 2);
+    CHECK(p.stats().repairs == 2);
     ga::Budget none(0);
     CHECK(!p.repair_cover(cover, tour, none));
-    CHECK(p.stats.repair_aborts == 1);
+    CHECK(p.stats().repair_aborts == 1);
 }
 
 static void gpx2_and_zobrist_tests() {
@@ -207,10 +207,10 @@ static void three_opt_and_lk_tests() {
             CHECK(score <= start + 1e-8);
             CHECK(std::abs(score - p.evaluate(ga::readonly(v))) < 1e-7);
         }
-        moves += p.stats.three_moves;
-        lk_moves += p.stats.lk_moves;
-        ns_moves += p.stats.nonseq_moves;
-        for (int i = 0; i < 4; ++i) types[i] += p.stats.three_types[i];
+        moves += p.stats().three_moves;
+        lk_moves += p.stats().lk_moves;
+        ns_moves += p.stats().nonseq_moves;
+        for (int i = 0; i < 4; ++i) types[i] += p.stats().three_types[i];
     }
     CHECK(moves > 0);
     CHECK(lk_moves > 0);
@@ -313,7 +313,10 @@ static void engine_and_island_tests() {
             CHECK(resumed.population_size() == 1);
             ga::Budget fresh(500000);
             resumed.run(fresh);
-            CHECK(resumed.population_size() == 8);
+            CHECK(resumed.population_size() >= 1 && resumed.population_size() <= 8);
+            for (std::size_t i = 0; i < resumed.population_size(); ++i)
+                for (std::size_t j = i + 1; j < resumed.population_size(); ++j)
+                    CHECK(!p.same(resumed.member(i), resumed.member(j)));
             CHECK(p.valid(resumed.best()));
         }
     }
@@ -692,26 +695,31 @@ static void cvrp_maxsat_qap_tests() {
         // Reject INT_MIN literal cleanly instead of signed-overflow UB.
         bool int_min_caught = false;
         try {
-            problems::MaxSat bad_ms(4, {{1.0, {std::numeric_limits<int>::min()}}});
+            problems::MaxSat bad_ms(4, {problems::WeightedClause::make_soft(1.0, {std::numeric_limits<int>::min()})});
         } catch (std::invalid_argument const&) { int_min_caught = true; }
         CHECK(int_min_caught);
-        // Empty clause weight must be included in total_weight_.
-        problems::MaxSat emp_ms(2, {{10.0, {}}, {5.0, {1}}});
+        // Empty clause weight must be included in total_weight_ and unsatisfied cost.
+        problems::MaxSat emp_ms(2, {problems::WeightedClause::make_soft(10.0, {}), problems::WeightedClause::make_soft(5.0, {1})});
         CHECK(emp_ms.total_weight() == 15.0);
         int b1[2] = {1, 0};
-        CHECK(emp_ms.evaluate({b1, 2}) == 5.0);
-        // Max-Cut exact reduction check: triangle K3 with weights 2, 4, 6 has max cut = 10 -> sat = 0.5*10 + 0.5*12 = 11.
+        CHECK(emp_ms.satisfied_weight({b1, 2}) == 5.0);
+        CHECK(emp_ms.evaluate({b1, 2}).soft_unsat_int == 10);
+        // Max-Cut exact reduction check: triangle K3 with weights 2, 4, 6 has max cut = 10 -> sat = 0.5*10 + 0.5*12 = 11 (unsat = 1).
         problems::MaxSat mc = problems::MaxSat::from_maxcut(3, {{0, 1, 2.0}, {1, 2, 4.0}, {0, 2, 6.0}});
-        ga::Engine<problems::MaxSat, ga::Objective::maximize> mc_eng(mc, 11);
+        ga::Engine<problems::MaxSat, ga::Objective::minimize> mc_eng(mc, 11);
         ga::Budget mc_b(10000);
         mc_eng.run(mc_b);
-        CHECK(std::abs(mc_eng.best_score() - 11.0) < 1e-9);
+        CHECK(mc_eng.best_score().feasible());
+        CHECK(std::abs(mc.satisfied_weight(mc_eng.best()) - 11.0) < 1e-9);
         // Build 3 variable-disjoint clause clusters (vars 1..4, 5..8, 9..12) + a tautology [1, -1]
         std::vector<problems::WeightedClause> cls = {
-            {10.0, {1, -1}}, // Tautology: always adds +10.0
-            {5.0, {1, 2}}, {7.0, {-1, 3}}, {6.0, {-2, -3, 4}}, {4.0, {-4, 1}},
-            {8.0, {5, -6}}, {5.0, {6, 7}}, {9.0, {-5, -7, 8}}, {3.0, {-8, -6}},
-            {6.0, {9, 10}}, {7.0, {-9, 11}}, {8.0, {-10, -11, 12}}, {5.0, {-12, 9}}
+            problems::WeightedClause::make_soft(10.0, {1, -1}), // Tautology: always adds +10.0
+            problems::WeightedClause::make_soft(5.0, {1, 2}), problems::WeightedClause::make_soft(7.0, {-1, 3}),
+            problems::WeightedClause::make_soft(6.0, {-2, -3, 4}), problems::WeightedClause::make_soft(4.0, {-4, 1}),
+            problems::WeightedClause::make_soft(8.0, {5, -6}), problems::WeightedClause::make_soft(5.0, {6, 7}),
+            problems::WeightedClause::make_soft(9.0, {-5, -7, 8}), problems::WeightedClause::make_soft(3.0, {-8, -6}),
+            problems::WeightedClause::make_soft(6.0, {9, 10}), problems::WeightedClause::make_soft(7.0, {-9, 11}),
+            problems::WeightedClause::make_soft(8.0, {-10, -11, 12}), problems::WeightedClause::make_soft(5.0, {-12, 9})
         };
         problems::MaxSat ms(12, cls);
         for (int trial = 0; trial < 30; ++trial) {
@@ -720,31 +728,33 @@ static void cvrp_maxsat_qap_tests() {
             // Ensure each cluster differs so q == 3
             pa[0] = 0; pb[0] = 1; pa[4] = 1; pb[4] = 0; pa[8] = 0; pb[8] = 1;
             ms.partition_crossover({pa.data(), 12}, {pb.data(), 12}, {child.data(), 12});
-            const double px_sc = ms.evaluate({child.data(), 12});
+            const auto px_cost = ms.evaluate({child.data(), 12});
             // Enumerate all 2^3 = 8 combinations of the 3 blocks
-            double best_enum = -1.0;
+            auto best_enum = problems::MaxSatCost::worst_min();
             for (int mask = 0; mask < 8; ++mask) {
                 std::vector<int> cand(12);
                 for (int blk = 0; blk < 3; ++blk)
                     for (int k = 0; k < 4; ++k)
                         cand[blk * 4 + k] = ((mask >> blk) & 1) ? pb[blk * 4 + k] : pa[blk * 4 + k];
-                best_enum = std::max(best_enum, ms.evaluate({cand.data(), 12}));
+                const auto cc = ms.evaluate({cand.data(), 12});
+                if (cc < best_enum) best_enum = cc;
             }
-            CHECK(std::abs(px_sc - best_enum) < 1e-9);
+            CHECK(px_cost == best_enum);
         }
         // Exhaustive 2^12 global optimum check + zero hot-loop allocations
-        double exact_ms = 0.0;
+        auto exact_ms = problems::MaxSatCost::worst_min();
         for (int mask = 0; mask < (1 << 12); ++mask) {
             int bits[12];
             for (int i = 0; i < 12; ++i) bits[i] = (mask >> i) & 1;
-            exact_ms = std::max(exact_ms, ms.evaluate({bits, 12}));
+            const auto cc = ms.evaluate({bits, 12});
+            if (cc < exact_ms) exact_ms = cc;
         }
-        ga::Engine<problems::MaxSat, ga::Objective::maximize> meng(ms, 33);
+        ga::Engine<problems::MaxSat, ga::Objective::minimize> meng(ms, 33);
         const auto a0 = ga::alloc::current();
         ga::Budget mb(40000);
         meng.run(mb);
         CHECK(ga::alloc::current() == a0);
-        CHECK(std::abs(meng.best_score() - exact_ms) < 1e-9);
+        CHECK(meng.best_score() == exact_ms);
     }
 
     // 3. QAP: Verify swap_delta & Taillard O(1) incremental delta matrix on both symmetric and asymmetric matrices + exact N=7 optimum

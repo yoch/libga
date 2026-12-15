@@ -1,9 +1,14 @@
 Test project build-san
     Start 1: correctness
-1/1 Test #1: correctness ......................   Passed   34.39 sec
+1/2 Test #1: correctness ......................   Passed   35.23 sec
+    Start 2: audit
+2/2 Test #2: audit ............................   Passed    0.41 sec
 
-100% tests passed out of 1
+100% tests passed out of 2
 
-Total Test time (real) =  34.39 sec
+Total Test time (real) =  35.64 sec
 
-ThreadSanitizer (-fsanitize=thread): All V4 property, exact, GPX2, Zobrist, Island, L-SHADE, BRKGA, GOMEA, CVRP, MAX-SAT and QAP checks passed. (43.26 sec)
+ThreadSanitizer (-fsanitize=thread):
+- ga_tests: All V4 property, exact, GPX2, Zobrist, Island, L-SHADE, BRKGA, GOMEA, CVRP, MAX-SAT and QAP checks passed.
+- ga_audit_tests: All independent audit & oracle tests passed.
+Total TSan time = 36.96 sec

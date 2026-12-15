@@ -108,39 +108,49 @@ def main():
         })
     summary['large_tsp'] = large_tsp
 
-    # 2. CVRP-50 ablation at matched wall-clock time (0.15s, 5 seeds): HGS with SWAP* vs without SWAP*
-    cvrp_raw = (DATA / 'cvrp-50.txt').read_text()
-    clines = [l.split() for l in cvrp_raw.splitlines() if l.strip()]
-    _, cap = map(int, clines[0])
-    dx, dy = map(float, clines[1])
-    cpts = [(dx, dy, 0)] + [(float(x), float(y), int(q)) for x, y, q in clines[2:]]
-    c_with, c_no, ss_moves, w_with, w_no = [], [], [], [], []
-    for seed in range(501, 506):
-        res_c = {}
-        for mode in (['with', 'without'] if (seed & 1) else ['without', 'with']):
-            cmd = [str(b / 'cvrp'), '--seed', str(seed), '--seconds', '0.15', '--integer', '--json']
-            if mode == 'without': cmd.append('--no-swap-star')
-            t0 = time.perf_counter()
-            r = subprocess.run(cmd, input=cvrp_raw, capture_output=True, text=True, check=True)
-            wall = time.perf_counter() - t0
-            st = json.loads(r.stderr); assert st['loop_allocations'] == 0
-            verify_cvrp(r.stdout, cpts, cap, st['cost'])
-            st['wall'] = wall
-            res_c[mode] = st
-        c_with.append(res_c['with']['cost']); c_no.append(res_c['without']['cost'])
-        ss_moves.append(res_c['with']['swap_star_moves'])
-        w_with.append(res_c['with']['wall']); w_no.append(res_c['without']['wall'])
-    summary['cvrp_50'] = {
-        'seconds': 0.15, 'seeds': 5,
-        'with_swap_star_mean': statistics.mean(c_with),
-        'with_swap_star_min': min(c_with),
-        'without_swap_star_mean': statistics.mean(c_no),
-        'mean_gain_percent': statistics.mean(100.0 * (1.0 - w / n) for w, n in zip(c_with, c_no)),
-        'mean_swap_star_moves': statistics.mean(ss_moves),
-        'mean_wall_with': statistics.mean(w_with),
-        'mean_wall_without': statistics.mean(w_no),
-        'zero_hot_allocations': True,
-    }
+    # 2. Diverse CVRP corpus ablation at matched wall-clock time (5 seeds each): HGS with SWAP* vs without SWAP*
+    cvrp_corpus = []
+    for cname, cfile, csec in [
+        ('cvrp-50', 'cvrp-50.txt', 0.15),
+        ('cvrp-clustered-60', 'cvrp-clustered-60.txt', 0.20),
+        ('cvrp-eccentric-75', 'cvrp-eccentric-75.txt', 0.25),
+        ('cvrp-large-100', 'cvrp-large-100.txt', 0.35),
+    ]:
+        cvrp_raw = (DATA / cfile).read_text()
+        clines = [l.split() for l in cvrp_raw.splitlines() if l.strip()]
+        n_cust, cap = map(int, clines[0])
+        dx, dy = map(float, clines[1])
+        cpts = [(dx, dy, 0)] + [(float(x), float(y), int(q)) for x, y, q in clines[2:]]
+        c_with, c_no, ss_moves, w_with, w_no = [], [], [], [], []
+        for seed in range(501, 506):
+            res_c = {}
+            for mode in (['with', 'without'] if (seed & 1) else ['without', 'with']):
+                cmd = [str(b / 'cvrp'), '--seed', str(seed), '--seconds', str(csec), '--integer', '--json']
+                if mode == 'without': cmd.append('--no-swap-star')
+                t0 = time.perf_counter()
+                r = subprocess.run(cmd, input=cvrp_raw, capture_output=True, text=True, check=True)
+                wall = time.perf_counter() - t0
+                st = json.loads(r.stderr); assert st['loop_allocations'] == 0
+                verify_cvrp(r.stdout, cpts, cap, st['cost'])
+                st['wall'] = wall
+                res_c[mode] = st
+            c_with.append(res_c['with']['cost']); c_no.append(res_c['without']['cost'])
+            ss_moves.append(res_c['with']['swap_star_moves'])
+            w_with.append(res_c['with']['wall']); w_no.append(res_c['without']['wall'])
+        entry = {
+            'name': cname, 'n': n_cust, 'capacity': cap, 'seconds': csec, 'seeds': 5,
+            'with_swap_star_mean': statistics.mean(c_with),
+            'with_swap_star_min': min(c_with),
+            'without_swap_star_mean': statistics.mean(c_no),
+            'mean_gain_percent': statistics.mean(100.0 * (1.0 - w / n) for w, n in zip(c_with, c_no)),
+            'mean_swap_star_moves': statistics.mean(ss_moves),
+            'mean_wall_with': statistics.mean(w_with),
+            'mean_wall_without': statistics.mean(w_no),
+            'zero_hot_allocations': True,
+        }
+        cvrp_corpus.append(entry)
+    summary['cvrp_50'] = cvrp_corpus[0]
+    summary['cvrp_corpus'] = cvrp_corpus
 
     # 3. Weighted MAX-3SAT (60 vars, 260 clauses): Gray-Box PX vs Uniform (--no-px) at matched wall time
     wcnf = (DATA / 'maxsat-60.wcnf').read_text()
