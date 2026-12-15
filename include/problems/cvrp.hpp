@@ -40,9 +40,9 @@ class Cvrp {
 
 public:
     struct Workspace {
-        // O(n) Split DP buffers
+        // O(n) Split DP buffers (full 106-bit Dekker Double-Double for pref_d, dp_v, and g_cache)
         std::vector<std::int64_t> pref_q;
-        std::vector<double> pref_d, dp_v, g_cache, r_angle;
+        std::vector<double> pref_d, pref_d_lo, dp_v, dp_v_lo, g_cache, g_cache_lo, r_angle;
         std::vector<int> dp_pred, deque_idx;
         // Explicit decoded route representation (max n routes, total nodes <= n)
         std::vector<int> route_nodes;
@@ -68,7 +68,9 @@ public:
         std::uint64_t split_calls = 0, local_moves = 0, swap_star_moves = 0;
 
         explicit Workspace(int n) :
-            pref_q(n + 1, 0), pref_d(n + 2, 0.0), dp_v(n + 1, 0.0), g_cache(n + 1, 0.0), r_angle(n + 1, 0.0),
+            pref_q(n + 1, 0), pref_d(n + 2, 0.0), pref_d_lo(n + 2, 0.0),
+            dp_v(n + 1, 0.0), dp_v_lo(n + 1, 0.0),
+            g_cache(n + 1, 0.0), g_cache_lo(n + 1, 0.0), r_angle(n + 1, 0.0),
             dp_pred(n + 1, 0), deque_idx(n + 2, 0),
             route_nodes(std::max(1, n * 3), 0),
             r_start(n + 1, 0), r_len(n + 1, 0), r_order(n + 1, 0), r_load(n + 1, 0),
@@ -192,19 +194,49 @@ public:
     }
     bool valid(ga::ConstGenes x) { return valid(x, default_ws_); }
 
-    // Exact O(n) Prins/Vidal Split decoder via monotonic double-ended queue (does not require triangle inequality).
+    struct DD {
+        double hi, lo;
+    };
+    static DD dd_two_sum(double a, double b) noexcept {
+        const double s = a + b;
+        const double v = s - a;
+        return {s, (a - (s - v)) + (b - v)};
+    }
+    static DD dd_add(DD a, double b) noexcept {
+        const DD t = dd_two_sum(a.hi, b);
+        return dd_two_sum(t.hi, t.lo + a.lo);
+    }
+    static DD dd_add(DD a, DD b) noexcept {
+        const DD s = dd_two_sum(a.hi, b.hi);
+        const DD t = dd_two_sum(a.lo, b.lo);
+        const DD c = dd_two_sum(s.hi, s.lo + t.hi);
+        return dd_two_sum(c.hi, c.lo + t.lo);
+    }
+    static DD dd_sub(DD a, DD b) noexcept { return dd_add(a, {-b.hi, -b.lo}); }
+    static bool dd_ge(DD a, DD b) noexcept { return (a.hi > b.hi) || (a.hi == b.hi && a.lo >= b.lo); }
+
+    // Exact O(n) Prins/Vidal Split decoder via monotonic double-ended queue with full 106-bit Dekker
+    // Double-Double arithmetic for pref_d, dp_v, and g_cache (eliminates cancellation on extreme coordinate ratios).
     double split_cost(ga::ConstGenes x, Workspace& ws, bool record_pred = false) const noexcept {
         ++ws.split_calls;
         ws.pref_q[0] = 0;
         ws.pref_d[1] = 0.0;
+        ws.pref_d_lo[1] = 0.0;
         for (int i = 1; i <= n_; ++i) {
             const int u = x[i - 1];
             ws.pref_q[i] = ws.pref_q[i - 1] + demands_[u];
-            if (i >= 2) ws.pref_d[i] = ws.pref_d[i - 1] + distance_at(x[i - 2], u);
+            if (i >= 2) {
+                const DD s = dd_add({ws.pref_d[i - 1], ws.pref_d_lo[i - 1]}, distance_at(x[i - 2], u));
+                ws.pref_d[i] = s.hi;
+                ws.pref_d_lo[i] = s.lo;
+            }
         }
         ws.pref_d[n_ + 1] = 0.0;
+        ws.pref_d_lo[n_ + 1] = 0.0;
         ws.dp_v[0] = 0.0;
+        ws.dp_v_lo[0] = 0.0;
         ws.g_cache[0] = distance_at(0, x[0]);
+        ws.g_cache_lo[0] = 0.0;
 
         int qh = 0, qt = 0;
         ws.deque_idx[qt++] = 0;
@@ -213,18 +245,23 @@ public:
             while (qh < qt && ws.pref_q[i] - ws.pref_q[ws.deque_idx[qh]] > capacity_) ++qh;
             assert(qh < qt);
             const int best_j = ws.deque_idx[qh];
-            ws.dp_v[i] = ws.dp_v[best_j] + distance_at(0, x[best_j])
-                       + (ws.pref_d[i] - ws.pref_d[best_j + 1]) + distance_at(x[i - 1], 0);
+            const DD span = dd_sub({ws.pref_d[i], ws.pref_d_lo[i]}, {ws.pref_d[best_j + 1], ws.pref_d_lo[best_j + 1]});
+            DD dp_i = dd_add({ws.dp_v[best_j], ws.dp_v_lo[best_j]}, distance_at(0, x[best_j]));
+            dp_i = dd_add(dp_i, span);
+            dp_i = dd_add(dp_i, distance_at(x[i - 1], 0));
+            ws.dp_v[i] = dp_i.hi;
+            ws.dp_v_lo[i] = dp_i.lo;
             if (record_pred) ws.dp_pred[i] = best_j;
 
             if (i < n_) {
-                const double gi = ws.dp_v[i] + distance_at(0, x[i]) - ws.pref_d[i + 1];
-                ws.g_cache[i] = gi;
-                while (qh < qt && ws.g_cache[ws.deque_idx[qt - 1]] >= gi) --qt;
+                const DD gi = dd_sub(dd_add(dp_i, distance_at(0, x[i])), {ws.pref_d[i + 1], ws.pref_d_lo[i + 1]});
+                ws.g_cache[i] = gi.hi;
+                ws.g_cache_lo[i] = gi.lo;
+                while (qh < qt && dd_ge({ws.g_cache[ws.deque_idx[qt - 1]], ws.g_cache_lo[ws.deque_idx[qt - 1]]}, gi)) --qt;
                 ws.deque_idx[qt++] = i;
             }
         }
-        return ws.dp_v[n_];
+        return ws.dp_v[n_] + ws.dp_v_lo[n_];
     }
 
     // Materialize explicit routes into ws from dp_pred after split_cost(..., true).
@@ -447,9 +484,28 @@ public:
         }
     }
 
-    // Intra-route (2-opt, relocate) + O(1)-splice Inter-route (relocate, swap, SWAP* with Top-3 cache),
-    // followed by centroid-angle route ordering and exact O(n) Split (guaranteed monotonic).
-    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+    enum class MoveKind { intra_2opt, intra_relocate, inter_relocate, inter_swap_star };
+
+    // Production Top-3 cache lookup helper for inserting `u` into `rv \ {v}` (strict O(1)).
+    static void lookup_top3_excluding(Workspace const& ws, int rv, int v,
+                                      double& best_cost, int& best_after) noexcept {
+        for (int t = 0; t < 3; ++t) {
+            const int a = ws.top3_a[rv][t], b = ws.top3_b[rv][t];
+            if (a < 0) break;
+            if (a != v && b != v) {
+                if (ws.top3_cost[rv][t] < best_cost) {
+                    best_cost = ws.top3_cost[rv][t];
+                    best_after = a;
+                }
+                break;
+            }
+        }
+    }
+
+    // Production local search with zero-cost compile-time move observer (for direct SWAP* & linked-list qualification).
+    template<class MoveObserver>
+    void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
+                          MoveObserver&& on_move) const {
         if (n_ < 2) return;
         const double initial_cost = decode_routes(ga::readonly(x), ws);
 
@@ -640,9 +696,12 @@ public:
                         const double ins_after = distance_at(v, u) + distance_at(u, v_next) - distance_at(v, v_next);
                         const bool put_before = (ins_before <= ins_after);
                         const double best_ins = put_before ? ins_before : ins_after;
-                        if (u_rem_saving - best_ins > 1e-10) {
+                        const double gain_rel = u_rem_saving - best_ins;
+                        if (gain_rel > 1e-10) {
+                            on_move(MoveKind::inter_relocate, false, gain_rel, u, v, ru, rv, ws);
                             unlink_node(u);
                             insert_after(rv, put_before ? v_prev : v, u);
+                            on_move(MoveKind::inter_relocate, true, gain_rel, u, v, ru, rv, ws);
                             ++ws.local_moves;
                             moved = improved = true;
                             break;
@@ -661,17 +720,7 @@ public:
                         if (config_.swap_star) {
                             // O(1) amortized lookup of best insertion of u into rv \ {v} via Top-3 cache!
                             if (!compute_top3(u, rv, u_stamp)) goto finish_cvrp;
-                            for (int t = 0; t < 3; ++t) {
-                                const int a = ws.top3_a[rv][t], b = ws.top3_b[rv][t];
-                                if (a < 0) break;
-                                if (a != v && b != v) {
-                                    if (ws.top3_cost[rv][t] < best_ins_u_in_rv) {
-                                        best_ins_u_in_rv = ws.top3_cost[rv][t];
-                                        best_after_u = a;
-                                    }
-                                    break;
-                                }
-                            }
+                            lookup_top3_excluding(ws, rv, v, best_ins_u_in_rv, best_after_u);
                             // Exact scan of best insertion of v into ru \ {u} along linked list
                             int a = 0, b = ws.r_head[ru];
                             while (true) {
@@ -689,10 +738,12 @@ public:
                         const double net_gain = (u_rem_saving + v_rem_saving) - (best_ins_v_in_ru + best_ins_u_in_rv);
                         if (net_gain > 1e-10) {
                             const bool non_inplace = (best_after_v != u_prev || best_after_u != v_prev);
+                            on_move(MoveKind::inter_swap_star, false, net_gain, u, v, ru, rv, ws);
                             unlink_node(u);
                             unlink_node(v);
                             insert_after(ru, best_after_v, v);
                             insert_after(rv, best_after_u, u);
+                            on_move(MoveKind::inter_swap_star, true, net_gain, u, v, ru, rv, ws);
                             if (non_inplace) ++ws.swap_star_moves;
                             ++ws.local_moves;
                             moved = improved = true;
@@ -734,6 +785,13 @@ finish_cvrp:
         } else {
             cost = initial_cost;
         }
+    }
+
+    // Intra-route (2-opt, relocate) + O(1)-splice Inter-route (relocate, swap, SWAP* with Top-3 cache),
+    // followed by centroid-angle route ordering and exact O(n) Split (guaranteed monotonic).
+    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        auto noop = [](MoveKind, bool, double, int, int, int, int, Workspace const&) noexcept {};
+        improve_observed(x, cost, ws, rng, budget, noop);
     }
 
     // Exact normalized broken-pairs distance over all 2*n incident route endpoints (including depot 0).

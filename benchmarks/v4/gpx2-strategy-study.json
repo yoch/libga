@@ -1,0 +1,81 @@
+{
+  "tsplib_0.04s": {
+    "hybrid_default": {
+      "mean_gap": 0.07160817292168146,
+      "exact": 16,
+      "total": 30,
+      "mean_children": 135.56666666666666,
+      "mean_gpx": 36.9,
+      "mean_b2": 53.166666666666664
+    },
+    "hybrid_always_ghost": {
+      "mean_gap": 0.07638208491512533,
+      "exact": 15,
+      "total": 30,
+      "mean_children": 131.53333333333333,
+      "mean_gpx": 35.43333333333333,
+      "mean_b2": 52.06666666666667
+    },
+    "eax_only": {
+      "mean_gap": 0.11176496083805443,
+      "exact": 11,
+      "total": 30,
+      "mean_children": 151.13333333333333,
+      "mean_gpx": 0,
+      "mean_b2": 0
+    },
+    "gpx2_only": {
+      "mean_gap": 0.06897906598668735,
+      "exact": 19,
+      "total": 30,
+      "mean_children": 138.96666666666667,
+      "mean_gpx": 88.3,
+      "mean_b2": 0
+    },
+    "hybrid_no_block2": {
+      "mean_gap": 0.07897914436238403,
+      "exact": 17,
+      "total": 30,
+      "mean_children": 137.23333333333332,
+      "mean_gpx": 45.9,
+      "mean_b2": 0
+    }
+  },
+  "uniform_600_0.5s": {
+    "hybrid_default": {
+      "mean_length": 180680.45665414352,
+      "min_length": 180558.39959913024,
+      "mean_children": 1343.6,
+      "mean_gpx": 614.4,
+      "mean_b2": 499
+    },
+    "hybrid_always_ghost": {
+      "mean_length": 180748.1784121386,
+      "min_length": 180599.3315917457,
+      "mean_children": 1251.6,
+      "mean_gpx": 551.4,
+      "mean_b2": 509
+    },
+    "eax_only": {
+      "mean_length": 180719.79771518844,
+      "min_length": 180595.04734795532,
+      "mean_children": 1345.2,
+      "mean_gpx": 0,
+      "mean_b2": 0
+    },
+    "gpx2_only": {
+      "mean_length": 180767.29595793248,
+      "min_length": 180616.32294231755,
+      "mean_children": 1410,
+      "mean_gpx": 812.6,
+      "mean_b2": 0
+    },
+    "hybrid_no_block2": {
+      "mean_length": 180702.52304687086,
+      "min_length": 180599.3315917457,
+      "mean_children": 1386.8,
+      "mean_gpx": 555.6,
+      "mean_b2": 0
+    }
+  }
+}

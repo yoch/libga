@@ -1,24 +1,112 @@
 #!/usr/bin/env python3
-"""Generate docs/RAPPORT-V4.md and benchmarks/v4/summary.json exclusively from recorded V4 trials."""
+"""Verify provenance/integrity and generate docs/RAPPORT-V4.md + benchmarks/v4/summary.json.
+
+All integrity checks raise ValueError explicitly (never Python `assert`), so running
+with `python3 -O` still enforces every cryptographic, schema, and arithmetic check.
+"""
 from pathlib import Path
-import json, random, statistics
+import argparse, hashlib, json, math, random, statistics
 
-ROOT = Path(__file__).resolve().parent
-REPO = ROOT.parents[1]
 
-def analyze_paired(jsonl_path):
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise ValueError(msg)
+
+
+def sha256_file(path: Path) -> str:
+    require(path.is_file(), f'missing required file: {path}')
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_provenance(repo: Path, root: Path) -> dict:
+    prov_path = root / 'provenance.json'
+    require(prov_path.is_file(), f'missing provenance file: {prov_path}')
+    prov = json.loads(prov_path.read_text())
+    for key in ('v3_tsp_sha256', 'v4_r0_tsp_sha256', 'v4_tsp_sha256', 'v4_standalone_sha256', 'headers_digest', 'headers_sha256'):
+        require(key in prov and bool(prov[key]), f'provenance missing key: {key}')
+
+    disk_headers = sorted((repo / 'include').rglob('*.hpp'))
+    disk_map = {str(h.relative_to(repo)): sha256_file(h) for h in disk_headers}
+    require(disk_map == prov['headers_sha256'], 'header SHA-256 mismatch between include/ on disk and provenance.json')
+    expected_digest = hashlib.sha256(json.dumps(disk_map, sort_keys=True).encode()).hexdigest()
+    require(prov['headers_digest'] == expected_digest, 'provenance headers_digest mismatch')
+    return prov
+
+
+def verify_validation_and_standalone(repo: Path, root: Path, prov: dict) -> tuple[dict, dict]:
+    val = json.loads((root / 'validation.json').read_text())
+    require(val.get('binary_sha256') == prov['v4_tsp_sha256'], 'validation.json binary_sha256 != provenance v4_tsp_sha256')
+    require(val.get('standalone_sha256') == prov['v4_standalone_sha256'], 'validation.json standalone_sha256 != provenance')
+    fw = val.get('fixed_work', {})
+    require(fw.get('same_tour_and_non_timing_stats') is True, 'validation fixed_work determinism failed')
+    require(fw.get('stats', {}).get('loop_allocations') == 0, 'validation fixed_work non-zero loop allocations')
+    for app_key in ('cvrp_check', 'maxsat_check', 'qap_check'):
+        require(val.get(app_key, {}).get('loop_allocations') == 0, f'validation {app_key} non-zero loop allocations')
+        require(val.get(app_key, {}).get('deterministic') is True, f'validation {app_key} not deterministic')
+
+    standalone = json.loads((root / 'standalone.json').read_text())
+    require(standalone.get('under_100kb_limit') is True, 'standalone exceeds 100 KB limit')
+    require(isinstance(standalone.get('source_bytes'), int) and standalone['source_bytes'] < 100000, 'standalone source_bytes >= 100000')
+    require(standalone.get('stderr_empty') is True, 'standalone stderr was not empty')
+    require(standalone.get('binary_sha256') == prov['v4_standalone_sha256'], 'standalone binary_sha256 != provenance')
+    for cg_rel in ('codingame/travelling_salesman.cpp', 'codingame/travelling_salesman_v4.cpp'):
+        cg_p = repo / cg_rel
+        require(cg_p.is_file(), f'missing CodinGame export: {cg_rel}')
+        raw = cg_p.read_bytes()
+        require(len(raw) == standalone['source_bytes'], f'{cg_rel} byte size {len(raw)} != standalone.json {standalone["source_bytes"]}')
+        require(hashlib.sha256(raw).hexdigest() == standalone['source_sha256'], f'{cg_rel} SHA-256 != standalone.json')
+    return val, standalone
+
+
+def verify_sanitizers(root: Path, prov: dict) -> str:
+    san_path = root / 'sanitizers.txt'
+    require(san_path.is_file(), f'missing sanitizers log: {san_path}')
+    san = san_path.read_text()
+    require(f'headers_digest: {prov["headers_digest"]}' in san, 'sanitizers.txt stale or missing headers_digest')
+    require(f'v4_tsp_sha256: {prov["v4_tsp_sha256"]}' in san, 'sanitizers.txt stale or missing v4_tsp_sha256')
+    asan_marker = '=== ASAN+UBSAN (GA_SANITIZE=ON) ==='
+    tsan_marker = '=== TSAN (-fsanitize=thread) ==='
+    require(asan_marker in san and tsan_marker in san, 'sanitizers.txt missing ASAN+UBSAN or TSAN section')
+    asan_sec = san.split(asan_marker, 1)[1].split(tsan_marker, 1)[0]
+    tsan_sec = san.split(tsan_marker, 1)[1]
+    for label, sec in (('ASAN+UBSAN', asan_sec), ('TSAN', tsan_sec)):
+        require('100% tests passed out of 3' in sec, f'{label} section did not pass 3/3 ctest suites')
+        for name in ('correctness', 'audit', 'multitu'):
+            require(name in sec and 'Passed' in sec, f'{label} section missing Passing {name} suite')
+    return san
+
+
+def analyze_paired(jsonl_path: Path, prov: dict) -> dict:
+    meta_path = jsonl_path.with_suffix('.meta.json')
+    require(meta_path.is_file(), f'missing meta file: {meta_path}')
+    meta = json.loads(meta_path.read_text())
+    bins = meta.get('signature', {}).get('binaries', {})
+    require(bins.get('v3') == prov['v3_tsp_sha256'], f'{meta_path.name} v3 binary SHA mismatch')
+    require(bins.get('v4') == prov['v4_tsp_sha256'], f'{meta_path.name} v4 binary SHA mismatch')
+
     rows = [json.loads(x) for x in jsonl_path.read_text().splitlines() if x.strip()]
-    assert len(rows) == 48
-    by = {(x['instance'], x['seed'], x['variant']): x for x in rows}
-    assert len(by) == 48
-    pairs = [(by[n, s, 'v3'], r) for (n, s, v), r in by.items() if v == 'v4']
-    assert len(pairs) == 24
-    names = sorted({a['instance'] for a, b in pairs})
-    assert len(names) == 8 and all(sum(a['instance'] == n for a, b in pairs) == 3 for n in names)
-    assert all(x['loop_allocations'] == 0 for x in rows)
+    require(len(rows) == 48, f'{jsonl_path.name}: expected 48 rows, got {len(rows)}')
+    by = {}
+    for x in rows:
+        key = (x['instance'], x['seed'], x['variant'])
+        require(key not in by, f'{jsonl_path.name}: duplicate key {key}')
+        require(x.get('loop_allocations') == 0, f'{jsonl_path.name}: non-zero loop_allocations on {key}')
+        require(math.isfinite(x['length']) and x['length'] > 0.0, f'{jsonl_path.name}: nonfinite length on {key}')
+        require(math.isfinite(x['wall']) and x['wall'] > 0.0, f'{jsonl_path.name}: nonfinite wall on {key}')
+        by[key] = x
+    require(len(by) == 48, f'{jsonl_path.name}: expected 48 unique keys')
+    pairs = []
+    for (n, s, v), r in by.items():
+        if v == 'v4':
+            require((n, s, 'v3') in by, f'{jsonl_path.name}: missing v3 pair for {(n, s)}')
+            pairs.append((by[n, s, 'v3'], r))
+    require(len(pairs) == 24, f'{jsonl_path.name}: expected 24 pairs')
+    names = sorted({a['instance'] for a, _ in pairs})
+    require(len(names) == 8 and all(sum(a['instance'] == n for a, _ in pairs) == 3 for n in names),
+            f'{jsonl_path.name}: expected 8 instances x 3 seeds')
 
     gains = [100.0 * (1.0 - b['length'] / a['length']) for a, b in pairs]
-    grouped = {n: [g for (a, b), g in zip(pairs, gains) if a['instance'] == n] for n in names}
+    grouped = {n: [g for (a, _), g in zip(pairs, gains) if a['instance'] == n] for n in names}
     rng = random.Random(9421)
     boot = []
     for _ in range(5000):
@@ -29,10 +117,10 @@ def analyze_paired(jsonl_path):
     wins = sum(x > 1e-8 for x in gains)
     losses = sum(x < -1e-8 for x in gains)
     ties = 24 - wins - losses
-    zero_v3 = sum((max(a['length'] for a, b in pairs if a['instance'] == n) -
-                   min(a['length'] for a, b in pairs if a['instance'] == n)) < 1e-6 for n in names)
-    zero_v4 = sum((max(b['length'] for a, b in pairs if a['instance'] == n) -
-                   min(b['length'] for a, b in pairs if a['instance'] == n)) < 1e-6 for n in names)
+    zero_v3 = sum((max(a['length'] for a, _ in pairs if a['instance'] == n) -
+                   min(a['length'] for a, _ in pairs if a['instance'] == n)) < 1e-6 for n in names)
+    zero_v4 = sum((max(b['length'] for _, b in pairs if _['instance'] == n) -
+                   min(b['length'] for _, b in pairs if _['instance'] == n)) < 1e-6 for n in names)
     return dict(
         rows=rows, pairs=pairs, names=names, gains=gains, grouped=grouped, ci=ci,
         mean_gain=statistics.mean(gains), wins=wins, ties=ties, losses=losses,
@@ -43,25 +131,45 @@ def analyze_paired(jsonl_path):
         over_five=sum(x['wall'] > 5.0 for x in rows),
     )
 
-fin_48s = analyze_paired(ROOT / 'results/final.jsonl')
-fin_5m = analyze_paired(ROOT / 'results/final-work-5M.jsonl')
 
-def summarize_tsplib(path, expected_seconds):
+def summarize_tsplib(path: Path, root: Path, expected_seconds: float, prov: dict) -> dict:
+    meta_path = path.with_suffix('.meta.json')
+    require(meta_path.is_file(), f'missing TSPLIB meta: {meta_path}')
+    meta = json.loads(meta_path.read_text())
+    require(meta.get('binaries', {}).get('v3') == prov['v3_tsp_sha256'], f'{meta_path.name} v3 SHA mismatch')
+    require(meta.get('binaries', {}).get('v4') == prov['v4_tsp_sha256'], f'{meta_path.name} v4 SHA mismatch')
+
     trows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
-    assert len(trows) == 120
+    require(len(trows) == 120, f'{path.name}: expected 120 rows, got {len(trows)}')
+    manifest = json.loads((root.parent / 'v3/tsplib-manifest.json').read_text())
     insts = []
     seen = set()
-    for r in json.loads((ROOT.parent / 'v3/tsplib-manifest.json').read_text()):
+    for r in manifest:
         if r['name'] not in seen:
             insts.append((r['name'], r['n'], r['optimum']))
             seen.add(r['name'])
+            if meta.get('inputs'):
+                require(meta['inputs'].get(r['name']) == r['gz_sha256'], f'{meta_path.name} input SHA mismatch for {r["name"]}')
+
+    seen_keys = set()
+    for r in trows:
+        key = (r['instance'], r['seed'], r['variant'])
+        require(key not in seen_keys, f'{path.name}: duplicate key {key}')
+        seen_keys.add(key)
+
     per = []
     for name, n, opt in insts:
         r3 = [r for r in trows if r['instance'] == name and r['variant'] == 'v3']
         r4 = [r for r in trows if r['instance'] == name and r['variant'] == 'v4']
-        assert len(r3) == 5 and len(r4) == 5
-        assert len({r['seed'] for r in r3}) == 5 and len({r['seed'] for r in r4}) == 5
-        assert all(abs(r['seconds'] - expected_seconds) < 1e-9 and r['loop_allocations'] == 0 and r['length'] >= opt for r in r3 + r4)
+        require(len(r3) == 5 and len(r4) == 5, f'{path.name}: expected 5 seeds per variant for {name}')
+        require(len({r['seed'] for r in r3}) == 5 and len({r['seed'] for r in r4}) == 5, f'{path.name}: non-distinct seeds for {name}')
+        for r in r3 + r4:
+            require(abs(r['seconds'] - expected_seconds) < 1e-9, f'{path.name}: seconds mismatch for {name}')
+            require(r['loop_allocations'] == 0, f'{path.name}: non-zero loop_allocations for {name}')
+            require(r['length'] >= opt, f'{path.name}: impossible length {r["length"]} < optimum {opt} for {name}')
+            expected_gap = 100.0 * (r['length'] / opt - 1.0)
+            require(abs(r['gap_percent'] - expected_gap) < 1e-6, f'{path.name}: tampered gap_percent for {name}')
+            require(bool(r['exact']) == (int(r['length']) == opt), f'{path.name}: tampered exact flag for {name}')
         per.append(dict(
             instance=name, n=n, optimum=opt,
             v3_gap=statistics.mean(r['gap_percent'] for r in r3),
@@ -79,196 +187,341 @@ def summarize_tsplib(path, expected_seconds):
         total_runs=60,
     )
 
-tsp_005 = summarize_tsplib(ROOT / 'results/tsplib-0.05s.jsonl', 0.05)
-tsp_025 = summarize_tsplib(ROOT / 'results/tsplib-0.25s.jsonl', 0.25)
-tsp_100 = summarize_tsplib(ROOT / 'results/tsplib-1.0s.jsonl', 1.0)
 
-ops = json.loads((ROOT / 'operations.json').read_text())
-val = json.loads((ROOT / 'validation.json').read_text())
-v3_val = json.loads((ROOT.parent / 'v3/validation.json').read_text())
-standalone = json.loads((ROOT / 'standalone.json').read_text())
-new_apps = json.loads((ROOT / 'new-apps.json').read_text())
-san = (ROOT / 'sanitizers.txt').read_text()
-assert '100% tests passed' in san
+def summarize_anytime_3way(path: Path, root: Path, prov: dict) -> list[dict]:
+    meta_path = path.with_suffix('.meta.json')
+    require(meta_path.is_file(), f'missing anytime meta: {meta_path}')
+    meta = json.loads(meta_path.read_text())
+    bins = meta.get('binaries', {})
+    require(bins.get('v3') == prov['v3_tsp_sha256'], 'anytime-3way v3 SHA mismatch')
+    require(bins.get('v4_r0') == prov['v4_r0_tsp_sha256'], 'anytime-3way v4_r0 SHA mismatch')
+    require(bins.get('v4_r2') == prov['v4_tsp_sha256'], 'anytime-3way v4_r2 SHA mismatch')
 
-summary = dict(
-    final_48s=dict(
-        pairs=24, mean_gain_percent=fin_48s['mean_gain'], bootstrap95=fin_48s['ci'],
-        wins=fin_48s['wins'], ties=fin_48s['ties'], losses=fin_48s['losses'],
-        zero_variance_v3=fin_48s['zero_v3'], zero_variance_v4=fin_48s['zero_v4'],
-        max_wall_v4=fin_48s['max_wall_v4'], over_five=fin_48s['over_five'],
-    ),
-    final_work_5M=dict(
-        pairs=24, mean_gain_percent=fin_5m['mean_gain'], bootstrap95=fin_5m['ci'],
-        wins=fin_5m['wins'], ties=fin_5m['ties'], losses=fin_5m['losses'],
-        zero_variance_v3=fin_5m['zero_v3'], zero_variance_v4=fin_5m['zero_v4'],
-        mean_wall_v3=fin_5m['mean_wall_v3'], mean_wall_v4=fin_5m['mean_wall_v4'],
-    ),
-    tsplib_005s=dict(v3_exact=tsp_005['v3_exact_total'], v4_exact=tsp_005['v4_exact_total'],
-                     v3_mean_gap=tsp_005['v3_mean_gap'], v4_mean_gap=tsp_005['v4_mean_gap']),
-    tsplib_025s=dict(v3_exact=tsp_025['v3_exact_total'], v4_exact=tsp_025['v4_exact_total'],
-                     v3_mean_gap=tsp_025['v3_mean_gap'], v4_mean_gap=tsp_025['v4_mean_gap']),
-    tsplib_100s=dict(v3_exact=tsp_100['v3_exact_total'], v4_exact=tsp_100['v4_exact_total'],
-                     v3_mean_gap=tsp_100['v3_mean_gap'], v4_mean_gap=tsp_100['v4_mean_gap']),
-    large_tsp=new_apps['large_tsp'],
-    cvrp_50=new_apps['cvrp_50'],
-    maxsat_60=new_apps['maxsat_60'],
-    qap_20=new_apps['qap_20'],
-    zero_hot_allocations=True,
-)
-(ROOT / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    opt_map = {r['name']: r['optimum'] for r in json.loads((root.parent / 'v3/tsplib-manifest.json').read_text())}
+    rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    budgets = meta.get('budgets_ms', [])
+    seeds = meta.get('seeds', 0)
+    expected_n = len(opt_map) * len(budgets) * seeds * 3
+    require(len(rows) == expected_n, f'anytime-3way: expected {expected_n} rows, got {len(rows)}')
+    seen = set()
+    for r in rows:
+        key = (r['instance'], r['budget_ms'], r['seed'], r['variant'])
+        require(key not in seen, f'anytime-3way: duplicate key {key}')
+        seen.add(key)
+        opt = opt_map[r['instance']]
+        require(r['loop_allocations'] == 0, f'anytime-3way: non-zero allocs on {key}')
+        require(r['length'] >= opt, f'anytime-3way: length < opt on {key}')
+        require(abs(r['gap_percent'] - 100.0 * (r['length'] / opt - 1.0)) < 1e-6, f'anytime-3way: tampered gap on {key}')
+        require(bool(r['exact']) == (int(r['length']) == opt), f'anytime-3way: tampered exact on {key}')
 
-ops_v3 = {x['operation']: x for x in ops['v3']}
-ops_v4 = {x['operation']: x for x in ops['v4']}
-a3 = ops['assignment_v3']
-a4 = ops['assignment_v4']
-eval_ratio = ops_v4['evaluate-300']['per_second'] / ops_v3['evaluate-300']['per_second']
-v3_fixed_len = v3_val['fixed_work']['stats']['length']
+    curve = []
+    for ms in budgets:
+        entry = {'budget_ms': ms, 'runs_per_variant': len(opt_map) * seeds}
+        for var in ('v3', 'v4_r0', 'v4_r2'):
+            sub = [r for r in rows if r['budget_ms'] == ms and r['variant'] == var]
+            require(len(sub) == len(opt_map) * seeds, f'anytime-3way missing rows for {ms}ms {var}')
+            entry[f'{var}_mean_gap'] = statistics.mean(r['gap_percent'] for r in sub)
+            entry[f'{var}_exact'] = sum(r['exact'] for r in sub)
+        curve.append(entry)
+    return curve
 
-def fmt_pair(v3_s, v4_s, v3_val_num, v4_val_num, lower_is_better=True):
-    if abs(v3_val_num - v4_val_num) <= 1e-12:
-        return v3_s, v4_s
-    v4_wins = (v4_val_num < v3_val_num) if lower_is_better else (v4_val_num > v3_val_num)
-    return (v3_s, f'**{v4_s}**') if v4_wins else (f'**{v3_s}**', v4_s)
 
-def pl(n, s, p): return f'{n} {s if n <= 1 else p}'
-text = [
-    '# libga V4 : architecture sans état caché, GPX2 + EAX-Block2, GOMEA, L-SHADE et nouvelles applications (CVRP, MAX-SAT, QAP)', '',
-    f'La référence de comparaison est la **V3.1** (`3dd7cca`, `codingame/travelling_salesman_v3.cpp`). Toutes les mesures appariées ci-dessous sont exécutées sur la même machine (`{ops["platform"]}`, `{ops["compiler"]}`) avec **zéro allocation dans la boucle chaude** vérifiée sur 100 % des essais (y compris allocations sur-alignées C++17 `std::align_val_t`).', '',
-    '## Résultats principaux V4 face à V3.1', '',
-    f'- **Budget de travail fixe (`--work 5000000`, temps moyen V3.1 {fin_5m["mean_wall_v3"]:.3f} s / V4 {fin_5m["mean_wall_v4"]:.3f} s sur le corpus final gelé de 150 à 300 villes)** : circuits **{fin_5m["mean_gain"]:+.3f} %** face à V3.1 sur 24 paires (**{pl(fin_5m["wins"], "gain", "gains")}, {pl(fin_5m["ties"], "égalité", "égalités")}, {pl(fin_5m["losses"], "perte", "pertes")}** ; IC bootstrap hiérarchique 95 % **[{fin_5m["ci"][0]:+.3f} ; {fin_5m["ci"][1]:+.3f}] %**), avec variance nulle sur **{fin_5m["zero_v4"]}/8 instances** contre {fin_5m["zero_v3"]}/8 pour V3.1.',
-    f'- **Reproductibilité déterministe (`--seed 611 --work 10000000` sur `final-uniform-300.txt`, 10 processus neufs)** : longueur **{val["fixed_work"]["stats"]["length"]:.3f}** (contre **{v3_fixed_len:.3f}** en V3.1), SHA-256 `{val["fixed_work"]["tour_sha256"]}`, 0 allocation.',
-    f'- **Budget complet CodinGame (4,8 s, 48 essais appariés)** : **{fin_48s["zero_v4"]}/8 instances à variance strictement nulle**, **{pl(fin_48s["losses"], "régression", "régressions")}** ({pl(fin_48s["wins"], "gain", "gains")}, {pl(fin_48s["ties"], "égalité", "égalités")}, {pl(fin_48s["losses"], "perte", "pertes")}), temps extérieur maximal **{fin_48s["max_wall_v4"]:.4f} s** (0 dépassement de 5 s).',
-    '- **12 instances officielles TSPLIB (`EUC_2D`, 150 à 299 villes, 60 essais par budget)** :',
-    f'  - À **0,05 s** : V4 **{tsp_005["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_005["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_005["v3_exact_total"]}/60** ({tsp_005["v3_mean_gap"]:.4f} %).',
-    f'  - À **0,25 s** : V4 **{tsp_025["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_025["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_025["v3_exact_total"]}/60** ({tsp_025["v3_mean_gap"]:.4f} %).',
-    f'  - À **1,00 s** : V4 **{tsp_100["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_100["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_100["v3_exact_total"]}/60** ({tsp_100["v3_mean_gap"]:.4f} %).',
-    f'- **Passage à l’échelle jusqu’à 3 000 villes (`N = 600` et `N = 1 000`, au-delà de la limite V3 de 300 villes)** : en 1,5 s, le moteur hybride V4 surpasse la recherche locale LK multidépart de **+{new_apps["large_tsp"][0]["mean_gain_percent"]:.3f} %** (`uniform-600`), **+{new_apps["large_tsp"][1]["mean_gain_percent"]:.3f} %** (`clustered-600`) et **+{new_apps["large_tsp"][2]["mean_gain_percent"]:.3f} %** (`uniform-1000`), avec 0 allocation.', '',
-    '## Nouveautés architecturales et algorithmiques V4', '',
-    '### 1. Cœur générique et modules d’opérateurs (`include/ga/`)', '',
-    '- **`include/ga/core.hpp`** :',
-    '  - **Séparation `const Problem` / `Workspace` par SFINAE strict** : élimine tout état caché inter-hooks, interdit tout repli silencieux vers des surcharges mutables legacy dès qu’un `Workspace` est déclaré, supporte les `Workspace` *move-only*, les types de gènes génériques (`int`, `uint8_t`, `int16_t`, `float`, `double`) et les scores ordonnés arbitraires (`ScoreOf<Problem>`, dont objectifs lexicographiques exacts).',
-    '  - **Budget coopératif comptabilisé** : 1 tick par initialisation/renouvellement/enfant/barrière de migration (exception unique à budget nul pour garantir une solution valide), tranches temporelles et de travail `Budget::slice` / `absorb` sûres à la reprise.',
-    '  - **Dédoublonnage Zobrist en $O(1)$ (`HasHash`)** : table ouverte sans *tombstones* (*backward-shift deletion*), unicité garantie dès `initialize()` sans boucle infinie sur petits espaces, calcul paresseux du hash après filtrage fitness.',
-    '  - **Injection publique vérifiée (`Engine::inject`)** vs chemin interne de migration synchrone (`IslandEngine`, séquentiel déterministe en anneau sans cascade, zéro effet de bord en cas de rejet).',
-    '  - **Hook `recombine` + rétroaction `on_polished`** alimentant un bandit **UCB1 actualisé (`ga::OperatorBandit<K>`)** normalisé par le travail moyen par bras (EMA), et fitness biaisée paramétrique façon HGS (Vidal 2022).',
-    '- **`include/ga/real.hpp`** : opérateurs continus bornés sans allocation (**SBX**, **mutation polynomiale**, **Laplace LX**, **PCX** orthogonal isotrope), moteur auto-adaptatif **L-SHADE** (moyenne pondérée de Lehmer normalisée + latch terminal `-1`, archive à réduction aléatoire LPSR et reprise d’initialisation) et adaptateur universel **BRKGA-IPR**.',
-    '- **`include/ga/linkage.hpp`** : apprentissage d’arbre de liaison **LTGA / GOMEA** (*Nearest-Neighbor Chain UPGMA* en $O(n^2)$ avec clamp de réductibilité IEEE 754 + *Gene-pool Optimal Mixing* et *Forced Improvement*), zéro allocation dans `rebuild()` et `optimal_mixing()`.',
-    '- **`include/ga/alloc_tracker.hpp`** : compteur `std::atomic<std::uint64_t>` sans data race, surcharges C++17 complètes (y compris `std::align_val_t` et `std::nothrow_t`) et compatibilité Windows/POSIX.', '',
-    '### 2. Solveur TSP V4 (`include/problems/tsp.hpp`)', '',
-    '- **Sémantique valeur propre (`Tsp`)** : suppression du membre référence `stats`, règle de zéro (copie/déplacement et affectation sûrs après destruction de la source), accesseur `stats()`.',
-    '- **GPX2 (*Generalized Partition Crossover 2*, Tinós, Whitley & Ochoa 2018) en $O(n)$** : décomposition exacte de $G_u \\setminus (E_A \\cap E_B)$ avec contraction des chaînes communes, test de faisabilité à $2k$ portails en $O(n)$ (trouvant des recombinaisons à 4+ portails), fusion heuristique bornée (6 passes $O(n)$) par arêtes de coupe maximales, et passes fantômes degré 4 dans les deux orientations si la passe 1 n’a pas déjà produit d’hybride distinct ; exact sur les $2^q$ combinaisons des partitions faisables découvertes.',
-    '- **Cascade EAX Stage II (`Block2` pratique) → GPX2 + portée amortie** : sélection multi-cycles ($\\ge 2$) enracinée sur un cycle partageant un sommet de degré 4, recherche tabou bornée (14 pas) minimisant le nombre exact `#C` de sommets portails de degré 4 (simplification pragmatique de Nagata 2013 sans borne explicite sur $|E\\text{-set}|$), raffinement GPX2 préservant l’enfant EAX si GPX2 retombe sur un parent, et bandit UCB1 normalisé par le travail moyen par bras.',
-    f'- **Optimisations locales** : `or_opt(1..3)` par décalage chirurgical de l’arc court $O(|\\Delta|)$, `sequential_kopt` jusqu’à profondeur 7 (largeurs comptées sur candidats non-arêtes), `evaluate()` déroulé 4 voies (**{eval_ratio:.2f}×** plus rapide), et garde `dirty_tour_hash` empêchant toute réutilisation erronée du masque DLB incrémental.', '',
-    '### 3. Trois nouvelles applications (`include/problems/` et `apps/`)', '',
-    '- **`cvrp` (`include/problems/cvrp.hpp`)** : tour géant + décodage exact **`Split` en $O(n)$ à file monotone** (charges `int64_t`, valide même sans inégalité triangulaire), croisement **SREX** (*Selective Route Exchange* par secteurs angulaires) alterné avec OX, recherche locale sur routes doublement chaînées à épissures **$O(1)$** et **SWAP\\*** de Vidal avec **cache Top-3 d’insertion en mémoire $O(n)$**, distance exacte des paires rompues sur les $2n$ extrémités et monotonie garantie après re-`Split`.',
-    '- **`maxsat` (`include/problems/maxsat.hpp`, `apps/maxsat.cpp`)** : Partial Weighted MAX-$k$SAT (WCNF classique `p wcnf ... [top]` respectant strictement `top`, format 2022+ `h ... 0`, en-tête nu) et réduction exacte Max-Cut. Objectif **lexicographique exact `(hard_unsat, soft_unsat)`** (`int64_t` exact jusqu’à `INT64_MAX`, flottant sans dérive sinon), distinction explicite `FEASIBLE` vs `INFEASIBLE_INCUMBENT` (jamais `UNSAT` sans preuve), **Partition Crossover (PX)** exact en $O(n + \\sum |c|)$ sans biais `eps_scale_`, et recherche locale incrémentale avec liste `good_list` + **BMS(32)** en $O(1)$ par sélection et $O(\\sum_{c \\ni v} |c|)$ par flip.',
-    '- **`qap` (`include/problems/qap.hpp`)** : QAPLIB — détection exacte de symétrie à diagonale nulle, mise à jour **Taillard $O(1)$**, recherche tabou robuste tickée et **Path Relinking**.', '',
-    '## Débits bas niveau (même machine, mêmes tours aléatoires fixes)', '',
-    '| Opération (300 villes) | V3.1 | V4 | Rapport V4/V3 | Allocations boucle |',
-    '|---|---:|---:|---:|---:|',
-]
+def verify_new_apps(root: Path, prov: dict) -> dict:
+    new_apps = json.loads((root / 'new-apps.json').read_text())
+    require(new_apps.get('binaries', {}).get('tsp') == prov['v4_tsp_sha256'], 'new-apps.json tsp SHA != provenance')
+    for lt in new_apps.get('large_tsp', []):
+        require(lt.get('zero_hot_allocations') is True, f'large_tsp {lt.get("name")} non-zero allocs')
+    for cv in new_apps.get('cvrp_corpus', []):
+        require(cv.get('zero_hot_allocations') is True, f'cvrp_corpus {cv.get("name")} non-zero allocs')
+    require(new_apps.get('maxsat_60', {}).get('zero_hot_allocations') is True, 'maxsat_60 non-zero allocs')
+    require(new_apps.get('qap_20', {}).get('zero_hot_allocations') is True, 'qap_20 non-zero allocs')
 
-for op_name in ['evaluate-300', 'two-opt-delta', 'ox-300', 'eax-300-with-repair', 'local-search-300']:
-    r3 = ops_v3[op_name]
-    r4 = ops_v4[op_name]
-    ratio = r4['per_second'] / r3['per_second']
-    ratio_s = f'**{ratio:.2f}×**' if ratio >= 1.01 else f'{ratio:.2f}×'
-    text.append(f'| `{op_name}` | {r3["per_second"]:,.0f} ops/s | {r4["per_second"]:,.0f} ops/s | {ratio_s} | 0 |')
-gpx_op = ops_v4['gpx2-300']
-text.append(f'| `gpx2-300` (nouveau) | — | {gpx_op["per_second"]:,.0f} ops/s | — | 0 |')
-assign_ratio = a3['median_seconds'] / a4['median_seconds']
-assign_ratio_s = f'**{assign_ratio:.2f}×**' if assign_ratio >= 1.01 else f'{assign_ratio:.2f}×'
-text.append(f'| `assignment` pb2 (500k work, médiane / 5) | {a3["median_seconds"]:.4f} s | {a4["median_seconds"]:.4f} s | {assign_ratio_s} | 0 |')
-ls_ratio = ops_v4['local-search-300']['per_second'] / ops_v3['local-search-300']['per_second']
-text += [
-    '',
-    f'*Note : sur `local-search-300`, le décompte exact des candidats non-arêtes dans `sequential_kopt` explore un voisinage Lin-Kernighan plus riche par appel ({ls_ratio:.2f}× en appels/s), ce qui se traduit par des gains nets à budget court ({tsp_005["v4_exact_total"]}/60 contre {tsp_005["v3_exact_total"]}/60 à 0,05 s sur TSPLIB et {fin_5m["mean_gain"]:+.3f} % à 5M work).*',
-]
+    # Verify official public CVRPLIB Set X results against manifest & on-disk .vrp checksums
+    cvrplib_dir = root / 'cvrplib'
+    manifest = json.loads((cvrplib_dir / 'manifest.json').read_text())
+    by_name = {x['name']: x for x in new_apps.get('cvrplib', [])}
+    require(len(by_name) == len(manifest) and len(manifest) >= 4, 'new-apps.json missing CVRPLIB entries')
+    for item in manifest:
+        name = item['name']
+        require(sha256_file(cvrplib_dir / f'{name}.vrp') == item['vrp_sha256'], f'CVRPLIB .vrp SHA mismatch: {name}')
+        require(name in by_name, f'new-apps.json missing CVRPLIB {name}')
+        res = by_name[name]
+        require(res.get('vrp_sha256') == item['vrp_sha256'], f'new-apps.json CVRPLIB SHA mismatch: {name}')
+        require(res.get('optimum') == item['optimum'], f'new-apps.json CVRPLIB optimum mismatch: {name}')
+        require(res.get('zero_hot_allocations') is True, f'new-apps.json CVRPLIB non-zero allocs: {name}')
+        require(res['with_swap_star_min'] >= item['optimum'], f'CVRPLIB impossible min < opt: {name}')
+        exp_min_gap = 100.0 * (res['with_swap_star_min'] / item['optimum'] - 1.0)
+        require(abs(res['min_gap_percent'] - exp_min_gap) < 1e-6, f'CVRPLIB tampered min_gap_percent: {name}')
+    return new_apps
 
-text += [
-    '',
-    '## Comparaison appariée sur le corpus final gelé à budget court (`--work 5000000`) et complet (`4,8 s`)', '',
-    '| Instance | V3.1 @ 5M work | V4 @ 5M work | Gain V4 @ 5M (%) | V4 @ 4,8 s (écart-type) |',
-    '|---|---:|---:|---:|---:|',
-]
-for n in fin_5m['names']:
-    p5 = [(a, b) for a, b in fin_5m['pairs'] if a['instance'] == n]
-    p48 = [(a, b) for a, b in fin_48s['pairs'] if a['instance'] == n]
-    v3_5 = statistics.mean(a['length'] for a, _ in p5)
-    v4_5 = statistics.mean(b['length'] for _, b in p5)
-    g5 = statistics.mean(fin_5m['grouped'][n])
-    if abs(g5) < 1e-9:
-        g5 = 0.0
-    v4_48 = statistics.mean(b['length'] for _, b in p48)
-    sd_48 = statistics.stdev(b['length'] for _, b in p48)
-    text.append(f'| {n} | {v3_5:.3f} | {v4_5:.3f} | {g5:+.4f} | {v4_48:.3f} (±{sd_48:.3f}) |')
 
-text += [
-    '',
-    '## Vérité terrain TSPLIB (12 instances `EUC_2D`, 5 graines = 60 essais par budget)', '',
-    '| Instance | Villes | Optimum | V3.1 @ 0,05 s | V4 @ 0,05 s | V3.1 @ 0,25 s | V4 @ 0,25 s | V3.1 @ 1,0 s | V4 @ 1,0 s |',
-    '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
-]
-for p05, p25, p10 in zip(tsp_005['per_instance'], tsp_025['per_instance'], tsp_100['per_instance']):
-    s3_05, s4_05 = fmt_pair(f'{p05["v3_gap"]:.3f} % ({p05["v3_exact"]}/5)', f'{p05["v4_gap"]:.3f} % ({p05["v4_exact"]}/5)', p05['v3_gap'], p05['v4_gap'])
-    s3_25, s4_25 = fmt_pair(f'{p25["v3_gap"]:.4f} % ({p25["v3_exact"]}/5)', f'{p25["v4_gap"]:.4f} % ({p25["v4_exact"]}/5)', p25['v3_gap'], p25['v4_gap'])
-    s3_10, s4_10 = fmt_pair(f'{p10["v3_gap"]:.4f} % ({p10["v3_exact"]}/5)', f'{p10["v4_gap"]:.4f} % ({p10["v4_exact"]}/5)', p10['v3_gap'], p10['v4_gap'])
-    text.append(f'| {p05["instance"]} | {p05["n"]} | {p05["optimum"]} | {s3_05} | {s4_05} | {s3_25} | {s4_25} | {s3_10} | {s4_10} |')
-t3_05, t4_05 = fmt_pair(f'{tsp_005["v3_mean_gap"]:.4f} % ({tsp_005["v3_exact_total"]}/60)', f'{tsp_005["v4_mean_gap"]:.4f} % ({tsp_005["v4_exact_total"]}/60)', tsp_005['v3_mean_gap'], tsp_005['v4_mean_gap'])
-t3_25, t4_25 = fmt_pair(f'{tsp_025["v3_mean_gap"]:.4f} % ({tsp_025["v3_exact_total"]}/60)', f'{tsp_025["v4_mean_gap"]:.4f} % ({tsp_025["v4_exact_total"]}/60)', tsp_025['v3_mean_gap'], tsp_025['v4_mean_gap'])
-t3_10, t4_10 = fmt_pair(f'{tsp_100["v3_mean_gap"]:.4f} % ({tsp_100["v3_exact_total"]}/60)', f'{tsp_100["v4_mean_gap"]:.4f} % ({tsp_100["v4_exact_total"]}/60)', tsp_100['v3_mean_gap'], tsp_100['v4_mean_gap'])
-text.append(f'| **Total / moyenne** | 150–299 | — | {t3_05} | {t4_05} | {t3_25} | {t4_25} | {t3_10} | {t4_10} |')
+def run_report(repo: Path, check_only: bool = False) -> dict:
+    root = repo / 'benchmarks/v4'
+    prov = verify_provenance(repo, root)
+    val, standalone = verify_validation_and_standalone(repo, root, prov)
+    verify_sanitizers(root, prov)
+    fin_48s = analyze_paired(root / 'results/final.jsonl', prov)
+    fin_5m = analyze_paired(root / 'results/final-work-5M.jsonl', prov)
+    tsp_005 = summarize_tsplib(root / 'results/tsplib-0.05s.jsonl', root, 0.05, prov)
+    tsp_025 = summarize_tsplib(root / 'results/tsplib-0.25s.jsonl', root, 0.25, prov)
+    tsp_100 = summarize_tsplib(root / 'results/tsplib-1.0s.jsonl', root, 1.0, prov)
+    anytime_3way = summarize_anytime_3way(root / 'results/anytime-3way.jsonl', root, prov)
+    new_apps = verify_new_apps(root, prov)
+    ops = json.loads((root / 'operations.json').read_text())
+    v3_val = json.loads((root.parent / 'v3/validation.json').read_text())
+    gpx_study = json.loads((root / 'gpx2-strategy-study.json').read_text())
 
-c50 = new_apps['cvrp_50']
-m60 = new_apps['maxsat_60']
-q20 = new_apps['qap_20']
-
-text += [
-    '',
-    '## Passage à l’échelle ($N = 600$ à $1\\,000$) et nouvelles applications V4', '',
-    'Toutes les sorties sont vérifiées indépendamment par `benchmarks/v4/new_apps_eval.py`.', '',
-    '| Problème / Benchmark | Configuration | Référence / Ablation | Résultat V4 | Allocations boucle |',
-    '|---|---|---|---|---:|',
-]
-for lt in new_apps['large_tsp']:
-    text.append(
-        f'| TSP `{lt["name"]}` | 1,5 s, 3 graines | Local LK seul : {lt["local_mean"]:.1f} | '
-        f'**{lt["ga_mean"]:.1f} ({lt["mean_gain_percent"]:+.3f} %)**, {lt["mean_gpx_success"]:.0f} GPX2 | 0 |'
+    summary = dict(
+        provenance_headers_digest=prov['headers_digest'],
+        v4_tsp_sha256=prov['v4_tsp_sha256'],
+        final_48s=dict(
+            pairs=24, mean_gain_percent=fin_48s['mean_gain'], bootstrap95=fin_48s['ci'],
+            wins=fin_48s['wins'], ties=fin_48s['ties'], losses=fin_48s['losses'],
+            zero_variance_v3=fin_48s['zero_v3'], zero_variance_v4=fin_48s['zero_v4'],
+            max_wall_v4=fin_48s['max_wall_v4'], over_five=fin_48s['over_five'],
+        ),
+        final_work_5M=dict(
+            pairs=24, mean_gain_percent=fin_5m['mean_gain'], bootstrap95=fin_5m['ci'],
+            wins=fin_5m['wins'], ties=fin_5m['ties'], losses=fin_5m['losses'],
+            zero_variance_v3=fin_5m['zero_v3'], zero_variance_v4=fin_5m['zero_v4'],
+            mean_wall_v3=fin_5m['mean_wall_v3'], mean_wall_v4=fin_5m['mean_wall_v4'],
+        ),
+        tsplib_005s=dict(v3_exact=tsp_005['v3_exact_total'], v4_exact=tsp_005['v4_exact_total'],
+                         v3_mean_gap=tsp_005['v3_mean_gap'], v4_mean_gap=tsp_005['v4_mean_gap']),
+        tsplib_025s=dict(v3_exact=tsp_025['v3_exact_total'], v4_exact=tsp_025['v4_exact_total'],
+                         v3_mean_gap=tsp_025['v3_mean_gap'], v4_mean_gap=tsp_025['v4_mean_gap']),
+        tsplib_100s=dict(v3_exact=tsp_100['v3_exact_total'], v4_exact=tsp_100['v4_exact_total'],
+                         v3_mean_gap=tsp_100['v3_mean_gap'], v4_mean_gap=tsp_100['v4_mean_gap']),
+        anytime_3way=anytime_3way,
+        gpx2_strategy_study=gpx_study,
+        large_tsp=new_apps['large_tsp'],
+        cvrp_50=new_apps['cvrp_50'],
+        cvrplib=new_apps['cvrplib'],
+        maxsat_60=new_apps['maxsat_60'],
+        qap_20=new_apps['qap_20'],
+        zero_hot_allocations=True,
     )
-for cv in new_apps.get('cvrp_corpus', [c50]):
-    g_s = f'**{cv["with_swap_star_mean"]:.1f} ({cv["mean_gain_percent"]:+.3f} %, min {cv["with_swap_star_min"]})**' if cv["with_swap_star_mean"] < cv["without_swap_star_mean"] - 1e-9 else f'{cv["with_swap_star_mean"]:.1f} ({cv["mean_gain_percent"]:+.3f} %, min {cv["with_swap_star_min"]})'
+
+    if check_only:
+        return summary
+
+    (root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+
+    ops_v3 = {x['operation']: x for x in ops['v3']}
+    ops_v4 = {x['operation']: x for x in ops['v4']}
+    a3 = ops['assignment_v3']
+    a4 = ops['assignment_v4']
+    eval_ratio = ops_v4['evaluate-300']['per_second'] / ops_v3['evaluate-300']['per_second']
+    v3_fixed_len = v3_val['fixed_work']['stats']['length']
+
+    def fmt_pair(v3_s, v4_s, v3_val_num, v4_val_num, lower_is_better=True):
+        if abs(v3_val_num - v4_val_num) <= 1e-12:
+            return v3_s, v4_s
+        v4_wins = (v4_val_num < v3_val_num) if lower_is_better else (v4_val_num > v3_val_num)
+        return (v3_s, f'**{v4_s}**') if v4_wins else (f'**{v3_s}**', v4_s)
+
+    def pl(n, s, p): return f'{n} {s if n <= 1 else p}'
+
+    text = [
+        '# libga V4 : architecture sans état caché, GPX2 + EAX-Block2, GOMEA, L-SHADE et nouvelles applications (CVRP, MAX-SAT, QAP)', '',
+        f'La référence de comparaison est la **V3.1** (`3dd7cca`, `codingame/travelling_salesman_v3.cpp`). Toutes les mesures appariées ci-dessous sont exécutées sur la même machine (`{ops["platform"]}`, `{ops["compiler"]}`) avec **zéro allocation dans la boucle chaude** vérifiée sur 100 % des essais et intégrité cryptographique des en-têtes (`headers_digest: {prov["headers_digest"][:16]}`), binaires et journaux sanitizers contrôlée par `benchmarks/v4/report.py` (y compris sous `python3 -O`).', '',
+        '## Résultats principaux V4-R2 face à V3.1', '',
+        f'- **Budget de travail fixe (`--work 5000000`, temps moyen V3.1 {fin_5m["mean_wall_v3"]:.3f} s / V4 {fin_5m["mean_wall_v4"]:.3f} s sur le corpus final gelé de 150 à 300 villes)** : circuits **{fin_5m["mean_gain"]:+.3f} %** face à V3.1 sur 24 paires (**{pl(fin_5m["wins"], "gain", "gains")}, {pl(fin_5m["ties"], "égalité", "égalités")}, {pl(fin_5m["losses"], "perte", "pertes")}** ; IC bootstrap hiérarchique 95 % **[{fin_5m["ci"][0]:+.3f} ; {fin_5m["ci"][1]:+.3f}] %**), avec variance nulle sur **{fin_5m["zero_v4"]}/8 instances** contre {fin_5m["zero_v3"]}/8 pour V3.1.',
+        f'- **Reproductibilité déterministe (`--seed 611 --work 10000000` sur `final-uniform-300.txt`, 10 processus neufs)** : longueur **{val["fixed_work"]["stats"]["length"]:.3f}** (contre **{v3_fixed_len:.3f}** en V3.1), SHA-256 `{val["fixed_work"]["tour_sha256"]}`, 0 allocation.',
+        f'- **Budget complet CodinGame (4,8 s, 48 essais appariés)** : **{fin_48s["zero_v4"]}/8 instances à variance strictement nulle**, **{pl(fin_48s["losses"], "régression", "régressions")}** ({pl(fin_48s["wins"], "gain", "gains")}, {pl(fin_48s["ties"], "égalité", "égalités")}, {pl(fin_48s["losses"], "perte", "pertes")}), temps extérieur maximal **{fin_48s["max_wall_v4"]:.4f} s** (0 dépassement de 5 s).',
+        '- **12 instances officielles TSPLIB (`EUC_2D`, 150 à 299 villes, 60 essais par budget)** :',
+        f'  - À **0,05 s** : V4 **{tsp_005["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_005["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_005["v3_exact_total"]}/60** ({tsp_005["v3_mean_gap"]:.4f} %).',
+        f'  - À **0,25 s** : V4 **{tsp_025["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_025["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_025["v3_exact_total"]}/60** ({tsp_025["v3_mean_gap"]:.4f} %).',
+        f'  - À **1,00 s** : V4 **{tsp_100["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_100["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_100["v3_exact_total"]}/60** ({tsp_100["v3_mean_gap"]:.4f} %).',
+        f'- **Passage à l’échelle jusqu’à 3 000 villes (`N = 600` et `N = 1 000`, au-delà de la limite V3 de 300 villes)** : en 1,5 s, le moteur hybride V4 surpasse la recherche locale LK multidépart de **+{new_apps["large_tsp"][0]["mean_gain_percent"]:.3f} %** (`uniform-600`), **+{new_apps["large_tsp"][1]["mean_gain_percent"]:.3f} %** (`clustered-600`) et **+{new_apps["large_tsp"][2]["mean_gain_percent"]:.3f} %** (`uniform-1000`), avec 0 allocation.', '',
+        '## Nouveautés architecturales et durcissement V4 (Rounds 1 + 2)', '',
+        '### 1. Cœur générique et modules d’opérateurs (`include/ga/`)', '',
+        '- **`include/ga/core.hpp`** :',
+        '  - **Contrat strict `const P&` sur les problèmes `Workspace`** : tous les traits `Has*Ws` et la délégation `Engine` exigent des méthodes `const` dès qu’un `struct Workspace` est déclaré (interdisant tout état mutable partagé) ; les problèmes legacy sans `Workspace` conservent leurs hooks mutables `P&`. `noexcept` conditionnel sur `better()`, flag explicite `has_best_` évitant tout problème aux bornes `INT64_MAX`/`INT64_MIN` dans `Engine` et `IslandEngine`.',
+        '  - **Budget coopératif, tranches et résilience aux exceptions** : garde contre débordement `chrono::duration` / valeurs négatives / NaN dans `Budget::slice()`, saturation d’initialisation temporaire (récupérable par renouvellement même à `count_ == 1`), et durabilité d’état en cas d’exception dans les hooks problème (`Engine` et `IslandEngine`).',
+        '  - **Hook `recombine` scoré (`HasRecombineScoredWs`) + `improve()` booléen optionnel** : élimine les réévaluations redondantes des parents et des enfants non modifiés (ex. `BrkgaProblem` passe de 47 à 14 décodages pour 4 init + 10 enfants).',
+        '  - **Dédoublonnage Zobrist en $O(1)$ (`HasHash`)**, injection publique vérifiée (`Engine::inject`), migration synchrone en anneau sans cascade (`IslandEngine`), bandit UCB1 actualisé (`OperatorBandit<K>`) et fitness biaisée paramétrique façon HGS.',
+        '- **`include/ga/real.hpp`** : opérateurs continus bornés sans allocation (SBX, mutation polynomiale, Laplace LX, PCX orthogonal isotrope), **L-SHADE** avec reprise de génération exacte (`gen_cursor_`) et horizon **LPSR** chunk-invariant (`lpsr_evaluations`), validation des bornes et `has_best()`, et adaptateur **BRKGA-IPR** sans décodage redondant.',
+        '- **`include/ga/linkage.hpp`** : **LTGA / GOMEA** (*NN-Chain UPGMA* en $O(n^2)$ avec bris d’égalité déterministe anti-cycle, validation stricte d’alphabet `[0, K)` et anti-débordement, rollback RAII sur exception et repli élite standard sur *Forced Improvement* pour les fonctions déceptives).',
+        '- **`include/ga/alloc_tracker.hpp`** : modèle *opt-in* multi-TU (`#define GA_ALLOC_TRACKER_IMPLEMENTATION` dans une seule unité de traduction), compteur atomique partagé et délégation `nothrow` conforme C++17 honorant `std::get_new_handler()`.', '',
+        '### 2. Solveur TSP V4 (`include/problems/tsp.hpp`)', '',
+        '- **Sémantique valeur propre (`Tsp`)**, **GPX2 $O(n)$ durci** (contrôle strict degré 2, interdiction d’auto-boucles / sous-tours / doublons de villes, ticks périodiques coopératifs), **cascade EAX Stage II (`Block2`) → GPX2** et mise à jour propre de `last_arm_work` / `last_arm_valid` lors d’une coupure de budget dans `recombine()`.',
+        f'- **Optimisations locales** : `or_opt(1..3)` chirurgical $O(|\\Delta|)$, `sequential_kopt` jusqu’à profondeur 7, `evaluate()` déroulé 4 voies (**{eval_ratio:.2f}×** plus rapide), et garde `dirty_tour_hash`.', '',
+        '### 3. Trois nouvelles applications (`include/problems/` et `apps/`)', '',
+        '- **`cvrp` (`include/problems/cvrp.hpp`)** : décodage exact **`Split` en $O(n)$ en arithmétique Double-Double 106 bits (Dekker)** pour `pref_d`, `dp_v` et `g_cache` (éliminant l’annulation numérique jusqu’aux ratios d’échelle $10^{14}$), croisement **SREX** + OX, recherche locale à listes doublement chaînées $O(1)$ et **SWAP\\*** avec cache Top-3 observable (`improve_observed` / `lookup_top3_excluding`).',
+        '- **`maxsat` (`include/problems/maxsat.hpp`, `apps/maxsat.cpp`)** : séparation stricte et invariante à l’ordre des clauses entre mode entier exact 64 bits (`int64_t` sans débordement UB) et mode flottant compensé **Neumaier** (accès `*_int()` lève `std::logic_error` en mode flottant), **Partition Crossover (PX)** tické en $O(n + \\sum |c|)$, et recherche locale `good_list` + **BMS(32)**.',
+        '- **`qap` (`include/problems/qap.hpp`)** : mise à jour incrémentale **Taillard $O(1)$ par paire ($O(n^2)$ par pas)** généralisée aux matrices **asymétriques et à diagonales non nulles**, recherche tabou robuste tickée et **Path Relinking**.', '',
+        '## Courbe anytime 3 versions : V3.1 (`3dd7cca`) vs V4-R0 (`9e70d62`) vs V4-R2 (12 TSPLIB × 3 graines = 36 essais / budget)', '',
+        '| Budget | V3.1 (`3dd7cca`) | V4-R0 (`9e70d62`) | V4-R2 (durcie) |',
+        '|---:|---:|---:|---:|',
+    ]
+
+    for row in anytime_3way:
+        n_r = row['runs_per_variant']
+        g3, g0, g2 = row['v3_mean_gap'], row['v4_r0_mean_gap'], row['v4_r2_mean_gap']
+        e3, e0, e2 = row['v3_exact'], row['v4_r0_exact'], row['v4_r2_exact']
+        best_g = min(g3, g0, g2)
+        def fmt_cell(g, e):
+            s = f'{g:.4f} % ({e}/{n_r})'
+            return f'**{s}**' if abs(g - best_g) <= 1e-9 else s
+        text.append(f'| {row["budget_ms"]} ms | {fmt_cell(g3, e3)} | {fmt_cell(g0, e0)} | {fmt_cell(g2, e2)} |')
+
+    text += [
+        '',
+        '## Étude d’ablation GPX2 et bandit 2 bras (TSPLIB 6 instances dures @ 40 ms & `uniform-600` @ 500 ms)', '',
+        '| Variante | TSPLIB 6 dures @ 40 ms (30 essais) | `uniform-600` @ 500 ms (5 graines) | Enfants / essai (`N=600`) |',
+        '|---|---:|---:|---:|',
+    ]
+    labels_gpx = [
+        ('hybrid_default', 'V4-R2 défaut (bandit EAX-1AB vs Block2+GPX2 fantôme conditionnel)'),
+        ('hybrid_always_ghost', 'Bandit + GPX2 fantôme systématique'),
+        ('hybrid_no_block2', 'Bandit + GPX2 sans Block2'),
+        ('eax_only', 'EAX seul (`--crossover eax`)'),
+        ('gpx2_only', 'GPX2 seul (`--crossover gpx2`)'),
+    ]
+    for key, label in labels_gpx:
+        t04 = gpx_study['tsplib_0.04s'][key]
+        u6 = gpx_study['uniform_600_0.5s'][key]
+        text.append(
+            f'| {label} | {t04["mean_gap"]:.4f} % ({t04["exact"]}/{t04["total"]}) | '
+            f'{u6["mean_length"]:.1f} (min {u6["min_length"]:.1f}) | {u6["mean_children"]:.1f} |'
+        )
+
+    text += [
+        '',
+        '## Débits bas niveau (même machine, mêmes tours aléatoires fixes)', '',
+        '| Opération (300 villes) | V3.1 | V4-R2 | Rapport V4/V3 | Allocations boucle |',
+        '|---|---:|---:|---:|---:|',
+    ]
+    for op_name in ['evaluate-300', 'two-opt-delta', 'ox-300', 'eax-300-with-repair', 'local-search-300']:
+        r3 = ops_v3[op_name]
+        r4 = ops_v4[op_name]
+        ratio = r4['per_second'] / r3['per_second']
+        ratio_s = f'**{ratio:.2f}×**' if ratio >= 1.01 else f'{ratio:.2f}×'
+        text.append(f'| `{op_name}` | {r3["per_second"]:,.0f} ops/s | {r4["per_second"]:,.0f} ops/s | {ratio_s} | 0 |')
+    gpx_op = ops_v4['gpx2-300']
+    text.append(f'| `gpx2-300` (nouveau) | — | {gpx_op["per_second"]:,.0f} ops/s | — | 0 |')
+    assign_ratio = a3['median_seconds'] / a4['median_seconds']
+    assign_ratio_s = f'**{assign_ratio:.2f}×**' if assign_ratio >= 1.01 else f'{assign_ratio:.2f}×'
+    text.append(f'| `assignment` pb2 (500k work, médiane / 5) | {a3["median_seconds"]:.4f} s | {a4["median_seconds"]:.4f} s | {assign_ratio_s} | 0 |')
+    ls_ratio = ops_v4['local-search-300']['per_second'] / ops_v3['local-search-300']['per_second']
+    text += [
+        '',
+        f'*Note : sur `local-search-300`, le décompte exact des candidats non-arêtes dans `sequential_kopt` explore un voisinage Lin-Kernighan plus riche par appel ({ls_ratio:.2f}× en appels/s), ce qui se traduit par des gains nets dès 20–100 ms et à budget fixe ({fin_5m["mean_gain"]:+.3f} % à 5M work).*',
+        '',
+        '## Comparaison appariée sur le corpus final gelé à budget court (`--work 5000000`) et complet (`4,8 s`)', '',
+        '| Instance | V3.1 @ 5M work | V4-R2 @ 5M work | Gain V4 @ 5M (%) | V4-R2 @ 4,8 s (écart-type) |',
+        '|---|---:|---:|---:|---:|',
+    ]
+    for n in fin_5m['names']:
+        p5 = [(a, b) for a, b in fin_5m['pairs'] if a['instance'] == n]
+        p48 = [(a, b) for a, b in fin_48s['pairs'] if a['instance'] == n]
+        v3_5 = statistics.mean(a['length'] for a, _ in p5)
+        v4_5 = statistics.mean(b['length'] for _, b in p5)
+        g5 = statistics.mean(fin_5m['grouped'][n])
+        if abs(g5) < 1e-9:
+            g5 = 0.0
+        v4_48 = statistics.mean(b['length'] for _, b in p48)
+        sd_48 = statistics.stdev(b['length'] for _, b in p48)
+        text.append(f'| {n} | {v3_5:.3f} | {v4_5:.3f} | {g5:+.4f} | {v4_48:.3f} (±{sd_48:.3f}) |')
+
+    text += [
+        '',
+        '## Vérité terrain TSPLIB (12 instances `EUC_2D`, 5 graines = 60 essais par budget)', '',
+        '| Instance | Villes | Optimum | V3.1 @ 0,05 s | V4-R2 @ 0,05 s | V3.1 @ 0,25 s | V4-R2 @ 0,25 s | V3.1 @ 1,0 s | V4-R2 @ 1,0 s |',
+        '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ]
+    for p05, p25, p10 in zip(tsp_005['per_instance'], tsp_025['per_instance'], tsp_100['per_instance']):
+        s3_05, s4_05 = fmt_pair(f'{p05["v3_gap"]:.3f} % ({p05["v3_exact"]}/5)', f'{p05["v4_gap"]:.3f} % ({p05["v4_exact"]}/5)', p05['v3_gap'], p05['v4_gap'])
+        s3_25, s4_25 = fmt_pair(f'{p25["v3_gap"]:.4f} % ({p25["v3_exact"]}/5)', f'{p25["v4_gap"]:.4f} % ({p25["v4_exact"]}/5)', p25['v3_gap'], p25['v4_gap'])
+        s3_10, s4_10 = fmt_pair(f'{p10["v3_gap"]:.4f} % ({p10["v3_exact"]}/5)', f'{p10["v4_gap"]:.4f} % ({p10["v4_exact"]}/5)', p10['v3_gap'], p10['v4_gap'])
+        text.append(f'| {p05["instance"]} | {p05["n"]} | {p05["optimum"]} | {s3_05} | {s4_05} | {s3_25} | {s4_25} | {s3_10} | {s4_10} |')
+    t3_05, t4_05 = fmt_pair(f'{tsp_005["v3_mean_gap"]:.4f} % ({tsp_005["v3_exact_total"]}/60)', f'{tsp_005["v4_mean_gap"]:.4f} % ({tsp_005["v4_exact_total"]}/60)', tsp_005['v3_mean_gap'], tsp_005['v4_mean_gap'])
+    t3_25, t4_25 = fmt_pair(f'{tsp_025["v3_mean_gap"]:.4f} % ({tsp_025["v3_exact_total"]}/60)', f'{tsp_025["v4_mean_gap"]:.4f} % ({tsp_025["v4_exact_total"]}/60)', tsp_025['v3_mean_gap'], tsp_025['v4_mean_gap'])
+    t3_10, t4_10 = fmt_pair(f'{tsp_100["v3_mean_gap"]:.4f} % ({tsp_100["v3_exact_total"]}/60)', f'{tsp_100["v4_mean_gap"]:.4f} % ({tsp_100["v4_exact_total"]}/60)', tsp_100['v3_mean_gap'], tsp_100['v4_mean_gap'])
+    text.append(f'| **Total / moyenne** | 150–299 | — | {t3_05} | {t4_05} | {t3_25} | {t4_25} | {t3_10} | {t4_10} |')
+
+    text += [
+        '',
+        '## Vérité terrain publique CVRPLIB Set X (Uchoa et al. 2017 — flotte libre, distances `EUC_2D` arrondies)', '',
+        'Instances téléchargées directement depuis CVRPLIB (`benchmarks/v4/cvrplib/manifest.json`) avec optima prouvés vérifiés indépendamment sur les fichiers `.sol` officiels. Objectif strictement compatible : coût total minimal `floor(d + 0.5)` sans contrainte de nombre fixe de véhicules. Budget : **1,0 s × 5 graines**, 0 allocation boucle.', '',
+        '| Instance | Clients ($N$) | Capacité ($Q$) | Optimum ($K_{\\text{ref}}$) | Sans SWAP* (écart moy.) | V4-R2 SWAP* (écart moy. / min) | Routes moy. |',
+        '|---|---:|---:|---:|---:|---:|---:|',
+    ]
+    for cv in new_apps['cvrplib']:
+        text.append(
+            f'| `{cv["name"]}` | {cv["n"]} | {cv["capacity"]} | {cv["optimum"]} ({cv["ref_routes"]}) | '
+            f'{cv["without_swap_star_mean"]:.1f} (+{cv["without_swap_star_gap_percent"]:.3f} %) | '
+            f'**{cv["with_swap_star_mean"]:.1f}** (+{cv["mean_gap_percent"]:.3f} % / min +{cv["min_gap_percent"]:.3f} %, {cv["with_swap_star_min"]}) | '
+            f'{cv["mean_routes"]:.1f} |'
+        )
+    text += [
+        '',
+        '*Note méthodologique : sur `X-n115-k10`, V4-R2 atteint l’optimum exact (`12 747`, écart 0,00 %) et SWAP* réduit l’écart moyen sur 3/4 instances (`X-n101-k25`, `X-n106-k14`, `X-n115-k10`). Sur `X-n125-k30` (30 routes à remplissage très serré), l’absence de pénalisation temporaire de surcapacité façon HGS complet explique un écart résiduel de ~2,1 % et un léger avantage ponctuel de `--no-swap-star` (+1,94 % vs +2,16 %).*',
+    ]
+
+    c50 = new_apps['cvrp_50']
+    m60 = new_apps['maxsat_60']
+    q20 = new_apps['qap_20']
+    text += [
+        '',
+        '## Passage à l’échelle ($N = 600$ à $1\\,000$) et nouvelles applications V4', '',
+        'Toutes les sorties sont vérifiées indépendamment par `benchmarks/v4/new_apps_eval.py`.', '',
+        '| Problème / Benchmark | Configuration | Référence / Ablation | Résultat V4-R2 | Allocations boucle |',
+        '|---|---|---|---|---:|',
+    ]
+    for lt in new_apps['large_tsp']:
+        text.append(
+            f'| TSP `{lt["name"]}` | 1,5 s, 3 graines | Local LK seul : {lt["local_mean"]:.1f} | '
+            f'**{lt["ga_mean"]:.1f} ({lt["mean_gain_percent"]:+.3f} %)**, {lt["mean_gpx_success"]:.0f} GPX2 | 0 |'
+        )
+    for cv in new_apps.get('cvrp_corpus', [c50]):
+        g_s = f'**{cv["with_swap_star_mean"]:.1f} ({cv["mean_gain_percent"]:+.3f} %, min {cv["with_swap_star_min"]})**' if cv["with_swap_star_mean"] < cv["without_swap_star_mean"] - 1e-9 else f'{cv["with_swap_star_mean"]:.1f} ({cv["mean_gain_percent"]:+.3f} %, min {cv["with_swap_star_min"]})'
+        text.append(
+            f'| `{cv["name"]}` ($N={cv["n"]}, Q={cv["capacity"]}$) | {cv["seconds"]:.2f} s, {cv["seeds"]} graines | Sans SWAP* : {cv["without_swap_star_mean"]:.1f} | '
+            f'{g_s} | 0 |'
+        )
+    m_px_str = f'**{m60["px_mean_satisfied"]:.1f}**' if m60["px_mean_satisfied"] > m60["uniform_mean_satisfied"] + 1e-9 else f'{m60["px_mean_satisfied"]:.1f}'
     text.append(
-        f'| `{cv["name"]}` ($N={cv["n"]}, Q={cv["capacity"]}$) | {cv["seconds"]:.2f} s, {cv["seeds"]} graines | Sans SWAP* : {cv["without_swap_star_mean"]:.1f} | '
-        f'{g_s} | 0 |'
+        f'| `maxsat-60` (60 vars, 260 clauses) | 120k work, 5 graines | Uniforme : {m60["uniform_mean_satisfied"]:.1f} | '
+        f'{m_px_str} ({m60["mean_px_success"]:.1f} tunnels PX/essai, {m60["mean_wall"]*1000:.1f} ms) | 0 |'
     )
-m_px_str = f'**{m60["px_mean_satisfied"]:.1f}**' if m60["px_mean_satisfied"] > m60["uniform_mean_satisfied"] + 1e-9 else f'{m60["px_mean_satisfied"]:.1f}'
-text.append(
-    f'| `maxsat-60` (60 vars, 260 clauses) | 120k work, 5 graines | Uniforme : {m60["uniform_mean_satisfied"]:.1f} | '
-    f'{m_px_str} ({m60["mean_px_success"]:.1f} tunnels PX/essai, {m60["mean_wall"]*1000:.1f} ms) | 0 |'
-)
-text.append(
-    f'| `qap-20` (QAPLIB $N=20$) | 800k work, 5 graines | Tabou Taillard $O(1)$ + PR | '
-    f'**min {q20["min_cost"]:.0f}**, moy. {q20["mean_cost"]:.1f} en {q20["mean_seconds"]*1000:.1f} ms | 0 |'
-)
+    text.append(
+        f'| `qap-20` (QAPLIB $N=20$) | 800k work, 5 graines | Tabou Taillard $O(1)$ + PR | '
+        f'**min {q20["min_cost"]:.0f}**, moy. {q20["mean_cost"]:.1f} en {q20["mean_seconds"]*1000:.1f} ms | 0 |'
+    )
 
-text += [
-    '',
-    '## Contrôles mémoire, concurrence et export CodinGame', '',
-    '- **Tests unitaires, d’oracles exacts, d’audit indépendant et de concurrence (`tests/test.cpp` & `tests/audit_test.cpp`)** : **MAX-SAT** (lexicographique hard/soft `int64_t` sur `10^16` vs `10^16+1`, WCNF `top` & 2022+, PX contre oracle résiduel $2^q$ sur 250 formules incluant `1e-7/1/1e6`, oracle flip-par-flip sur 4 500+ flips incluant dérive flottante `1e16+1e-7` nulle), **Cœur** (comptabilisation stricte `Budget(0..P+1)`, table Zobrist différentielle sous collisions forcées & petits espaces, `inject()` vérifié sans effet de bord, SFINAE `move-only`/types de gènes/anti-repli legacy, `IslandEngine` synchrone sans cascade & déterminisme des populations complètes), **TSP** (copie/déplacement & destruction source sous ASan, GPX2 $O(n)$ contre oracle 2-portails + `>16` portails alignés + composantes 4-portails, EAX Block2 degré/cycles déconnectés/`#C`, recherche locale profondeur 3..7 + garde `dirty_tour_hash`), **CVRP** (oracle `Split` 64 bits sur demandes nulles, `INT_MAX`, dépôt confondu, non-triangulaire arrondi, échelle $10^9$, oracle SWAP* Top-3, SREX, monotonie), **L-SHADE** Rastrigin 8D ($< 10^{-8}$), **BRKGA-IPR**, **GOMEA / LinkageTree** Trap-4 déceptif (24/24), **QAP** `swap_delta` + optimum exact $7!$.',
-    '- **Sanitizers** : AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`, `benchmarks/v4/sanitizers.txt`) et ThreadSanitizer (`-fsanitize=thread`) — 100 % passés, 0 fuite, 0 UB, 0 data race.',
-    f'- **Export autonome CodinGame** : [codingame/travelling_salesman.cpp](../codingame/travelling_salesman.cpp) et copie figée [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**{standalone["source_bytes"]:,} octets** après suppression des blocs `#ifndef GA_CODINGAME` et minification légère automatique, soit {100000 - standalone["source_bytes"]:,} octets de marge sous la limite CodinGame de 100 000 octets ; compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic ; longueur **{standalone["length"]:.3f}** sur `final-1-uniform-300` en **{standalone["wall"]:.4f} s**).', '',
-    '## Reproduire la campagne V4', '',
-    '```sh',
-    'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release',
-    'cmake --build build -j4',
-    'ctest --test-dir build --output-on-failure',
-    'python3 tools/export_codingame.py',
-    'c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o travelling-salesman',
-    'python3 tests/validate.py --build build --standalone ./travelling-salesman --output build/validation.json',
-    'python3 benchmarks/v4/report.py',
-    '```', ''
-]
+    text += [
+        '',
+        '## Contrôles mémoire, concurrence, intégrité et export CodinGame', '',
+        '- **3 suites CTest (`tests/test.cpp`, `tests/audit_test.cpp` Rounds 1+2, `tests/multitu_a.cpp`+`multitu_b.cpp`)** : **MAX-SAT** (séparation de domaine invariante à l’ordre, rejet propre des débordements `int64_t` sans UB, Neumaier haute dynamique, PX BFS tické), **Cœur** (`has_best_` à `INT64_MAX`/`INT64_MIN`, rejet compile-time de tout hook `Workspace` non-`const`, récupération sur saturation d’initialisation, garde `Budget::slice()`, durabilité sur exceptions `Engine` & `IslandEngine`), **TSP** (oracle combinatoire graphe-union $G_u$ sur 300 paires, fuzzing métamorphique rotations/inversions/réétiquetages, ticks GPX2, garde `last_arm_valid` sur coupure budget), **CVRP** (vérification directe du cache Top-3 et des listes chaînées de production via `improve_observed`, test de mutation validé, `Split` Double-Double 106 bits à ratio $10^{14}$), **LinkageTree/GOMEA** (repli élite FI déceptif, alphabet $K \\ge 2$, validation bornes, rollback sur exception), **L-SHADE** (LPSR bit-pour-bit invariant au découpage de budgets), **BRKGA-IPR** (0 décodage redondant), **QAP** (oracle matrice complète Taillard $O(1)$ asymétrique + diagonales non nulles), **Multi-TU & `alloc_tracker`** (édition de liens 2 TU, `std::get_new_handler()` sur `nothrow`).',
+        '- **Sanitizers** : AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`) et ThreadSanitizer (`-fsanitize=thread`) — 3/3 suites CTest passées (0 fuite, 0 UB, 0 data race), journal horodaté par `headers_digest` dans `benchmarks/v4/sanitizers.txt`.',
+        '- **Intégrité du rapport & CI** : `python3 -O benchmarks/v4/report.py --check` et suite de mutations `tests/test_report_integrity.py` (7 falsifications rejetées par `ValueError`) + workflow GitHub Actions `.github/workflows/ci.yml`.',
+        f'- **Export autonome CodinGame** : [codingame/travelling_salesman.cpp](../codingame/travelling_salesman.cpp) et copie figée [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**{standalone["source_bytes"]:,} octets**, soit {100000 - standalone["source_bytes"]:,} octets de marge sous la limite CodinGame de 100 000 octets ; compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic ; longueur **{standalone["length"]:.3f}** sur `final-1-uniform-300` en **{standalone["wall"]:.4f} s**).', '',
+        '## Reproduire la campagne V4', '',
+        '```sh',
+        'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release',
+        'cmake --build build -j4',
+        'ctest --test-dir build --output-on-failure',
+        'python3 tools/export_codingame.py',
+        'c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o travelling-salesman',
+        'python3 tests/validate.py --build build --standalone ./travelling-salesman --output build/validation.json',
+        'python3 -O benchmarks/v4/report.py --check',
+        'python3 -O tests/test_report_integrity.py',
+        '```', '',
+    ]
+    (repo / 'docs/RAPPORT-V4.md').write_text('\n'.join(text))
+    return summary
 
-(REPO / 'docs/RAPPORT-V4.md').write_text('\n'.join(text))
-print(json.dumps(summary, indent=2))
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
+    p.add_argument('--check', action='store_true', help='Verify integrity without rewriting docs/summary')
+    args = p.parse_args()
+    summary = run_report(args.repo.resolve(), check_only=args.check)
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == '__main__':
+    main()

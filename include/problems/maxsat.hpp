@@ -225,91 +225,109 @@ private:
         else list_pop(ws.good_list, ws.good_pos, ws.good_cnt, v);
     }
 
-    // Recompute variable u's soft_gain directly from its incident clauses with separated make/break sums
-    // so heterogeneous float weights (e.g. 1e16 and 1e-7) never suffer catastrophic drift across flips.
+    static void neumaier_add(double& sum, double& comp, double x) noexcept {
+        const double t = sum + x;
+        comp += (std::abs(sum) >= std::abs(x)) ? ((sum - t) + x) : ((x - t) + sum);
+        sum = t;
+    }
+
+    // Recompute variable u's soft_gain directly from its incident clauses with Neumaier-compensated
+    // separated make/break sums (drift-free across flips; IEEE-754 binary64 precision in float mode).
     void recompute_float_gain(ga::ConstGenes x, Workspace& ws, int u) const noexcept {
-        double brk = 0.0, mk = 0.0;
+        double brk = 0.0, brk_c = 0.0, mk = 0.0, mk_c = 0.0;
         const bool val = (x[u] != 0);
         const int ts = val ? pos_start_[u] : neg_start_[u];
         const int te = val ? pos_start_[u + 1] : neg_start_[u + 1];
         const auto& tcl = val ? pos_clauses_ : neg_clauses_;
         for (int idx = ts; idx < te; ++idx) {
             const int c = tcl[idx];
-            if (!c_hard_[c] && ws.sat_count[c] == 1) brk += c_weight_[c];
+            if (!c_hard_[c] && ws.sat_count[c] == 1) neumaier_add(brk, brk_c, c_weight_[c]);
         }
         const int fs = val ? neg_start_[u] : pos_start_[u];
         const int fe = val ? neg_start_[u + 1] : pos_start_[u + 1];
         const auto& fcl = val ? neg_clauses_ : pos_clauses_;
         for (int idx = fs; idx < fe; ++idx) {
             const int c = fcl[idx];
-            if (!c_hard_[c] && ws.sat_count[c] == 0) mk += c_weight_[c];
+            if (!c_hard_[c] && ws.sat_count[c] == 0) neumaier_add(mk, mk_c, c_weight_[c]);
         }
-        ws.soft_gain[u] = brk - mk;
+        ws.soft_gain[u] = (brk + brk_c) - (mk + mk_c);
         sync_good(ws, u);
     }
 
 public:
     MaxSat(int num_vars, std::vector<WeightedClause> const& clauses, MaxSatConfig cfg = {}) :
         n_(validate_vars(num_vars)), m_(0), config_(cfg), default_ws_(1, 1) {
-        // First pass: validate weights and decide exact_int_ vs floating-point domain.
+        // Pass 1 (order-invariant domain classification & per-clause validation, zero accumulation):
+        // Exact 64-bit integer mode is selected iff EVERY soft clause is an exact integer (use_int_weight or <= 2^53).
         bool all_int = true;
-        std::int64_t int_sum = 0;
-        double dbl_sum = 0.0;
-
         for (auto const& cl : clauses) {
             if (cl.hard) continue;
             if (cl.use_int_weight) {
                 if (cl.int_weight < 0) throw std::invalid_argument("MaxSat clause weights must be >= 0");
-                if (all_int) {
-                    if (cl.int_weight > std::numeric_limits<std::int64_t>::max() - int_sum)
-                        throw std::overflow_error("MaxSat integer soft weight sum exceeds int64 domain");
-                    int_sum += cl.int_weight;
-                }
-                const double dw = static_cast<double>(cl.int_weight);
-                dbl_sum += dw;
             } else {
                 if (!std::isfinite(cl.weight) || cl.weight < 0.0)
                     throw std::invalid_argument("MaxSat clause weights must be finite and >= 0");
-                if (cl.weight > 1e300 || !std::isfinite(dbl_sum + cl.weight) || dbl_sum + cl.weight > 1e300)
-                    throw std::overflow_error("MaxSat soft weight sum exceeds finite double domain");
-                dbl_sum += cl.weight;
-                std::int64_t iw = 0;
-                if (all_int && is_exact_int_double(cl.weight, iw) &&
-                    iw <= std::numeric_limits<std::int64_t>::max() - int_sum) {
-                    int_sum += iw;
-                } else {
-                    all_int = false;
-                }
+                std::int64_t tmp_i = 0;
+                if (!is_exact_int_double(cl.weight, tmp_i)) all_int = false;
             }
         }
         exact_int_ = all_int;
 
+        // Pass 2 (strict domain-separated sum validation, completely invariant to clause permutation):
+        if (exact_int_) {
+            std::int64_t int_sum = 0;
+            for (auto const& cl : clauses) {
+                if (cl.hard) continue;
+                std::int64_t iw = 0;
+                if (cl.use_int_weight) iw = cl.int_weight;
+                else (void)is_exact_int_double(cl.weight, iw);
+                if (iw > std::numeric_limits<std::int64_t>::max() - int_sum)
+                    throw std::overflow_error("MaxSat integer soft weight sum exceeds int64 domain");
+                int_sum += iw;
+            }
+        } else {
+            double dbl_sum = 0.0, dbl_comp = 0.0;
+            for (auto const& cl : clauses) {
+                if (cl.hard) continue;
+                const double dw = cl.use_int_weight ? static_cast<double>(cl.int_weight) : cl.weight;
+                if (!std::isfinite(dw) || dw > 1e300)
+                    throw std::overflow_error("MaxSat soft weight exceeds finite double domain");
+                neumaier_add(dbl_sum, dbl_comp, dw);
+                if (!std::isfinite(dbl_sum + dbl_comp) || (dbl_sum + dbl_comp) > 1e300)
+                    throw std::overflow_error("MaxSat soft weight sum exceeds finite double domain");
+            }
+        }
+
         c_start_.push_back(0);
         std::vector<std::vector<int>> pos_tmp(n_), neg_tmp(n_);
         std::vector<int> clean;
+        double total_soft_comp = 0.0, const_unsat_comp = 0.0, const_sat_comp = 0.0;
 
         for (auto const& cl : clauses) {
             const bool hard = cl.hard;
             std::int64_t iw = 0;
             double dw = 0.0;
             if (!hard) {
-                if (cl.use_int_weight) {
-                    iw = cl.int_weight;
+                if (exact_int_) {
+                    if (cl.use_int_weight) iw = cl.int_weight;
+                    else (void)is_exact_int_double(cl.weight, iw);
+                    if (iw == 0) continue;
                     dw = static_cast<double>(iw);
+                    total_soft_int_ += iw;
+                    total_soft_ = static_cast<double>(total_soft_int_);
                 } else {
-                    dw = cl.weight;
-                    if (exact_int_) (void)is_exact_int_double(dw, iw);
+                    dw = cl.use_int_weight ? static_cast<double>(cl.int_weight) : cl.weight;
+                    if (dw == 0.0) continue;
+                    neumaier_add(total_soft_, total_soft_comp, dw);
                 }
-                if (exact_int_ ? (iw == 0) : (dw == 0.0)) continue;
-                total_soft_int_ += iw;
-                total_soft_ += dw;
             } else {
                 ++num_hard_;
             }
 
             if (cl.lits.empty()) {
                 if (hard) ++const_hard_unsat_;
-                else { const_soft_unsat_int_ += iw; const_soft_unsat_ += dw; }
+                else if (exact_int_) { const_soft_unsat_int_ += iw; const_soft_unsat_ = static_cast<double>(const_soft_unsat_int_); }
+                else neumaier_add(const_soft_unsat_, const_unsat_comp, dw);
                 continue;
             }
             clean.clear();
@@ -323,13 +341,13 @@ public:
                 if (std::find(clean.begin(), clean.end(), l) == clean.end()) clean.push_back(l);
             }
             if (tautology) {
-                if (!hard) const_soft_sat_ += dw;
+                if (!hard && !exact_int_) neumaier_add(const_soft_sat_, const_sat_comp, dw);
                 continue;
             }
 
             const int cid = m_++;
             c_hard_.push_back(hard ? 1 : 0);
-            c_weight_int_.push_back(iw);
+            c_weight_int_.push_back(exact_int_ ? iw : 0);
             c_weight_.push_back(dw);
             for (int l : clean) {
                 c_lits_.push_back(l);
@@ -338,6 +356,11 @@ public:
                 else neg_tmp[v].push_back(cid);
             }
             c_start_.push_back(int(c_lits_.size()));
+        }
+        if (!exact_int_) {
+            total_soft_ += total_soft_comp;
+            const_soft_unsat_ += const_unsat_comp;
+            const_soft_sat_ += const_sat_comp;
         }
 
         pos_start_.resize(n_ + 1, 0);
@@ -372,7 +395,10 @@ public:
     int num_hard_clauses() const noexcept { return num_hard_; }
     bool is_exact_int() const noexcept { return exact_int_; }
     bool has_empty_hard_clause() const noexcept { return const_hard_unsat_ > 0; }
-    std::int64_t total_soft_weight_int() const noexcept { return total_soft_int_; }
+    std::int64_t total_soft_weight_int() const {
+        if (!exact_int_) throw std::logic_error("MaxSat::total_soft_weight_int() requires exact integer mode");
+        return total_soft_int_;
+    }
     double total_soft_weight() const noexcept { return total_soft_; }
     double total_weight() const noexcept { return total_soft_; }
 
@@ -412,11 +438,12 @@ public:
     }
     void initialize(ga::Genes x, ga::Random& rng, std::size_t ord) { initialize(x, default_ws_, rng, ord); }
 
-    // Exact from-scratch lexicographic evaluation: (hard_unsat, soft_unsat).
+    // From-scratch lexicographic evaluation: (hard_unsat, soft_unsat).
+    // Exact 64-bit integer arithmetic when exact_int() == true; Neumaier-compensated IEEE-754 binary64 otherwise.
     MaxSatCost evaluate(ga::ConstGenes x) const noexcept {
         std::uint64_t h_unsat = const_hard_unsat_;
         std::int64_t s_unsat_i = const_soft_unsat_int_;
-        double s_unsat_d = const_soft_unsat_;
+        double s_unsat_d = const_soft_unsat_, s_comp = 0.0;
         for (int c = 0; c < m_; ++c) {
             bool sat = false;
             for (int k = c_start_[c]; k < c_start_[c + 1]; ++k) {
@@ -425,28 +452,30 @@ public:
             if (!sat) {
                 if (c_hard_[c]) ++h_unsat;
                 else if (exact_int_) s_unsat_i += c_weight_int_[c];
-                else s_unsat_d += c_weight_[c];
+                else neumaier_add(s_unsat_d, s_comp, c_weight_[c]);
             }
         }
         if (exact_int_) s_unsat_d = static_cast<double>(s_unsat_i);
+        else s_unsat_d += s_comp;
         return {h_unsat, s_unsat_i, s_unsat_d, exact_int_};
     }
     MaxSatCost evaluate(ga::ConstGenes x, Workspace&) const noexcept { return evaluate(x); }
 
     bool is_feasible(ga::ConstGenes x) const noexcept { return evaluate(x).feasible(); }
-    std::int64_t satisfied_weight_int(ga::ConstGenes x) const noexcept {
+    std::int64_t satisfied_weight_int(ga::ConstGenes x) const {
+        if (!exact_int_) throw std::logic_error("MaxSat::satisfied_weight_int() requires exact integer mode");
         return total_soft_int_ - evaluate(x).soft_unsat_int;
     }
     double satisfied_weight(ga::ConstGenes x) const noexcept {
         if (exact_int_) return static_cast<double>(total_soft_int_ - evaluate(x).soft_unsat_int);
-        double sat_d = const_soft_sat_;
+        double sat_d = const_soft_sat_, sat_c = 0.0;
         for (int cl = 0; cl < m_; ++cl) {
             if (c_hard_[cl]) continue;
             for (int k = c_start_[cl]; k < c_start_[cl + 1]; ++k) {
-                if (lit_true(c_lits_[k], x)) { sat_d += c_weight_[cl]; break; }
+                if (lit_true(c_lits_[k], x)) { neumaier_add(sat_d, sat_c, c_weight_[cl]); break; }
             }
         }
-        return sat_d;
+        return sat_d + sat_c;
     }
 
     std::uint64_t hash(ga::ConstGenes x) const noexcept {
@@ -472,6 +501,7 @@ public:
 
         const std::uint32_t st = next_stamp(ws);
         int num_comps = 0;
+        std::uint64_t bfs_ops = 0;
         for (int v = 0; v < n_; ++v) if (ws.comp[v] == -2) {
             if (budget && !budget->tick()) {
                 ga::copy(a, out);
@@ -482,13 +512,18 @@ public:
             ws.comp[v] = num_comps;
             ws.comp_ha[num_comps] = ws.comp_hb[num_comps] = 0;
             ws.comp_sa_int[num_comps] = ws.comp_sb_int[num_comps] = 0;
-            ws.comp_sa[num_comps] = ws.comp_sb[num_comps] = 0.0;
+            double sa_sum = 0.0, sa_c = 0.0, sb_sum = 0.0, sb_c = 0.0;
             while (qh < qt) {
                 const int u = ws.bfs_q[qh++];
-                auto visit_clause = [&](int c) noexcept {
-                    if (ws.seen_clause[c] == st) return;
+                auto visit_clause = [&](int c) noexcept -> bool {
+                    if (ws.seen_clause[c] == st) return true;
                     ws.seen_clause[c] = st;
                     const int cs = c_start_[c], ce = c_start_[c + 1];
+                    bfs_ops += static_cast<std::uint64_t>(ce - cs);
+                    if (budget && (bfs_ops >= 64)) {
+                        bfs_ops &= 63;
+                        if (!budget->tick()) return false;
+                    }
                     bool shared_sat = false, sa = false, sb = false;
                     for (int k = cs; k < ce; ++k) {
                         const int l = c_lits_[k];
@@ -500,16 +535,16 @@ public:
                             if (!sb && lit_true(l, b)) sb = true;
                         }
                     }
-                    if (shared_sat) return;
+                    if (shared_sat) return true;
                     if (!sa) {
                         if (c_hard_[c]) ++ws.comp_ha[num_comps];
                         else if (exact_int_) ws.comp_sa_int[num_comps] += c_weight_int_[c];
-                        else ws.comp_sa[num_comps] += c_weight_[c];
+                        else neumaier_add(sa_sum, sa_c, c_weight_[c]);
                     }
                     if (!sb) {
                         if (c_hard_[c]) ++ws.comp_hb[num_comps];
                         else if (exact_int_) ws.comp_sb_int[num_comps] += c_weight_int_[c];
-                        else ws.comp_sb[num_comps] += c_weight_[c];
+                        else neumaier_add(sb_sum, sb_c, c_weight_[c]);
                     }
                     for (int k = cs; k < ce; ++k) {
                         const int w = lit_var(c_lits_[k]);
@@ -518,10 +553,15 @@ public:
                             ws.bfs_q[qt++] = w;
                         }
                     }
+                    return true;
                 };
-                for (int idx = pos_start_[u]; idx < pos_start_[u + 1]; ++idx) visit_clause(pos_clauses_[idx]);
-                for (int idx = neg_start_[u]; idx < neg_start_[u + 1]; ++idx) visit_clause(neg_clauses_[idx]);
+                for (int idx = pos_start_[u]; idx < pos_start_[u + 1]; ++idx)
+                    if (!visit_clause(pos_clauses_[idx])) { ga::copy(a, out); return {false, false, 0}; }
+                for (int idx = neg_start_[u]; idx < neg_start_[u + 1]; ++idx)
+                    if (!visit_clause(neg_clauses_[idx])) { ga::copy(a, out); return {false, false, 0}; }
             }
+            ws.comp_sa[num_comps] = sa_sum + sa_c;
+            ws.comp_sb[num_comps] = sb_sum + sb_c;
             ++num_comps;
         }
 
@@ -579,7 +619,7 @@ public:
 
         std::uint64_t h_unsat = const_hard_unsat_;
         std::int64_t s_unsat_i = const_soft_unsat_int_;
-        double s_unsat_d = const_soft_unsat_;
+        double s_unsat_d = const_soft_unsat_, s_comp = 0.0;
 
         for (int c = 0; c < m_; ++c) {
             if (budget && (c & 31) == 0 && !budget->tick()) return false;
@@ -603,7 +643,7 @@ public:
                     for (int k = c_start_[c]; k < c_start_[c + 1]; ++k) ws.hard_gain[lit_var(c_lits_[k])] -= 1;
                 } else {
                     if (exact_int_) s_unsat_i += c_weight_int_[c];
-                    else s_unsat_d += c_weight_[c];
+                    else neumaier_add(s_unsat_d, s_comp, c_weight_[c]);
                     list_push(ws.soft_unsat_list, ws.soft_unsat_pos, ws.soft_unsat_cnt, c);
                     if (exact_int_) {
                         for (int k = c_start_[c]; k < c_start_[c + 1]; ++k)
@@ -613,6 +653,7 @@ public:
             }
         }
         if (exact_int_) s_unsat_d = static_cast<double>(s_unsat_i);
+        else s_unsat_d += s_comp;
         ws.cur_cost = {h_unsat, s_unsat_i, s_unsat_d, exact_int_};
         if (!exact_int_) {
             for (int v = 0; v < n_; ++v) recompute_float_gain(x, ws, v);
@@ -707,9 +748,9 @@ public:
         }
         if (!exact_int_) {
             recompute_float_gain(ga::readonly(x), ws, v);
-            double s_u = const_soft_unsat_;
-            for (int i = 0; i < ws.soft_unsat_cnt; ++i) s_u += c_weight_[ws.soft_unsat_list[i]];
-            ws.cur_cost.soft_unsat = s_u;
+            double s_u = const_soft_unsat_, s_c = 0.0;
+            for (int i = 0; i < ws.soft_unsat_cnt; ++i) neumaier_add(s_u, s_c, c_weight_[ws.soft_unsat_list[i]]);
+            ws.cur_cost.soft_unsat = s_u + s_c;
         }
     }
 

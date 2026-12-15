@@ -909,6 +909,7 @@ private:
                 double seg_cost = 0.0, chain_cost = 0.0;
                 bool in_chain = false;
                 for (int step = 0; step < V; ++step) {
+                    if (budget && (step & 63) == 63 && !budget->tick()) return false;
                     const int u = seq[idx];
                     idx = (idx + 1 == V) ? 0 : idx + 1;
                     const int nxt = seq[idx];
@@ -1016,13 +1017,19 @@ private:
         if (switched == 0) return 0;
 
         for (int u = 0; u < V; ++u) ws.gpx_cadj[u] = {-1, -1};
+        bool graph_ok = true;
         auto add_e = [&](int u, int v) noexcept {
-            if (ws.gpx_cadj[u][0] < 0) ws.gpx_cadj[u][0] = v; else ws.gpx_cadj[u][1] = v;
-            if (ws.gpx_cadj[v][0] < 0) ws.gpx_cadj[v][0] = u; else ws.gpx_cadj[v][1] = u;
+            if (u == v || u < 0 || u >= V || v < 0 || v >= V) { graph_ok = false; return; }
+            if (ws.gpx_cadj[u][0] < 0) ws.gpx_cadj[u][0] = v;
+            else if (ws.gpx_cadj[u][1] < 0) ws.gpx_cadj[u][1] = v;
+            else graph_ok = false;
+            if (ws.gpx_cadj[v][0] < 0) ws.gpx_cadj[v][0] = u;
+            else if (ws.gpx_cadj[v][1] < 0) ws.gpx_cadj[v][1] = u;
+            else graph_ok = false;
         };
         auto emit_edges = [&](std::vector<int> const& seq, std::vector<int> const& prv, bool is_b) noexcept {
             const int st = find_entry(seq, prv);
-            if (st < 0) return;
+            if (st < 0) { graph_ok = false; return; }
             int idx = st, cur_c = ws.gpx_comp[seq[idx]], chain_start = -1;
             for (int step = 0; step < V; ++step) {
                 const int u = seq[idx];
@@ -1054,18 +1061,23 @@ private:
         };
         emit_edges(ws.gpx_aseq, ws.gpx_aprev, false);
         emit_edges(ws.gpx_bseq, ws.gpx_bprev, true);
+        if (!graph_ok) return 0;
 
+        // Verify strict 2-regular single Hamiltonian cycle on G_u' and unique contraction of all n_ real cities.
+        const std::uint32_t city_st = next_stamp(ws);
         int cur = 0, prev = -1, out_p = 0;
         for (int step = 0; step < V; ++step) {
+            if (ws.gpx_cadj[cur][0] < 0 || ws.gpx_cadj[cur][1] < 0) return 0;
             const int city = ws.gpx_real[cur];
             if (out_p == 0 || ws.gpx_buf[out_p - 1] != city) {
                 if (!(out_p == n_ && city == ws.gpx_buf[0])) {
-                    if (out_p >= n_) return 0;
+                    if (out_p >= n_ || ws.seen[city] == city_st) return 0;
+                    ws.seen[city] = city_st;
                     ws.gpx_buf[out_p++] = city;
                 }
             }
             const int nxt = (ws.gpx_cadj[cur][0] == prev) ? ws.gpx_cadj[cur][1] : ws.gpx_cadj[cur][0];
-            if (nxt < 0) return 0;
+            if (nxt < 0 || (step + 1 < V && nxt == 0)) return 0;
             prev = cur; cur = nxt;
         }
         if (cur != 0 || out_p != n_) return 0;
@@ -1702,7 +1714,11 @@ public:
                 produced = true;
             }
         }
-        if (budget.stopped()) return;
+        ws.last_arm_work = (budget.work > ws.arm_work_start) ? (budget.work - ws.arm_work_start) : 1;
+        if (budget.stopped()) {
+            ws.last_arm_valid = false; // Do not update bandit from a budget-truncated unpolished child.
+            return;
+        }
 
         if (!produced || same(ga::readonly(out), a) || same(ga::readonly(out), b)) {
             ga::copy(a, out);

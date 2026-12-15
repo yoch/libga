@@ -1,5 +1,6 @@
 #include "problems/tsp.hpp"
 #ifndef GA_CODINGAME
+#define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
 #include "problems/historical_tsp.hpp"
 #endif

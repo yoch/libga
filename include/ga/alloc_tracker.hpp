@@ -56,6 +56,16 @@ inline void* raw_alloc(std::size_t size, std::size_t alignment) {
     }
 }
 
+// Per C++17 [new.delete.single], nothrow operator new must still invoke std::get_new_handler()
+// via the throwing allocation path and translate std::bad_alloc into nullptr.
+inline void* raw_alloc_nothrow(std::size_t size, std::size_t alignment) noexcept {
+    try {
+        return raw_alloc(size, alignment);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 inline void raw_free(void* p, bool aligned) noexcept {
     if (!p) return;
 #if defined(_WIN32)
@@ -67,8 +77,10 @@ inline void raw_free(void* p, bool aligned) noexcept {
 }
 } // namespace ga::alloc
 
-// Define GA_ALLOC_TRACKER_NO_OPERATORS in secondary translation units of multi-TU targets.
-#ifndef GA_ALLOC_TRACKER_NO_OPERATORS
+// Header-only multi-TU safe opt-in: define GA_ALLOC_TRACKER_IMPLEMENTATION in exactly ONE
+// translation unit of an executable to install the global operator new / operator delete hooks.
+// Any number of translation units may safely #include "ga/alloc_tracker.hpp" without defining it.
+#if defined(GA_ALLOC_TRACKER_IMPLEMENTATION) && !defined(GA_ALLOC_TRACKER_NO_OPERATORS)
 #if defined(__GNUC__) || defined(__clang__)
 #define GA_ALLOC_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
@@ -81,10 +93,10 @@ GA_ALLOC_NOINLINE void* operator new(std::size_t size) { return ga::alloc::raw_a
 GA_ALLOC_NOINLINE void* operator new[](std::size_t size) { return ga::alloc::raw_alloc(size, alignof(std::max_align_t)); }
 GA_ALLOC_NOINLINE void* operator new(std::size_t size, std::align_val_t al) { return ga::alloc::raw_alloc(size, static_cast<std::size_t>(al)); }
 GA_ALLOC_NOINLINE void* operator new[](std::size_t size, std::align_val_t al) { return ga::alloc::raw_alloc(size, static_cast<std::size_t>(al)); }
-GA_ALLOC_NOINLINE void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return ga::alloc::try_raw_alloc(size, alignof(std::max_align_t)); }
-GA_ALLOC_NOINLINE void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return ga::alloc::try_raw_alloc(size, alignof(std::max_align_t)); }
-GA_ALLOC_NOINLINE void* operator new(std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept { return ga::alloc::try_raw_alloc(size, static_cast<std::size_t>(al)); }
-GA_ALLOC_NOINLINE void* operator new[](std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept { return ga::alloc::try_raw_alloc(size, static_cast<std::size_t>(al)); }
+GA_ALLOC_NOINLINE void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return ga::alloc::raw_alloc_nothrow(size, alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return ga::alloc::raw_alloc_nothrow(size, alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void* operator new(std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept { return ga::alloc::raw_alloc_nothrow(size, static_cast<std::size_t>(al)); }
+GA_ALLOC_NOINLINE void* operator new[](std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept { return ga::alloc::raw_alloc_nothrow(size, static_cast<std::size_t>(al)); }
 
 GA_ALLOC_NOINLINE void operator delete(void* p) noexcept { ga::alloc::raw_free(p, false); }
 GA_ALLOC_NOINLINE void operator delete[](void* p) noexcept { ga::alloc::raw_free(p, false); }

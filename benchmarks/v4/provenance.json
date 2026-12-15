@@ -3,18 +3,20 @@
   "machine": "arm64",
   "compiler": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
   "v3_tsp_sha256": "d6ad3d0c122d95c8ddbfa3e0fc68d9c0ed5d6abf07a93413af5cb23fe42af73f",
-  "v4_tsp_sha256": "0091de23b9a641a447fcdd377ca8eec62f1b50a17fcc7b2989c288f463130be0",
-  "v4_standalone_sha256": "c5450240b0eec867a53d92a04fdf586329caa4d4a62c7709203bda78353ba9e2",
+  "v4_r0_tsp_sha256": "d6835bfa1bf6a6f07c8115d992ffe86495f0ae26f67b6880945b186883623349",
+  "v4_tsp_sha256": "5e435f4dfbcf577cc1b8acb9e768431fbf0396b3f9c1dce726bda96a2c78b213",
+  "v4_standalone_sha256": "3d23ec7151e94de38f6fb5e9fbac80fe681575b2190c51096e2b32c794bd38ff",
+  "headers_digest": "27d6cf3bca153b2b453838e1e495da23da7d8b1a1afa04a5eccb34b7b27af1f2",
   "headers_sha256": {
-    "include/ga/alloc_tracker.hpp": "ecc1f28f23f602357b6c00f5c00ec863994ff427a613c0883fa9ce5956152f66",
-    "include/ga/core.hpp": "daf292e17abe432172c03c55aa365ca6014241966dd87b615acc6b741913e49f",
-    "include/ga/linkage.hpp": "734716fea5d2ea0cfcd8eb2100ec3fcfc10fe74cfe2a516bc65e22282f186eea",
-    "include/ga/real.hpp": "ea1981739b0d44089ce282a914d7713fe58b07b7793af563ae8d0bca9bc07893",
+    "include/ga/alloc_tracker.hpp": "11a0db534c783327d197946b1d8274236ac6f19690558b6f8ba7d8311d0ded87",
+    "include/ga/core.hpp": "3b6457eb2084bbf9c662b99b67d9bc5e5580c47912549d72aa6ae44e7b05032d",
+    "include/ga/linkage.hpp": "2ae59f06d3d706da3d56431db68e0ba4e324a14c0cf164694b73a89b28070536",
+    "include/ga/real.hpp": "d76755ff202043b1794a0e6e57c3267968884955b44019b01b702f2eb8becd22",
     "include/problems/assignment.hpp": "312a58e6b207b7c9ca10a910d3beed3709f18ea55eca737d211434e708ab7023",
-    "include/problems/cvrp.hpp": "fd47fc410b83f68c7fbd009fecab550d30596ffd244fda693c25453e41a295ca",
+    "include/problems/cvrp.hpp": "8a6d22658d8abfabaad983ed42d69fb95e9381a357d10fd928580c4e1fd95ffc",
     "include/problems/historical_tsp.hpp": "510fe1987690f6ad4001e12f62db45118127d78cfb11ba64e0c555d9561826a2",
-    "include/problems/maxsat.hpp": "79efa0f251801afa729fa7d39f70e221dfb9161027f4c314a54836d33459aa54",
-    "include/problems/qap.hpp": "20ceda8382de841a622b6d923c11a34d560bf063ae79b428688e1bede4f1b3d3",
-    "include/problems/tsp.hpp": "f118418e40683841ba3ed88870e389de65daba9845e6e517f27675d1eace0f47"
+    "include/problems/maxsat.hpp": "a048c5f05ad80e78ae10e04847a2da3389898bd61d35287c99e6cb12ad9088b9",
+    "include/problems/qap.hpp": "fb75e45bf19822aff304df65d2fae668539317703272c4d5469cf7a0a4d99b2d",
+    "include/problems/tsp.hpp": "6fc98a7ab0bcdd98f0019a69f617d6982246c88b90748b9b928aea2fafb43977"
   }
 }

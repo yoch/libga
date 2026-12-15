@@ -152,6 +152,71 @@ def main():
     summary['cvrp_50'] = cvrp_corpus[0]
     summary['cvrp_corpus'] = cvrp_corpus
 
+    # 2b. Official public CVRPLIB Set X instances (Uchoa et al. 2017: EUC_2D integer, unconstrained fleet size)
+    cvrplib_dir = ROOT / 'cvrplib'
+    cvrplib_manifest = json.loads((cvrplib_dir / 'manifest.json').read_text())
+    cvrplib_results = []
+    for item in cvrplib_manifest:
+        vrp_bytes = (cvrplib_dir / f'{item["name"]}.vrp').read_bytes()
+        if hashlib.sha256(vrp_bytes).hexdigest() != item['vrp_sha256']:
+            raise ValueError(f'CVRPLIB SHA-256 mismatch for {item["name"]}')
+        vtxt = vrp_bytes.decode()
+        coords = {}; dem = {}; sec = None
+        for raw in vtxt.splitlines():
+            s = raw.strip()
+            if s == 'NODE_COORD_SECTION': sec = 'c'; continue
+            if s == 'DEMAND_SECTION': sec = 'd'; continue
+            if s == 'DEPOT_SECTION': sec = 'p'; continue
+            if s == 'EOF': break
+            if sec == 'c' and s:
+                toks = s.split(); coords[int(toks[0])] = (float(toks[1]), float(toks[2]))
+            elif sec == 'd' and s:
+                toks = s.split(); dem[int(toks[0])] = int(toks[1])
+        n_cust = item['customers']
+        cap = item['capacity']
+        dx, dy = coords[1]
+        cpts = [(dx, dy, 0)] + [(coords[i][0], coords[i][1], dem[i]) for i in range(2, n_cust + 2)]
+        cvrp_inp = f'{n_cust} {cap}\n{dx:.17g} {dy:.17g}\n' + ''.join(
+            f'{x:.17g} {y:.17g} {q}\n' for x, y, q in cpts[1:]
+        )
+        c_with, c_no, ss_moves, r_with = [], [], [], []
+        csec = 1.0
+        for seed in range(901, 906):
+            res_c = {}
+            for mode in (['with', 'without'] if (seed & 1) else ['without', 'with']):
+                cmd = [str(b / 'cvrp'), '--seed', str(seed), '--seconds', str(csec), '--integer', '--json']
+                if mode == 'without': cmd.append('--no-swap-star')
+                r = subprocess.run(cmd, input=cvrp_inp, capture_output=True, text=True, check=True)
+                st = json.loads(r.stderr)
+                if st['loop_allocations'] != 0:
+                    raise ValueError(f'Non-zero loop allocations on {item["name"]}')
+                ver_cost = verify_cvrp(r.stdout, cpts, cap, st['cost'])
+                if ver_cost < item['optimum']:
+                    raise ValueError(f'Verified cost {ver_cost} < known optimum {item["optimum"]} on {item["name"]}')
+                res_c[mode] = st
+            c_with.append(res_c['with']['cost'])
+            c_no.append(res_c['without']['cost'])
+            ss_moves.append(res_c['with']['swap_star_moves'])
+            r_with.append(res_c['with']['routes'])
+        opt = item['optimum']
+        cvrplib_results.append({
+            'name': item['name'], 'n': n_cust, 'capacity': cap,
+            'optimum': opt, 'ref_routes': item['ref_routes'],
+            'vrp_sha256': item['vrp_sha256'],
+            'seconds': csec, 'seeds': 5,
+            'with_swap_star_mean': statistics.mean(c_with),
+            'with_swap_star_min': min(c_with),
+            'without_swap_star_mean': statistics.mean(c_no),
+            'mean_gap_percent': statistics.mean(100.0 * (c / opt - 1.0) for c in c_with),
+            'min_gap_percent': 100.0 * (min(c_with) / opt - 1.0),
+            'without_swap_star_gap_percent': statistics.mean(100.0 * (c / opt - 1.0) for c in c_no),
+            'swap_star_gain_percent': statistics.mean(100.0 * (1.0 - w / n) for w, n in zip(c_with, c_no)),
+            'mean_routes': statistics.mean(r_with),
+            'mean_swap_star_moves': statistics.mean(ss_moves),
+            'zero_hot_allocations': True,
+        })
+    summary['cvrplib'] = cvrplib_results
+
     # 3. Weighted MAX-3SAT (60 vars, 260 clauses): Gray-Box PX vs Uniform (--no-px) at matched wall time
     wcnf = (DATA / 'maxsat-60.wcnf').read_text()
     clauses, n_v = [], 0

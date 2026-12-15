@@ -21,7 +21,7 @@ Voir [docs/RAPPORT-V4.md](docs/RAPPORT-V4.md) pour la campagne complète V4, ain
 - `include/ga/` : `core.hpp` (`Engine`, `IslandEngine`, `OperatorBandit`, `Random`, `Budget`, `View`), `real.hpp` (`LShade`, `BrkgaProblem`, SBX/PCX/LX), `linkage.hpp` (`LinkageTree` / GOMEA), `alloc_tracker.hpp`.
 - `include/problems/` : adaptateurs `tsp.hpp`, `cvrp.hpp`, `maxsat.hpp`, `qap.hpp`, `assignment.hpp`, `historical_tsp.hpp`.
 - `apps/` : exécutables CLI (`tsp.cpp`, `cvrp.cpp`, `maxsat.cpp`, `qap.cpp`, `assignment.cpp`).
-- `tests/` : tests unitaires, de propriétés, d'oracles exacts, d'audit indépendant et de concurrence C++ (`test.cpp`, `audit_test.cpp`) + validation globale Python (`validate.py`).
+- `tests/` : tests unitaires, de propriétés, d'oracles exacts, d'audit indépendant, multi-TU et de concurrence C++ (`test.cpp`, `audit_test.cpp`, `multitu_a.cpp`, `multitu_b.cpp`), tests de mutations d'intégrité du rapport (`test_report_integrity.py`) et validation globale Python (`validate.py`).
 - `tools/export_codingame.py` : générateur de fichier autonome C++17 sans dépendance locale (< 100 Ko).
 - `codingame/` : soumissions autonomes pour *CodinGame — Travelling Salesman* (`travelling_salesman.cpp`, `travelling_salesman_v4.cpp`, `travelling_salesman_v3.cpp`, `travelling_salesman_v2.cpp`, `versions/travelling_salesman_v1.cpp`).
 - `benchmarks/` : corpus gelés (synthétiques, TSPLIB, CVRP, WCNF, QAPLIB), scripts de mesure/rapport et résultats V1 à V4.
@@ -49,7 +49,7 @@ ctest --test-dir build --output-on-failure
 
 ## Réutiliser le cœur
 
-Un problème minimal expose `size()`, `initialize(genome, rng, ordinal)`, `evaluate(genome_const)` et soit `recombine(a, b, enfant, rng, budget)` soit le couple `crossover(...)` + `mutate(...)`. Pour une réentrance complète multi-thread sans état caché, définir `struct Workspace` et `Workspace make_workspace() const` : `ga::Engine` alloue un `Workspace` privé une seule fois à la construction et le passe automatiquement à tous les crochets détectés par SFINAE (`initialize`, `evaluate`, `recombine`/`crossover`/`mutate`, `improve`, `distance`, `hash`, `on_polished`).
+Un problème minimal expose `size()`, `initialize(genome, rng, ordinal)`, `evaluate(genome_const)` et soit `recombine(a, b, enfant, rng, budget)` soit le couple `crossover(...)` + `mutate(...)`. Pour une réentrance complète multi-thread sans état caché, définir `struct Workspace` et `Workspace make_workspace() const` avec des crochets `const` : `ga::Engine` alloue un `Workspace` privé une seule fois à la construction et le passe automatiquement à tous les crochets `const` détectés par SFINAE (`initialize`, `evaluate`, `recombine` [optionnellement scoré] / `crossover` / `mutate`, `improve` [optionnellement booléen], `distance`, `hash`, `valid`, `on_polished`). Pour le comptage global des allocations dans un exécutable multi-TU, définir `#define GA_ALLOC_TRACKER_IMPLEMENTATION` avant `#include "ga/alloc_tracker.hpp"` dans exactement une unité de traduction.
 
 ```cpp
 #include "ga/core.hpp"
@@ -71,7 +71,7 @@ python3 tools/export_codingame.py
 c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o travelling-salesman
 ```
 
-L'export V4 ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome de ~97 Ko sous la limite CodinGame de 100 Ko.
+L'export V4 ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome sous la limite CodinGame de 100 Ko (99 508 octets).
 
 ## Contrôles mémoire et validation globale
 

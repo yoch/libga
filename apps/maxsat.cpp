@@ -1,4 +1,5 @@
 #include "problems/maxsat.hpp"
+#define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
 #include <cctype>
 #include <iomanip>
@@ -114,8 +115,15 @@ int main(int argc, char** argv) {
             } else if (is_digits_only(toks[0])) {
                 const auto uval = parse_u64(toks[0]);
                 if (has_top) {
-                    if (top_is_int ? (uval >= top_u64) : (static_cast<double>(uval) >= top_dbl)) {
-                        is_hard = true;
+                    if (top_is_int) {
+                        if (uval >= top_u64) is_hard = true;
+                    } else {
+                        // Exact comparison of uint64 weight against positive finite double top_dbl:
+                        // uval >= top_dbl <=> uval >= ceil(top_dbl) when top_dbl < 2^64.
+                        if (top_dbl < 18446744073709551616.0 &&
+                            uval >= static_cast<std::uint64_t>(std::ceil(top_dbl))) {
+                            is_hard = true;
+                        }
                     }
                 }
                 if (!is_hard) {
@@ -128,8 +136,17 @@ int main(int argc, char** argv) {
             } else {
                 dw = parse_double(toks[0]);
                 if (dw < 0.0) throw std::invalid_argument("invalid negative clause weight: " + toks[0]);
-                if (has_top && dw >= (top_is_int ? static_cast<double>(top_u64) : top_dbl)) {
-                    is_hard = true;
+                if (has_top) {
+                    if (top_is_int) {
+                        // Exact comparison of non-negative finite double dw against integer top_u64:
+                        // dw >= top_u64 <=> floor(dw) >= top_u64 (since top_u64 is an exact integer).
+                        if (dw >= 18446744073709551616.0 ||
+                            static_cast<std::uint64_t>(std::floor(dw)) >= top_u64) {
+                            is_hard = true;
+                        }
+                    } else if (dw >= top_dbl) {
+                        is_hard = true;
+                    }
                 }
             }
 
@@ -221,7 +238,12 @@ int main(int argc, char** argv) {
         // Independent verification of the returned assignment directly against all parsed raw clauses.
         std::uint64_t ver_hard_unsat = 0;
         std::int64_t ver_soft_sat_i = 0, ver_soft_unsat_i = 0;
-        double ver_soft_sat_d = 0.0, ver_soft_unsat_d = 0.0;
+        double ver_soft_sat_d = 0.0, ver_sat_c = 0.0, ver_soft_unsat_d = 0.0, ver_unsat_c = 0.0;
+        auto neumaier = [](double& s, double& c, double x) {
+            const double t = s + x;
+            c += (std::abs(s) >= std::abs(x)) ? ((s - t) + x) : ((x - t) + s);
+            s = t;
+        };
         for (auto const& cl : clauses) {
             bool sat = false;
             for (int lit : cl.lits) {
@@ -236,13 +258,16 @@ int main(int argc, char** argv) {
                 else ver_soft_unsat_i += w;
             } else {
                 const double w = cl.use_int_weight ? static_cast<double>(cl.int_weight) : cl.weight;
-                if (sat) ver_soft_sat_d += w;
-                else ver_soft_unsat_d += w;
+                if (sat) neumaier(ver_soft_sat_d, ver_sat_c, w);
+                else neumaier(ver_soft_unsat_d, ver_unsat_c, w);
             }
         }
+        ver_soft_sat_d += ver_sat_c;
+        ver_soft_unsat_d += ver_unsat_c;
         const auto best_cost = engine.best_score();
         if (ver_hard_unsat != best_cost.hard_unsat ||
-            (problem.is_exact_int() && ver_soft_unsat_i != best_cost.soft_unsat_int))
+            (problem.is_exact_int() && ver_soft_unsat_i != best_cost.soft_unsat_int) ||
+            (!problem.is_exact_int() && std::abs(ver_soft_unsat_d - best_cost.soft_unsat) > 1e-9 * std::max(1.0, problem.total_soft_weight())))
             throw std::logic_error("MaxSat independent solution verification mismatch");
 
         const bool feasible = (ver_hard_unsat == 0);

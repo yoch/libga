@@ -1,4 +1,5 @@
 #include "problems/cvrp.hpp"
+#define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
 #include <iomanip>
 #include <iostream>
