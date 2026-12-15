@@ -1,31 +1,39 @@
-# libga — Moteur évolutionnaire / mémétique C++17 et suite de solveurs combinatoires (V4)
+# libga — Moteur évolutionnaire / mémétique / sur-modélisé C++17 et suite de solveurs combinatoires (V4 → V6)
 
-Bibliothèque C++17 header-only d'algorithmes génétiques, mémétiques et d'optimisation en boîte grise/noire sans dépendance externe, à gènes contigus, **zéro allocation dans la boucle chaude** (y compris allocations sur-alignées `std::align_val_t`), déterminisme strict à budget de travail fixe et crochets d'opérateurs résolus à la compilation.
+Bibliothèque C++17 header-only d'algorithmes génétiques, mémétiques, multi-objectifs, Quality-Diversity et sur-modélisés sans dépendance externe, à gènes contigus, **zéro allocation dans la boucle chaude** (y compris allocations sur-alignées `std::align_val_t`), déterminisme strict à budget de travail fixe et crochets d'opérateurs résolus à la compilation.
 
-La **version 4** étend l'architecture et les solveurs bien au-delà du TSP initial :
+La **génération V5 + V6** s'empile sur le cœur V4 durci et étend la bibliothèque à **10 applications CLI** :
 
-- **Cœur générique sans état caché (`include/ga/core.hpp`)** : séparation `const Problem` / `Workspace` (thread-safe, partage d'instances entre threads et îlots), dédoublonnage **Zobrist en $O(1)$** par table ouverte sans *tombstones*, hook `recombine` éliminant les collisions croisement/mutation, bandit **UCB1 actualisé (`ga::OperatorBandit<K>`)**, fitness biaisée paramétrique façon HGS (Vidal) et orchestrateur **multi-îlots déterministe (`ga::IslandEngine`)**.
-- **Boîte à outils continue & clés aléatoires (`include/ga/real.hpp`)** : croisements **SBX**, **Laplace (LX)**, **PCX** multi-parents orthogonal et mutation polynomiale à arithmétique anti-débordement (`lo <= hi` finis arbitraires, y compris dégénérés, très étroits, proches de `DBL_MAX` ou `[-1e308, +1e308]`), évolution différentielle auto-adaptative **L-SHADE** (mémoire de Lehmer + archive + LPSR ; invariant bit-pour-bit au découpage des budgets avec horizon explicite `lpsr_evaluations > 0`, adaptatif au budget actif par défaut) et adaptateur universel **BRKGA-IPR** (sans décodage redondant ; IPR heuristique à guide unique local au `Workspace`).
-- **Apprentissage de liaisons discret (`include/ga/linkage.hpp`)** : **Linkage Tree / GOMEA** (*Nearest-Neighbor Chain UPGMA* en $O(n^2)$ sur l'information mutuelle empirique + *Gene-pool Optimal Mixing* et *Forced Improvement*).
-- **Cinq applications CLI prêtes à l'emploi** :
-  1. **`tsp`** (`include/problems/tsp.hpp`, jusqu'à **3 000 villes**) : cascade hybride **EAX Stage I/II (`Block2` tabou minimisant `#C`) + GPX2 (*Generalized Partition Crossover 2*, Tinós et al. 2018) en $O(n)$** (fusion heuristique bornée à 6 passes et passes fantômes degré 4 conditionnelles), bandit UCB1 normalisé par travail par bras, candidats $\alpha$-nearness de Held-Karp, Or-opt(1..3) en $O(|\Delta|)$, Lin-Kernighan jusqu'à profondeur 7 et 4-opt non-séquentiel.
-  2. **`cvrp`** (`include/problems/cvrp.hpp`) : routage de véhicules capacitaire hybride HGS — tour géant, décodage exact **`Split` en $O(n)$ à file monotone** (Double-Double 106 bits + charges `int64_t`), croisement **SREX** (*Selective Route Exchange*) / OX, recherche locale sur routes doublement chaînées à épissures $O(1)$ (**SWAP\*** Top-3 + **2-opt\*** inter-routes) et exploration adaptative pénalisée + réparation.
-  3. **`maxsat`** (`include/problems/maxsat.hpp`) : Partial Weighted MAX-$k$SAT (DIMACS WCNF classique avec `top`, format 2022+ `h ... 0`, en-tête nu) et réduction Max-Cut — objectif **lexicographique `(hard_unsat, soft_unsat)`** séparant strictement le **mode entier exact 64 bits** (`int64_t` exact sans dérive jusqu'à `INT64_MAX`, rejet par `std::overflow_error` au-delà) du **mode flottant approché** (IEEE-754 binary64 compensé Neumaier, `*_int()` lève `std::logic_error`), **Partition Crossover (PX)** exact en $O(n + \sum |c|)$ et WalkSAT/Tabou incrémental avec `good_list` + BMS(32) en $O(1)$ par sélection.
-  4. **`qap`** (`include/problems/qap.hpp`) : Problème d'Affectation Quadratique (QAPLIB) — matrice de deltas **Taillard en $O(1)$** par paire, recherche tabou robuste et **Path Relinking**.
-  5. **`assignment`** (`include/problems/assignment.hpp`) : problème d'affectation historique purement génétique (`const`-safe avec `Workspace` et Zobrist $O(1)$).
+- **Cœur générique sans état caché (`include/ga/core.hpp`)** : séparation stricte `const Problem` / `Workspace` (thread-safe, partage d'instances entre threads et îlots), dédoublonnage **Zobrist en $O(1)$** sans *tombstones*, hook `recombine` (optionnellement scoré) et dispatch `if constexpr` mutuellement exclusif acceptant un problème qui n'expose que le recombine scoré, `improve()` booléen optionnel, bandit **UCB1 actualisé (`ga::OperatorBandit<K>`)**, fitness biaisée paramétrique façon HGS et orchestrateur **multi-îlots déterministe (`ga::IslandEngine`)**.
+- **Boîte à outils continue, MO/QD & surrogates (`include/ga/`)** :
+  - `real.hpp` : SBX, Laplace (LX), PCX et mutation polynomiale à arithmétique anti-débordement (tout `lo <= hi` fini, y compris dégénérés, très étroits, proches de `DBL_MAX` ou `[-1e308, +1e308]`), **L-SHADE** (mémoire de Lehmer + archive + LPSR ; invariant bit-pour-bit au découpage des budgets avec horizon explicite `lpsr_evaluations > 0`, adaptatif au budget actif par défaut), **sep-CMA-ES** (reprise exacte chunk-invariante) et **BRKGA-IPR** (`Workspace` décodeur, 0 décodage redondant ; IPR heuristique à guide unique local au `Workspace`).
+  - `linkage.hpp` : **Linkage Tree / GOMEA** (NN-Chain UPGMA $O(n^2)$ + GOM + repli élite FI).
+  - `moqd.hpp` : **MAP-Elites** (Quality-Diversity) et **MOEA/D-DE** (décomposition Tchebycheff chunk-invariante).
+  - `surrogate.hpp` : **Rank-GP Matérn-5/2** (Copula Kriging invariant monotone, prédiction `const` thread-safe), **BayesOpt** (TuRBO/DYCORS), **SA-L-SHADE** et **SA-sep-CMA-ES**.
+- **Dix applications CLI prêtes à l'emploi (`include/problems/` & `apps/`)** :
+  1. **`tsp`** (jusqu'à **15 000 villes** : dense $\le 2\,000$, grille spatiale sparse $O(N \cdot k)$ au-delà) : EAX Stage I/II (`Block2`) + GPX2 $O(n)$ (fusion heuristique bornée à 6 passes, passes fantômes degré 4 conditionnelles) + bandit 2 bras + LK prof. 7.
+  2. **`cvrp`** : `Split` Double-Double 106 bits, SREX/OX, listes $O(1)$, **SWAP\*** Top-3 + **2-opt\*** inter-routes + exploration pénalisée adaptative.
+  3. **`maxsat`** : Partial Weighted MAX-$k$SAT (WCNF `top` / 2022+) et Max-Cut, séparation stricte entre mode entier exact 64 bits (`std::overflow_error` au-delà de `INT64_MAX`) et mode flottant approché Neumaier (`*_int()` lève `std::logic_error`), PX tické, `good_list` + BMS(32).
+  4. **`qap`** : QAPLIB, mise à jour Taillard $O(1)$ généralisée (symétrique et asymétrique + diagonales non nulles), tabou robuste et Path Relinking.
+  5. **`pfsp`** : Flowshop de permutation (NEH, accélération exacte de Taillard $O(L \cdot m)$, SJOX, Iterated Greedy).
+  6. **`vrptw`** : Routage à fenêtres temporelles (monoïde associatif Time-Warp de Vidal $O(1)$, charges 64 bits, SREX, `Split` TW).
+  7. **`gcp`** : Coloration de graphes DIMACS (GPX de Galinier & Hao, TabuCol $O(1)$, canonicalisation/hachage invariant aux $K!$ permutations).
+  8. **`ranking`** : Calibration de poids BM25F/LTR sur métrique discontinue NDCG@k (6 moteurs : L-SHADE, sep-CMA-ES, BRKGA, BayesOpt, SA-L-SHADE, SA-sep-CMA-ES).
+  9. **`surrogate`** : Suite boîte noire coûteuse (`hartmann6`, `oscillator8`, `ackley10`, `rosenbrock10`, `--stdin`) comparant BO / SA-L-SHADE / SA-sep-CMA-ES / L-SHADE / sep-CMA-ES.
+  10. **`assignment`** : problème d'affectation historique (`const`-safe avec `Workspace`).
 
-Voir [docs/RAPPORT-V4.md](docs/RAPPORT-V4.md) pour la campagne complète V4, ainsi que [docs/RAPPORT-V3.md](docs/RAPPORT-V3.md), [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) et [docs/RAPPORT.md](docs/RAPPORT.md).
+Voir [docs/RAPPORT-V5-V6.md](docs/RAPPORT-V5-V6.md) et [docs/RAPPORT-V4.md](docs/RAPPORT-V4.md) pour les campagnes complètes, ainsi que [docs/RAPPORT-V3.md](docs/RAPPORT-V3.md), [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) et [docs/RAPPORT.md](docs/RAPPORT.md).
 
 ## Structure du dépôt
 
-- `include/ga/` : `core.hpp` (`Engine`, `IslandEngine`, `OperatorBandit`, `Random`, `Budget`, `View`), `real.hpp` (`LShade`, `BrkgaProblem`, SBX/PCX/LX), `linkage.hpp` (`LinkageTree` / GOMEA), `alloc_tracker.hpp`.
-- `include/problems/` : adaptateurs `tsp.hpp`, `cvrp.hpp`, `maxsat.hpp`, `qap.hpp`, `assignment.hpp`, `historical_tsp.hpp`.
-- `apps/` : exécutables CLI (`tsp.cpp`, `cvrp.cpp`, `maxsat.cpp`, `qap.cpp`, `assignment.cpp`).
+- `include/ga/` : `core.hpp` (`Engine`, `IslandEngine`, `OperatorBandit`, `Random`, `Budget`, `View`), `real.hpp` (`LShade`, `SepCmaEs`, `BrkgaProblem`, SBX/PCX/LX), `linkage.hpp` (`LinkageTree` / GOMEA), `moqd.hpp` (MAP-Elites, MOEA/D-DE), `surrogate.hpp` (Rank-GP, BayesOpt, SA-L-SHADE, SA-sep-CMA-ES), `alloc_tracker.hpp`.
+- `include/problems/` : adaptateurs `tsp.hpp`, `cvrp.hpp`, `maxsat.hpp`, `qap.hpp`, `pfsp.hpp`, `vrptw.hpp`, `gcp.hpp`, `ranking.hpp`, `assignment.hpp`, `historical_tsp.hpp`.
+- `apps/` : exécutables CLI (`tsp.cpp`, `cvrp.cpp`, `maxsat.cpp`, `qap.cpp`, `pfsp.cpp`, `vrptw.cpp`, `gcp.cpp`, `ranking.cpp`, `surrogate.cpp`, `assignment.cpp`).
 - `tests/` : tests unitaires, de propriétés, d'oracles exacts, d'audit indépendant, multi-TU et de concurrence C++ (`test.cpp`, `audit_test.cpp`, `multitu_a.cpp`, `multitu_b.cpp`), tests de mutations d'intégrité du rapport (`test_report_integrity.py`) et validation globale Python (`validate.py`).
 - `tools/export_codingame.py` : générateur de fichier autonome C++17 sans dépendance locale (< 100 Ko).
-- `codingame/` : soumissions autonomes pour *CodinGame — Travelling Salesman* (`travelling_salesman.cpp`, `travelling_salesman_v4.cpp`, `travelling_salesman_v3.cpp`, `travelling_salesman_v2.cpp`, `versions/travelling_salesman_v1.cpp`).
-- `benchmarks/` : corpus gelés (synthétiques, TSPLIB, CVRP, WCNF, QAPLIB), scripts de mesure/rapport et résultats V1 à V4.
-- `docs/` : rapports détaillés ([RAPPORT-V4.md](docs/RAPPORT-V4.md), [RAPPORT-V3.md](docs/RAPPORT-V3.md), [RAPPORT-V2.md](docs/RAPPORT-V2.md), [RAPPORT.md](docs/RAPPORT.md)).
+- `codingame/` : soumissions autonomes pour *CodinGame — Travelling Salesman* (`travelling_salesman.cpp`, `travelling_salesman_v5.cpp`, `travelling_salesman_v4.cpp`, `travelling_salesman_v3.cpp`, `travelling_salesman_v2.cpp`, `versions/travelling_salesman_v1.cpp`).
+- `benchmarks/` : corpus gelés (synthétiques, TSPLIB, CVRP, WCNF, QAPLIB, PFSP, VRPTW, GCP, Ranking), scripts de mesure/rapport et résultats V1 à V6.
+- `docs/` : rapports détaillés ([RAPPORT-V5-V6.md](docs/RAPPORT-V5-V6.md), [RAPPORT-V4.md](docs/RAPPORT-V4.md), [RAPPORT-V3.md](docs/RAPPORT-V3.md), [RAPPORT-V2.md](docs/RAPPORT-V2.md), [RAPPORT.md](docs/RAPPORT.md)).
 
 ## Compiler et utiliser
 
@@ -34,7 +42,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ctest --test-dir build --output-on-failure
 
-# Solveur TSP (1 à 3 000 villes, mono-moteur ou multi-îlots déterministe)
+# Solveur TSP (1 à 15 000 villes, mono-moteur ou multi-îlots déterministe)
 ./build/tsp < benchmarks/data/final-uniform-300.txt
 ./build/tsp --islands 3 --work 10000000 --seed 611 --json < benchmarks/data/final-uniform-300.txt
 
@@ -49,7 +57,8 @@ ctest --test-dir build --output-on-failure
 
 ## Réutiliser le cœur
 
-Un problème minimal expose `size()`, `initialize(genome, rng, ordinal)`, `evaluate(genome_const)` et soit `recombine(a, b, enfant, rng, budget)` soit le couple `crossover(...)` + `mutate(...)`. Pour une réentrance complète multi-thread sans état caché, définir `struct Workspace` et `Workspace make_workspace() const` avec des crochets `const` : `ga::Engine` alloue un `Workspace` privé une seule fois à la construction et le passe automatiquement à tous les crochets `const` détectés par SFINAE (`initialize`, `evaluate`, `recombine` [optionnellement scoré, utilisable seul sans `crossover`/`mutate`] / `crossover` / `mutate`, `improve` [optionnellement booléen], `distance`, `hash`, `valid`, `on_polished`). Note : l'exigence `const` protège contre l'état partagé ordinaire mais ne garantit pas la réentrance d'un `Problem` utilisateur qui muterait des membres `mutable` ou un état global sans synchronisation. Pour le comptage global des allocations dans un exécutable multi-TU, définir `#define GA_ALLOC_TRACKER_IMPLEMENTATION` avant `#include "ga/alloc_tracker.hpp"` dans exactement une unité de traduction (désactivé automatiquement sous ThreadSanitizer).
+Un problème minimal expose `size()`, `initialize(genome, rng, ordinal)`, `evaluate(genome_const)` et soit `recombine(a, b, enfant, rng, budget)` soit le couple `crossover(...)` + `mutate(...)`. Pour une réentrance complète multi-thread sans état caché, définir `struct Workspace` et `Workspace make_workspace() const` avec des crochets `const` : `ga::Engine` alloue un `Workspace` privé une seule fois à la construction et le passe automatiquement à tous les crochets `const` détectés par SFINAE (`initialize`, `evaluate`, `recombine` [optionnellement scoré, utilisable seul sans `crossover`/`mutate`] / `crossover` / `mutate`, `improve` [optionnellement booléen], `distance`, `hash`, `valid`, `on_polished`). Note : l'exigence `const` protège contre l'état partagé ordinaire mais ne garantit pas la réentrance d'un `Problem` utilisateur qui muterait des membres `mutable` ou un état global sans synchronisation. Pour le comptage global des allocations dans un exécutable multi-TU, définir `#define GA_ALLOC_TRACKER_IMPLEMENTATION` avant `#include "ga/alloc_tracker.hpp"` dans exactement une unité de traduction (surcharges globales désactivées automatiquement sous ThreadSanitizer ; les preuves « 0 allocation » proviennent des builds Release et ASan+UBSan).
+
 
 ### Migration V3 → V4
 
@@ -78,7 +87,7 @@ python3 tools/export_codingame.py
 c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o travelling-salesman
 ```
 
-L'export V4 ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome sous la limite CodinGame de 100 Ko (98 692 octets).
+L'export autonome ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v5.cpp](codingame/travelling_salesman_v5.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome sous la limite CodinGame de 100 Ko (99 357 octets). La copie figée V4 [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp) reste à 98 692 octets.
 
 ## Contrôles mémoire et validation globale
 

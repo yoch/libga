@@ -1,0 +1,26 @@
+{
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "compiler": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+  "tsp_sha256": "be5ee9bf9b9094b39ef2d1f308063716dc122e274b4bd805525b0188e258812c",
+  "standalone_sha256": "2bb2cd4b92452cb2796bd9031c81b441d5ff91ee49af84ae27caf747ba1aad19",
+  "headers_digest": "b2c8579f85a15625c299a186c66f764036e31dcae690c1a0e47a7fa623093e73",
+  "headers_sha256": {
+    "include/ga/alloc_tracker.hpp": "36316a9b6e3027995f03db84c1927894d2e0f0d4cf4ef166c51c64f548ec36bb",
+    "include/ga/core.hpp": "36abc4ec24ea42dd07004b27e5a498e43beaba9d53227de25ef1f996b6384886",
+    "include/ga/linkage.hpp": "2ae59f06d3d706da3d56431db68e0ba4e324a14c0cf164694b73a89b28070536",
+    "include/ga/moqd.hpp": "57271c984ec4e8da8fdadad9428b08cd23ddda66f5d1b4c17e1eaebe04756976",
+    "include/ga/real.hpp": "3eee460f5b99249ab2a92dc53e1b7313e0a80df1e3db241014346fcb9ec27119",
+    "include/ga/surrogate.hpp": "811060dc418b2208427792c3bf7697197c78dd84b2d873f02111a2ce00a0952a",
+    "include/problems/assignment.hpp": "312a58e6b207b7c9ca10a910d3beed3709f18ea55eca737d211434e708ab7023",
+    "include/problems/cvrp.hpp": "c26acdad1750e23a9bb1ceb0f448ebc74b7ef54212454f6348a6c068b4d16d7f",
+    "include/problems/gcp.hpp": "34a7641b17341b4ac89d67bee5ceafa25508bc25cab44fbf7caa74b42c2f58e8",
+    "include/problems/historical_tsp.hpp": "510fe1987690f6ad4001e12f62db45118127d78cfb11ba64e0c555d9561826a2",
+    "include/problems/maxsat.hpp": "a048c5f05ad80e78ae10e04847a2da3389898bd61d35287c99e6cb12ad9088b9",
+    "include/problems/pfsp.hpp": "24320584ad10db1f300fe7b794d67f979c4ab607bbda55350bc3b181b97397ed",
+    "include/problems/qap.hpp": "fb75e45bf19822aff304df65d2fae668539317703272c4d5469cf7a0a4d99b2d",
+    "include/problems/ranking.hpp": "e77210ea4b5b674461002ed64c8c1cc08ae79bb07c432fe8b9a3fb5cc979ad94",
+    "include/problems/tsp.hpp": "4cb048c1a5e5c3813f0ea3cd29872b966861ef6fa0d809304e4013c8c2cade4b",
+    "include/problems/vrptw.hpp": "1b830357d7cb0d5a7a6aa41f1ff6590dac602f510d74c442f17669ce025ba13e"
+  }
+}

@@ -93,10 +93,10 @@ jobs:
         run: |
           python3 tools/export_codingame.py --output build/travelling_salesman.cpp
           cmp -s build/travelling_salesman.cpp codingame/travelling_salesman.cpp
-          cmp -s codingame/travelling_salesman.cpp codingame/travelling_salesman_v4.cpp
+          cmp -s codingame/travelling_salesman.cpp codingame/travelling_salesman_v5.cpp
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o build/standalone_tsp
           python3 tests/validate.py --build build --standalone build/standalone_tsp --output build/validation.json
-          python3 benchmarks/v4/report.py --check > /dev/null
-          python3 -O benchmarks/v4/report.py --check > /dev/null
+          python3 benchmarks/v6/report.py --check > /dev/null
+          python3 -O benchmarks/v6/report.py --check > /dev/null
           python3 tests/test_report_integrity.py
           python3 -O tests/test_report_integrity.py

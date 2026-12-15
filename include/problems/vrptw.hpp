@@ -598,8 +598,8 @@ public:
                 const Segment* pref_u = ws.all_pref.data() + ws.r_seg_off[ru];
                 const Segment* suff_u = ws.all_suff.data() + ws.r_seg_off[ru];
                 const double old_cu = route_penalized_cost(ws.r_seg[ru]);
-                const Segment ru_without_u = concat(pref_u[pu], suff_u[pu + 1]);
-                const double new_cu_rem = route_penalized_cost(ru_without_u);
+                const double new_cu_rem = (ws.r_len[ru] <= 1) ? 0.0
+                    : route_penalized_cost(concat(pref_u[pu], suff_u[pu + 1]));
 
                 const Neighbor* nbs = near_.data() + std::size_t(u) * k_;
                 bool moved = false;

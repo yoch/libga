@@ -51,7 +51,7 @@ private:
 
     static int validate_dims(int n, int m, std::size_t sz, PfspConfig const& cfg) {
         if (n < 1 || n > 2000 || m < 1 || m > 500 || sz != std::size_t(n) * m ||
-            !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
+            cfg.ig_destruction < 0 || !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
             throw std::invalid_argument("invalid PFSP dimensions or configuration");
         return n;
     }
@@ -251,19 +251,19 @@ public:
         if (config_.ig_destruction > 0 && (std::equal(out.begin(), out.end(), a.begin()) || rng.unit() < config_.mutation)) {
             const int d = std::min(n_ - 1, std::max(1, config_.ig_destruction));
             const std::uint32_t st = next_stamp(ws);
-            int n_rem = 0;
-            while (n_rem < d) {
-                const int job = out[rng.index(n_)];
-                if (ws.seen[job] != st) {
-                    ws.seen[job] = st;
-                    ws.removed[n_rem++] = job;
-                }
+            std::iota(ws.order.begin(), ws.order.end(), 0);
+            for (int r = 0; r < d; ++r) {
+                const int pick = r + int(rng.index(std::size_t(n_ - r)));
+                std::swap(ws.order[r], ws.order[pick]);
+                const int job = out[ws.order[r]];
+                ws.seen[job] = st;
+                ws.removed[r] = job;
             }
             int len = 0;
             for (int i = 0; i < n_; ++i) if (ws.seen[out[i]] != st) ws.seq[len++] = out[i];
-            for (int r = 0; r < n_rem; ++r) {
+            for (int r = 0; r < d; ++r) {
                 if (!budget.tick()) {
-                    for (int rem_i = r; rem_i < n_rem; ++rem_i) ws.seq[len++] = ws.removed[rem_i];
+                    for (int rem_i = r; rem_i < d; ++rem_i) ws.seq[len++] = ws.removed[rem_i];
                     break;
                 }
                 taillard_best_insert(ws.seq.data(), len++, ws.removed[r], ws);

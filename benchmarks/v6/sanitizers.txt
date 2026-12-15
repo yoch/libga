@@ -1,0 +1,78 @@
+headers_digest: b2c8579f85a15625c299a186c66f764036e31dcae690c1a0e47a7fa623093e73
+tsp_sha256: be5ee9bf9b9094b39ef2d1f308063716dc122e274b4bd805525b0188e258812c
+=== ASAN+UBSAN (GA_SANITIZE=ON) ===
+UpdateCTestConfiguration  from :/private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-san/DartConfiguration.tcl
+Test project /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-san
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 1
+    Start 1: correctness
+
+1: Test command: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-san/ga_tests
+1: Working Directory: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-san
+1: Test timeout computed to be: 10000000
+1: All V6 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.
+1/3 Test #1: correctness ......................   Passed    5.89 sec
+test 2
+    Start 2: audit
+
+2: Test command: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-san/ga_audit_tests
+2: Working Directory: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-san
+2: Test timeout computed to be: 10000000
+2: All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6).
+2/3 Test #2: audit ............................   Passed    0.59 sec
+test 3
+    Start 3: multitu
+
+3: Test command: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-san/ga_multitu_tests
+3: Working Directory: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-san
+3: Test timeout computed to be: 10000000
+3: All multi-TU & alloc_tracker tests passed.
+3/3 Test #3: multitu ..........................   Passed    0.22 sec
+
+100% tests passed out of 3
+
+Total Test time (real) =   6.70 sec
+
+=== TSAN (-fsanitize=thread) ===
+UpdateCTestConfiguration  from :/private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-tsan/DartConfiguration.tcl
+Test project /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-tsan
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 1
+    Start 1: correctness
+
+1: Test command: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-tsan/ga_tests
+1: Working Directory: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-tsan
+1: Test timeout computed to be: 10000000
+1: All V6 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.
+1/3 Test #1: correctness ......................   Passed   47.64 sec
+test 2
+    Start 2: audit
+
+2: Test command: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-tsan/ga_audit_tests
+2: Working Directory: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-tsan
+2: Test timeout computed to be: 10000000
+2: All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6).
+2/3 Test #2: audit ............................   Passed    1.62 sec
+test 3
+    Start 3: multitu
+
+3: Test command: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-tsan/ga_multitu_tests
+3: Working Directory: /private/var/folders/9z/9rtfml_1247c_73j418crm200000gn/T/opencode/build-v56-rebase-tsan
+3: Test timeout computed to be: 10000000
+3: All multi-TU & alloc_tracker tests passed.
+3/3 Test #3: multitu ..........................   Passed    0.24 sec
+
+100% tests passed out of 3
+
+Total Test time (real) =  49.50 sec
+

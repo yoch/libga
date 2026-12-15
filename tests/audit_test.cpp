@@ -2229,6 +2229,10 @@ static int audit_final() {
         CHECK(threw_dim && threw_pop);
     }
 
+    return 0;
+}
+
+// ============================================================================
 // SECTION 10: V5 + V6 AUDIT & ORACLES (SepCmaEs, MO/QD, Sparse TSP, PFSP, VRPTW, GCP, Ranking, Surrogate)
 // ============================================================================
 static int audit_v5_v6() {
@@ -2445,6 +2449,343 @@ static int audit_v5_v6() {
     return 0;
 }
 
+// ============================================================================
+// SECTION 11: V5 + V6 DEEP AUDIT (CHUNK-INVARIANCE, DURABILITY & EXACT ORACLES)
+// ============================================================================
+static int audit_v5_v6_deep() {
+    ga::Random rng(202611);
+
+    // 1. SepCmaEs: bit-for-bit chunk invariance across 1x160, 16x10, 160x1 + has_best() + zero allocs
+    {
+        struct Ellipsoid4 {
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return -4.0; }
+            double upper(std::size_t) const noexcept { return 4.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 0.0, w = 1.0;
+                for (double v : x) { s += w * (v - 0.3) * (v - 0.3); w *= 10.0; }
+                return s;
+            }
+        } el;
+        ga::real::SepCmaEs<Ellipsoid4> c_full(el, 31), c_10(el, 31), c_1(el, 31);
+        CHECK(!c_full.has_best());
+        const auto a0 = ga::alloc::current();
+        ga::Budget bf(160); c_full.run(bf);
+        for (int i = 0; i < 16; ++i) { ga::Budget b(10); c_10.run(b); }
+        for (int i = 0; i < 160; ++i) { ga::Budget b(1); c_1.run(b); }
+        CHECK(ga::alloc::current() == a0);
+        CHECK(c_full.has_best() && c_1.has_best() && c_1.generations() >= 15);
+        CHECK(c_full.evaluations == 160 && c_10.evaluations == 160 && c_1.evaluations == 160);
+        CHECK(c_full.best_score() == c_10.best_score() && c_full.best_score() == c_1.best_score());
+        CHECK(std::equal(c_full.best().begin(), c_full.best().end(), c_1.best().begin()));
+    }
+
+    // 2. SurrogateLShade, SurrogateSepCmaEs & RankGpModel: bit-for-bit chunk invariance + 1e160 standardized safety
+    {
+        struct Quad3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -3.0; }
+            double upper(std::size_t) const noexcept { return 3.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                return (x[0] - 0.4) * (x[0] - 0.4) + 2.0 * (x[1] + 0.2) * (x[1] + 0.2) + 0.5 * x[2] * x[2];
+            }
+        } q3;
+
+        ga::surrogate::SurrogateLShadeConfig slc;
+        slc.base.init_pop = 14; slc.base.min_pop = 4; slc.base.lpsr_evaluations = 90;
+        ga::surrogate::SurrogateLShade<Quad3> sl_full(q3, 51, slc), sl_10(q3, 51, slc), sl_3(q3, 51, slc);
+        CHECK(!sl_full.has_best());
+        const auto a0 = ga::alloc::current();
+        ga::Budget bf(90); sl_full.run(bf);
+        for (int i = 0; i < 9; ++i) { ga::Budget b(10); sl_10.run(b); }
+        for (int i = 0; i < 30; ++i) { ga::Budget b(3); sl_3.run(b); }
+        CHECK(ga::alloc::current() == a0);
+        CHECK(sl_full.has_best() && sl_full.evaluations == 90 && sl_3.evaluations == 90);
+        CHECK(sl_full.best_score() == sl_10.best_score() && sl_full.best_score() == sl_3.best_score());
+        CHECK(sl_full.population_size() == sl_3.population_size());
+        CHECK(sl_full.surrogate_queries == sl_3.surrogate_queries);
+        CHECK(std::equal(sl_full.best().begin(), sl_full.best().end(), sl_3.best().begin()));
+
+        // Without lpsr_evaluations: mid-gen stop must NOT collapse population_size to 4
+        ga::surrogate::SurrogateLShadeConfig sl_auto; sl_auto.base.init_pop = 14; sl_auto.base.min_pop = 4;
+        ga::surrogate::SurrogateLShade<Quad3> sl_r(q3, 52, sl_auto);
+        ga::Budget bs(18); sl_r.run(bs);
+        CHECK(sl_r.has_best() && sl_r.population_size() == 14);
+
+        // SurrogateSepCmaEs chunk invariance (1x72 vs 12x6 vs 24x3)
+        ga::surrogate::SurrogateSepCmaEs<Quad3> sc_full(q3, 61), sc_6(q3, 61), sc_3(q3, 61);
+        CHECK(!sc_full.has_best());
+        const auto a1 = ga::alloc::current();
+        ga::Budget bcf(72); sc_full.run(bcf);
+        for (int i = 0; i < 12; ++i) { ga::Budget b(6); sc_6.run(b); }
+        for (int i = 0; i < 24; ++i) { ga::Budget b(3); sc_3.run(b); }
+        CHECK(ga::alloc::current() == a1);
+        CHECK(sc_full.has_best() && sc_3.generations() >= 8);
+        CHECK(sc_full.best_score() == sc_6.best_score() && sc_full.best_score() == sc_3.best_score());
+        CHECK(sc_full.surrogate_queries == sc_3.surrogate_queries);
+        CHECK(std::equal(sc_full.best().begin(), sc_full.best().end(), sc_3.best().begin()));
+
+        // RankGpModel standardized mode on 1e160 scale targets must stay finite (no var overflow)
+        ga::surrogate::SurrogateConfig st_cfg;
+        st_cfg.transform = ga::surrogate::TargetTransform::standardized;
+        ga::surrogate::RankGpModel gp_std(3, st_cfg);
+        gp_std.reset(q3);
+        for (int i = 0; i < 12; ++i) {
+            double pt[3] = {-2.0 + 4.0 * rng.unit(), -2.0 + 4.0 * rng.unit(), -2.0 + 4.0 * rng.unit()};
+            gp_std.add_sample({pt, 3}, (1.0 + q3.evaluate({pt, 3})) * 1e160);
+        }
+        CHECK(gp_std.fit());
+        double mu = 0.0, sd = 0.0, xq[3] = {0.1, 0.2, -0.1};
+        gp_std.predict({xq, 3}, mu, sd);
+        CHECK(std::isfinite(mu) && std::isfinite(sd) && sd >= 0.0 && sd <= 1.0 + 1e-12);
+    }
+
+    // 3. MapElites & MoeaD: chunk invariance, has_best(), NaN durability
+    {
+        struct QdProb {
+            using Gene = double;
+            std::size_t size() const noexcept { return 2; }
+            std::size_t descriptor_dim() const noexcept { return 2; }
+            void initialize(ga::View<double> x, ga::Random& r, std::size_t) const { x[0] = r.unit(); x[1] = r.unit(); }
+            double evaluate(ga::View<const double> x, ga::View<double> d) const noexcept {
+                d[0] = x[0]; d[1] = x[1];
+                return (x[0] - 0.5) * (x[0] - 0.5) + (x[1] - 0.5) * (x[1] - 0.5);
+            }
+            void crossover(ga::View<const double> a, ga::View<const double> b, ga::View<double> o, ga::Random& r, ga::Budget&) const {
+                ga::real::sbx_crossover(a, b, o, 0.0, 1.0, 10.0, r);
+            }
+            void mutate(ga::View<double> x, ga::Random& r) const { ga::real::polynomial_mutation(x, 0.0, 1.0, 0.5, 10.0, r); }
+        } qdp;
+        ga::MapElites<QdProb> me(qdp, 13, 5, 10);
+        CHECK(!me.has_best());
+        const auto a0 = ga::alloc::current();
+        ga::Budget bme(120); me.run(bme);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(me.has_best() && me.filled_cells() >= 5 && me.coverage() > 0.15 && me.best_score() < 0.1);
+
+        struct BiObjDur {
+            using Gene = double;
+            int fail_at = -1;
+            mutable int calls = 0;
+            std::size_t size() const noexcept { return 3; }
+            std::size_t num_objectives() const noexcept { return 2; }
+            void initialize(ga::View<double> x, ga::Random& r, std::size_t) const { for (double& v : x) v = r.unit(); }
+            void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+                if (++calls == fail_at) { f[0] = 0.5; f[1] = std::numeric_limits<double>::quiet_NaN(); return; }
+                f[0] = x[0]; f[1] = 1.0 - x[0] + x[1] * x[1] + x[2] * x[2];
+            }
+            void crossover(ga::View<const double> a, ga::View<const double> b, ga::View<double> o, ga::Random& r, ga::Budget&) const {
+                ga::real::sbx_crossover(a, b, o, 0.0, 1.0, 15.0, r);
+            }
+            void mutate(ga::View<double> x, ga::Random& r) const { ga::real::polynomial_mutation(x, 0.0, 1.0, 0.3, 15.0, r); }
+        };
+        BiObjDur b1, b2;
+        ga::MoeadConfig mc; mc.subproblems = 10; mc.neighborhood = 4;
+        ga::MoeaD<BiObjDur> m_full(b1, 91, mc), m_chunk(b2, 91, mc);
+        ga::Budget mbf(120); m_full.run(mbf);
+        for (int i = 0; i < 40; ++i) { ga::Budget mb(3); m_chunk.run(mb); }
+        CHECK(m_full.population_size() == 10 && m_chunk.population_size() == 10);
+        CHECK(m_full.ideal_point()[0] == m_chunk.ideal_point()[0] && m_full.ideal_point()[1] == m_chunk.ideal_point()[1]);
+        for (std::size_t i = 0; i < 10; ++i) {
+            CHECK(std::equal(m_full.member(i).begin(), m_full.member(i).end(), m_chunk.member(i).begin()));
+            CHECK(m_full.member_objectives(i)[0] == m_chunk.member_objectives(i)[0]);
+            CHECK(m_full.member_objectives(i)[1] == m_chunk.member_objectives(i)[1]);
+        }
+
+        // NaN durability during MoeaD initialization: population_size must NOT increment on thrown NaN
+        BiObjDur b_nan; b_nan.fail_at = 3;
+        ga::MoeaD<BiObjDur> m_nan(b_nan, 92, mc);
+        bool caught_nan = false;
+        try { ga::Budget bm(20); m_nan.run(bm); } catch (std::domain_error const&) { caught_nan = true; }
+        CHECK(caught_nan && m_nan.population_size() == 2 && std::isfinite(m_nan.ideal_point()[0]) && std::isfinite(m_nan.ideal_point()[1]));
+    }
+
+    // 4. Sparse TSP (n = 2005 > DENSE_LIMIT): uniform+clustered integer exact k-NN oracle + zero-alloc improve/recombine
+    {
+        const int n = 2005;
+        std::vector<problems::Point> pts(n);
+        for (int i = 0; i < n; ++i) {
+            if (i < 1000) pts[i] = {rng.unit() * 5000.0, rng.unit() * 5000.0};
+            else pts[i] = {1000.0 * double(i % 5) + rng.normal() * 40.0, 1000.0 * double((i / 5) % 5) + rng.normal() * 40.0};
+        }
+        problems::TspConfig cfg; cfg.neighbours = 10;
+        const problems::Tsp stsp(pts, true, cfg);
+        CHECK(stsp.is_sparse());
+        std::vector<int> cand(n);
+        for (int u : {0, 123, 777, 1000, 1500, 2004}) {
+            std::iota(cand.begin(), cand.end(), 0);
+            std::partial_sort(cand.begin(), cand.begin() + 11, cand.end(), [&](int a, int b) {
+                if (a == u || b == u) return a == u && b != u;
+                const double da = stsp.distance_at(u, a), db = stsp.distance_at(u, b);
+                return da == db ? a < b : da < db;
+            });
+            for (int q = 0; q < 10; ++q) CHECK(stsp.neighbour_city(u, q) == cand[q + 1]);
+        }
+        auto ws = stsp.make_workspace();
+        std::vector<int> a(n), b(n), out(n);
+        const auto a0 = ga::alloc::current();
+        stsp.initialize({a.data(), std::size_t(n)}, ws, rng, 0);
+        stsp.initialize({b.data(), std::size_t(n)}, ws, rng, 1);
+        ga::Budget bg(5000);
+        stsp.recombine({a.data(), std::size_t(n)}, {b.data(), std::size_t(n)}, {out.data(), std::size_t(n)}, ws, rng, bg);
+        double c = stsp.evaluate({out.data(), std::size_t(n)});
+        ga::Budget bg2(8000);
+        stsp.improve({out.data(), std::size_t(n)}, c, ws, rng, bg2);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(stsp.valid({out.data(), std::size_t(n)}, ws) && std::abs(c - stsp.evaluate({out.data(), std::size_t(n)})) < 1e-6);
+    }
+
+    // 5. PFSP: exhaustive Taillard O(L*m) insertion oracle vs brute-force makespan + config validation + zero allocs
+    {
+        bool threw_ig = false;
+        try { problems::PfspConfig bad; bad.ig_destruction = -1; problems::Pfsp p(3, 2, {1,2,3,4,5,6}, bad); }
+        catch (std::invalid_argument const&) { threw_ig = true; }
+        CHECK(threw_ig);
+
+        for (int trial = 0; trial < 40; ++trial) {
+            const int n = 4 + int(rng.index(10));
+            const int m = 2 + int(rng.index(6));
+            std::vector<int> proc(std::size_t(n) * m);
+            for (int& v : proc) v = int(rng.index(100));
+            problems::Pfsp pfsp(n, m, proc);
+            auto ws = pfsp.make_workspace();
+            std::vector<int> perm(n); std::iota(perm.begin(), perm.end(), 0); rng.shuffle(perm.data(), n);
+            const int L = 1 + int(rng.index(n - 1));
+            const int u = perm[L];
+            // Brute-force best makespan over all L+1 insertion positions
+            int bf_best = std::numeric_limits<int>::max();
+            for (int pos = 0; pos <= L; ++pos) {
+                std::vector<int> cand(perm.begin(), perm.begin() + L);
+                cand.insert(cand.begin() + pos, u);
+                bf_best = std::min(bf_best, pfsp.makespan(cand.data(), L + 1, ws));
+            }
+            std::vector<int> seq(L + 1, 0);
+            std::copy(perm.begin(), perm.begin() + L, seq.begin());
+            const auto a0 = ga::alloc::current();
+            const int fast_best = pfsp.insert_best_position({seq.data(), std::size_t(L + 1)}, L, u, ws);
+            CHECK(ga::alloc::current() == a0);
+            CHECK(fast_best == bf_best);
+            CHECK(pfsp.makespan(seq.data(), L + 1, ws) == bf_best);
+        }
+        // Large ig_destruction = n - 1 runs cleanly via O(d) Fisher-Yates with zero allocs
+        std::vector<int> proc(10 * 4, 5);
+        problems::PfspConfig igcfg; igcfg.ig_destruction = 9;
+        problems::Pfsp pf(10, 4, proc, igcfg);
+        ga::Engine<problems::Pfsp> pe(pf, 7);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bp(2000); pe.run(bp);
+        CHECK(ga::alloc::current() == a0 && pf.valid(pe.best()));
+    }
+
+    // 6. VRPTW: arbitrary monoid parenthesization associativity + emptied single-customer route + zero allocs
+    {
+        problems::VrptwNode dep{10.0, 10.0, 0, 5.0, 400.0, 6.0};
+        std::vector<problems::VrptwNode> cust(10);
+        for (int i = 0; i < 10; ++i) {
+            const double rd = 15.0 + rng.unit() * 100.0;
+            cust[i] = {rng.unit() * 30.0, rng.unit() * 30.0, 2 + int(rng.index(5)), rd, rd + 30.0 + rng.unit() * 50.0, 3.0};
+        }
+        problems::Vrptw vrp(dep, cust, 25, false);
+        const auto ds = vrp.singleton(0), de = vrp.depot_end();
+        std::vector<int> ids(10); std::iota(ids.begin(), ids.end(), 1);
+        for (int t = 0; t < 40; ++t) {
+            rng.shuffle(ids.data(), 10);
+            const int len = 2 + int(rng.index(7));
+            const int mid = 1 + int(rng.index(len - 1));
+            // Left fold
+            auto left = ds;
+            for (int i = 0; i < len; ++i) left = vrp.concat(left, vrp.singleton(ids[i]));
+            left = vrp.concat(left, de);
+            // Binary split: (ds + [0..mid-1]) + ([mid..len-1] + de)
+            auto p1 = ds;
+            for (int i = 0; i < mid; ++i) p1 = vrp.concat(p1, vrp.singleton(ids[i]));
+            auto p2 = de;
+            for (int i = len - 1; i >= mid; --i) p2 = vrp.concat(vrp.singleton(ids[i]), p2);
+            const auto split_seg = vrp.concat(p1, p2);
+            const auto exact = vrp.simulate_route_exact(ids.data(), len);
+            CHECK(split_seg.load == exact.load);
+            CHECK(std::abs(split_seg.dist - exact.dist) < 1e-8 && std::abs(split_seg.tw - exact.tw) < 1e-8);
+            CHECK(std::abs(left.dist - split_seg.dist) < 1e-8 && std::abs(left.tw - split_seg.tw) < 1e-8);
+        }
+        ga::Engine<problems::Vrptw> ve(vrp, 33);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bv(3000); ve.run(bv);
+        CHECK(ga::alloc::current() == a0 && vrp.valid(ve.best()));
+    }
+
+    // 7. GCP: K!-permutation symmetry invariance of hash() & same() + exact evaluate consistency + zero allocs
+    {
+        const int n = 18, k = 4;
+        std::vector<std::pair<int, int>> edges;
+        for (int i = 0; i < n; ++i)
+            for (int j = i + 1; j < n; ++j)
+                if (rng.unit() < 0.28) edges.emplace_back(i, j);
+        problems::Gcp gcp(n, k, edges);
+        auto ws = gcp.make_workspace();
+        std::vector<int> col(n);
+        for (int i = 0; i < n; ++i) col[i] = int(rng.index(k));
+        const auto h0 = gcp.hash({col.data(), std::size_t(n)}, ws);
+        std::vector<int> perm(k); std::iota(perm.begin(), perm.end(), 0);
+        for (int t = 0; t < 24; ++t) {
+            rng.shuffle(perm.data(), k);
+            std::vector<int> rel(n);
+            for (int i = 0; i < n; ++i) rel[i] = perm[col[i]];
+            CHECK(gcp.hash({rel.data(), std::size_t(n)}, ws) == h0);
+            CHECK(gcp.same({col.data(), std::size_t(n)}, {rel.data(), std::size_t(n)}, ws));
+        }
+        ga::Engine<problems::Gcp> ge(gcp, 41);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bg(2000); ge.run(bg);
+        CHECK(ga::alloc::current() == a0 && gcp.valid(ge.best()));
+        CHECK(ge.best_score() == gcp.evaluate(ge.best()));
+    }
+
+    // 8. RankingCalibration: independent brute-force NDCG@k oracle (ties, zero-rel query, top_k > docs) + BRKGA zero allocs
+    {
+        std::vector<problems::RankingQuery> qs = {
+            {5, {3, 0, 2, 1, 0}, {1.0, 0.0,  0.5, 1.0,  0.8, 0.2,  0.8, 0.2,  -1.0, 2.0}},
+            {3, {0, 0, 0},       {1.0, 1.0,  2.0, 0.0,  0.0, 3.0}}, // Zero-relevance query -> skipped!
+            {2, {2, 1},          {0.9, -0.5, 0.3, 0.7}},            // top_k (4) > num_docs (2), linearly consistent!
+        };
+        const problems::RankingCalibration rk(2, qs, 4, -2.0, 5.0);
+        auto oracle_ndcg = [&](double w0, double w1) -> double {
+            double total = 0.0; int vq = 0;
+            for (auto const& q : qs) {
+                std::vector<int> id_rel = q.relevance;
+                std::sort(id_rel.begin(), id_rel.end(), std::greater<int>());
+                const int lim = std::min(q.num_docs, 4);
+                double idcg = 0.0;
+                for (int r = 0; r < lim; ++r) idcg += double((1 << id_rel[r]) - 1) / std::log2(double(r + 2));
+                if (idcg <= 0.0) continue;
+                ++vq;
+                std::vector<int> ord(q.num_docs); std::iota(ord.begin(), ord.end(), 0);
+                std::vector<double> sc(q.num_docs);
+                for (int d = 0; d < q.num_docs; ++d) sc[d] = w0 * q.features[2 * d] + w1 * q.features[2 * d + 1];
+                std::sort(ord.begin(), ord.end(), [&](int a, int b) { return sc[a] == sc[b] ? a < b : sc[a] > sc[b]; });
+                double dcg = 0.0;
+                for (int r = 0; r < lim; ++r) dcg += double((1 << q.relevance[ord[r]]) - 1) / std::log2(double(r + 2));
+                total += dcg / idcg;
+            }
+            return vq ? (total / double(vq)) : 1.0;
+        };
+        auto sc = rk.make_scratch();
+        for (int t = 0; t < 20; ++t) {
+            double w[2] = {-2.0 + 7.0 * rng.unit(), -2.0 + 7.0 * rng.unit()};
+            if (t == 0) { w[0] = 0.0; w[1] = 0.0; } // Exact tie across all docs!
+            CHECK(std::abs(rk.evaluate_ndcg({w, 2}, sc) - oracle_ndcg(w[0], w[1])) < 1e-12);
+        }
+        ga::real::BrkgaProblem<problems::RankingCalibration, ga::Objective::maximize> brk(rk);
+        ga::Config bc; bc.population = 8; bc.diversity = false;
+        ga::Engine<ga::real::BrkgaProblem<problems::RankingCalibration, ga::Objective::maximize>, ga::Objective::maximize> eng(brk, 5, bc);
+        const auto a0 = ga::alloc::current();
+        ga::Budget brb(120); eng.run(brb);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(eng.best_score() > 0.99);
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -2457,6 +2798,7 @@ int main() {
     if (audit_r2_untouched() != 0) return 1;
     if (audit_final() != 0) return 1;
     if (audit_v5_v6() != 0) return 1;
+    if (audit_v5_v6_deep() != 0) return 1;
     std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6).\n";
     return 0;
 }

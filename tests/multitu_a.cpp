@@ -2,11 +2,17 @@
 #include "ga/alloc_tracker.hpp"
 #include "ga/core.hpp"
 #include "ga/linkage.hpp"
+#include "ga/moqd.hpp"
 #include "ga/real.hpp"
+#include "ga/surrogate.hpp"
 #include "problems/cvrp.hpp"
+#include "problems/gcp.hpp"
 #include "problems/maxsat.hpp"
+#include "problems/pfsp.hpp"
 #include "problems/qap.hpp"
+#include "problems/ranking.hpp"
 #include "problems/tsp.hpp"
+#include "problems/vrptw.hpp"
 #include <atomic>
 #include <iostream>
 #include <new>

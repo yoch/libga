@@ -219,16 +219,27 @@ public:
                 r = r_end;
             }
         } else {
-            double mean = 0.0;
-            for (std::size_t i = 0; i < m_; ++i) mean += y_oriented_[i];
-            mean /= double(m_);
-            double var = 0.0;
-            for (std::size_t i = 0; i < m_; ++i) {
-                const double df = y_oriented_[i] - mean;
-                var += df * df;
+            // Overflow-safe z-score standardization (rescale by max_abs_diff so df*df never overflows at 1e160+)
+            const double y_lo = y_oriented_[order_[0]];
+            const double y_hi = y_oriented_[order_[m_ - 1]];
+            const double span = y_hi - y_lo;
+            if (!std::isfinite(span) || span <= 0.0) {
+                std::fill(y_warped_.begin(), y_warped_.begin() + m_, 0.0);
+            } else {
+                const double inv_span = 1.0 / span;
+                double mean_u = 0.0;
+                for (std::size_t i = 0; i < m_; ++i) mean_u += (y_oriented_[i] - y_lo) * inv_span;
+                mean_u /= double(m_);
+                double var_u = 0.0;
+                for (std::size_t i = 0; i < m_; ++i) {
+                    const double df = (y_oriented_[i] - y_lo) * inv_span - mean_u;
+                    var_u += df * df;
+                }
+                const double sd_u = std::max(1e-12, std::sqrt(var_u / double(m_)));
+                for (std::size_t i = 0; i < m_; ++i) {
+                    y_warped_[i] = ((y_oriented_[i] - y_lo) * inv_span - mean_u) / sd_u;
+                }
             }
-            const double sd = std::max(1e-12, std::sqrt(var / double(m_)));
-            for (std::size_t i = 0; i < m_; ++i) y_warped_[i] = (y_oriented_[i] - mean) / sd;
         }
 
         y_min_warped_ = y_warped_[order_[0]];
@@ -362,6 +373,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     double tr_radius_ = 0.35;
     std::size_t succ_streak_ = 0, fail_streak_ = 0;
     bool lhs_built_ = false;
+    bool has_best_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -423,9 +435,10 @@ public:
             ++evaluations;
             ++init_done_;
             gp_.add_sample(xi, orient(sc));
-            if (better(sc, best_score_)) {
+            if (!has_best_ || better(sc, best_score_)) {
                 best_score_ = sc;
                 copy(xi, {best_.data(), n_});
+                has_best_ = true;
             }
         }
 
@@ -479,9 +492,10 @@ public:
             ++evaluations;
             gp_.add_sample({win_cand_.data(), n_}, orient(sc));
 
-            if (better(sc, best_score_)) {
+            if (!has_best_ || better(sc, best_score_)) {
                 best_score_ = sc;
                 copy(View<const double>{win_cand_.data(), n_}, View<double>{best_.data(), n_});
+                has_best_ = true;
                 ++succ_streak_;
                 fail_streak_ = 0;
                 if (succ_streak_ >= 3) {
@@ -500,6 +514,7 @@ public:
         }
     }
 
+    bool has_best() const noexcept { return has_best_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
 };
@@ -514,13 +529,15 @@ struct SurrogateLShadeConfig {
 
 // Surrogate-Assisted L-SHADE (SA-L-SHADE): generates K current-to-pbest/1/bin trials per slot, selects the single
 // best trial via Rank-Warped Matérn-5/2 GP LCB, and runs only 1 real problem.evaluate() per slot.
-// Zero allocations in run(); overflow-safe Lehmer mean + terminal -1 CR latch + random-delete LPSR archive; resumable.
+// Zero allocations in run(); chunk-invariant resumable generation cursor & LPSR; overflow-safe Lehmer mean.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class SurrogateLShade {
     ContinuousProblem& problem_;
     SurrogateLShadeConfig cfg_;
     Random rng_;
     std::size_t n_, max_pop_, cur_pop_, max_arch_, cur_max_arch_, cur_arch_ = 0, mem_idx_ = 0, init_done_ = 0;
-    bool gp_ready_init_ = false;
+    std::size_t gen_cursor_ = 0, gen_n_succ_ = 0;
+    double gen_max_gain_ = 0.0;
+    bool gp_ready_init_ = false, gen_sorted_ = false, lpsr_started_ = false, has_best_ = false;
     RankGpModel gp_;
     std::vector<double> pop_, next_pop_, archive_, cand_, win_trial_, fitness_, next_fitness_;
     std::vector<double> mem_f_, mem_cr_, s_f_, s_cr_, weights_;
@@ -561,11 +578,13 @@ public:
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
         max_pop_(cfg.base.init_pop ? cfg.base.init_pop : std::min<std::size_t>(48, std::max<std::size_t>(14, 3 * problem.size()))),
         cur_pop_(max_pop_),
-        max_arch_(static_cast<std::size_t>(std::llround(std::max(0.0, cfg.base.archive_rate) * double(max_pop_)))),
+        max_arch_(static_cast<std::size_t>(std::llround(std::max(0.0, std::isfinite(cfg.base.archive_rate) ? std::min(100.0, cfg.base.archive_rate) : 0.0) * double(max_pop_)))),
         cur_max_arch_(max_arch_),
         gp_(std::max<std::size_t>(1, problem.size()),
             SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, cfg.lcb_kappa, 1e-5, true}) {
         if (!n_ || max_pop_ < 4 || cfg.base.min_pop < 4 || cfg.base.history_size < 1 || cfg.pre_candidates < 1 ||
+            !std::isfinite(cfg.base.archive_rate) || cfg.base.archive_rate < 0.0 || cfg.base.archive_rate > 100.0 ||
+            !std::isfinite(cfg.base.p_best_rate) || cfg.base.p_best_rate <= 0.0 || cfg.base.p_best_rate > 1.0 ||
             !std::isfinite(cfg.epsilon_random) || cfg.epsilon_random < 0.0 || cfg.epsilon_random > 1.0)
             throw std::invalid_argument("SurrogateLShade invalid configuration");
         detail::validate_box_bounds(problem_, n_);
@@ -609,25 +628,33 @@ public:
             ++evaluations;
             ++init_done_;
             gp_.add_sample(readonly(xi), orient(sc));
-            if (better(sc, best_score_)) { best_score_ = sc; copy(readonly(xi), {best_.data(), n_}); }
+            if (!has_best_ || better(sc, best_score_)) {
+                best_score_ = sc;
+                copy(readonly(xi), {best_.data(), n_});
+                has_best_ = true;
+            }
         }
+        if (!lpsr_started_) cur_pop_ = init_done_;
         if (cur_pop_ < 4) return;
 
         while (!budget.stopped()) {
-            gp_.fit();
-            std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
-            std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
-                return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
-            });
+            if (!gen_sorted_) {
+                gp_.fit();
+                std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
+                std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
+                    return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
+                });
+                gen_sorted_ = true;
+                gen_cursor_ = 0;
+                gen_n_succ_ = 0;
+                gen_max_gain_ = 0.0;
+            }
             const std::size_t p_top = std::max<std::size_t>(2,
                 std::min(cur_pop_, static_cast<std::size_t>(std::llround(cfg_.base.p_best_rate * double(cur_pop_)))));
 
-            std::size_t n_succ = 0, processed = 0;
-            double max_gain = 0.0;
-
-            for (std::size_t i = 0; i < cur_pop_; ++i) {
+            for (; gen_cursor_ < cur_pop_; ++gen_cursor_) {
                 if (!budget.tick()) break;
-                ++processed;
+                const std::size_t i = gen_cursor_;
                 if (!gp_.ready() && gp_.size() >= 6) gp_.fit();
                 const auto xi = indiv(pop_, i);
                 const bool use_surr = gp_.ready() && cfg_.pre_candidates > 1 && (rng_.unit() >= cfg_.epsilon_random);
@@ -639,8 +666,9 @@ public:
 
                 for (std::size_t tc = 0; tc < n_trials; ++tc) {
                     const std::size_t r_mem = rng_.index(mem_f_.size());
-                    double F;
-                    do { F = rng_.cauchy(mem_f_[r_mem], 0.1); } while (F <= 0.0);
+                    double F = 0.0;
+                    for (int tries = 0; tries < 64 && F <= 0.0; ++tries) F = rng_.cauchy(mem_f_[r_mem], 0.1);
+                    if (F <= 0.0 || !std::isfinite(F)) F = real::clamp_box(mem_f_[r_mem], 0.05, 1.0);
                     if (F > 1.0) F = 1.0;
                     const double CR = (mem_cr_[r_mem] < 0.0) ? 0.0 : real::clamp_box(mem_cr_[r_mem] + 0.1 * rng_.normal(), 0.0, 1.0);
 
@@ -688,9 +716,10 @@ public:
                 ++evaluations;
                 gp_.add_sample({win_trial_.data(), n_}, orient(f_trial));
 
-                if (better(f_trial, best_score_)) {
+                if (!has_best_ || better(f_trial, best_score_)) {
                     best_score_ = f_trial;
                     copy(View<const double>{win_trial_.data(), n_}, View<double>{best_.data(), n_});
+                    has_best_ = true;
                 }
 
                 if (better(f_trial, fitness_[i])) {
@@ -698,11 +727,11 @@ public:
                     next_fitness_[i] = f_trial;
                     push_archive(xi);
                     const double gain = std::abs(f_trial - fitness_[i]);
-                    weights_[n_succ] = gain;
-                    if (gain > max_gain) max_gain = gain;
-                    s_f_[n_succ] = win_F;
-                    s_cr_[n_succ] = win_CR;
-                    ++n_succ;
+                    weights_[gen_n_succ_] = gain;
+                    if (gain > gen_max_gain_) gen_max_gain_ = gain;
+                    s_f_[gen_n_succ_] = win_F;
+                    s_cr_[gen_n_succ_] = win_CR;
+                    ++gen_n_succ_;
                 } else if (f_trial == fitness_[i]) {
                     copy(View<const double>{win_trial_.data(), n_}, indiv(next_pop_, i));
                     next_fitness_[i] = f_trial;
@@ -712,32 +741,46 @@ public:
                 }
             }
 
-            for (std::size_t i = 0; i < processed; ++i) {
+            if (gen_cursor_ < cur_pop_) break;
+
+            for (std::size_t i = 0; i < cur_pop_; ++i) {
                 copy(readonly(indiv(next_pop_, i)), indiv(pop_, i));
                 fitness_[i] = next_fitness_[i];
             }
 
-            if (n_succ > 0 && max_gain > 0.0) {
+            if (gen_n_succ_ > 0 && gen_max_gain_ > 0.0) {
                 double sum_norm = 0.0;
-                for (std::size_t k = 0; k < n_succ; ++k) sum_norm += weights_[k] / max_gain;
+                for (std::size_t k = 0; k < gen_n_succ_; ++k) sum_norm += weights_[k] / gen_max_gain_;
                 double num_f = 0.0, den_f = 0.0, num_cr = 0.0, den_cr = 0.0;
                 double max_cr = 0.0;
-                for (std::size_t k = 0; k < n_succ; ++k) {
-                    const double w = (weights_[k] / max_gain) / sum_norm;
+                for (std::size_t k = 0; k < gen_n_succ_; ++k) {
+                    const double w = (weights_[k] / gen_max_gain_) / sum_norm;
                     num_f += w * s_f_[k] * s_f_[k];
                     den_f += w * s_f_[k];
                     num_cr += w * s_cr_[k] * s_cr_[k];
                     den_cr += w * s_cr_[k];
                     if (s_cr_[k] > max_cr) max_cr = s_cr_[k];
                 }
-                mem_f_[mem_idx_] = (den_f > 1e-15) ? (num_f / den_f) : 0.5;
+                const double nf = (den_f > 1e-15) ? (num_f / den_f) : 0.5;
+                mem_f_[mem_idx_] = real::clamp_box(nf, 1e-4, 1.0);
                 mem_cr_[mem_idx_] = (max_cr == 0.0 || mem_cr_[mem_idx_] < 0.0) ? -1.0
-                                  : ((den_cr > 1e-15) ? (num_cr / den_cr) : 0.0);
+                                  : ((den_cr > 1e-15) ? real::clamp_box(num_cr / den_cr, 0.0, 1.0) : 0.0);
                 mem_idx_ = (mem_idx_ + 1) % mem_f_.size();
             }
 
-            if (!budget.is_timed() && budget.limit() < std::numeric_limits<std::uint64_t>::max() / 2) {
-                const double frac = std::min(1.0, double(budget.work) / double(std::max<std::uint64_t>(1, budget.limit())));
+            gen_cursor_ = 0;
+            gen_n_succ_ = 0;
+            gen_max_gain_ = 0.0;
+            gen_sorted_ = false;
+
+            double frac = -1.0;
+            if (cfg_.base.lpsr_evaluations > 0) {
+                frac = std::min(1.0, double(evaluations) / double(cfg_.base.lpsr_evaluations));
+            } else if (!budget.stopped() && !budget.is_timed() &&
+                       budget.limit() < std::numeric_limits<std::uint64_t>::max() / 2) {
+                frac = std::min(1.0, double(budget.work) / double(std::max<std::uint64_t>(1, budget.limit())));
+            }
+            if (frac >= 0.0) {
                 const std::size_t target_pop = std::max(min_p,
                     static_cast<std::size_t>(std::llround(double(max_pop_) - frac * double(max_pop_ - min_p))));
                 if (target_pop < cur_pop_) {
@@ -754,12 +797,15 @@ public:
                         fitness_[i] = next_fitness_[i];
                     }
                     cur_pop_ = target_pop;
+                    lpsr_started_ = true;
                     shrink_archive(static_cast<std::size_t>(std::llround(std::max(0.0, cfg_.base.archive_rate) * double(cur_pop_))));
                 }
             }
         }
     }
 
+    bool has_best() const noexcept { return has_best_; }
+    std::size_t population_size() const noexcept { return init_done_ ? cur_pop_ : 0; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
 };
@@ -774,12 +820,12 @@ struct SurrogateSepCmaConfig {
 // Surrogate-Assisted Separable CMA-ES (Rank-GP sep-CMA-ES):
 // Draws (oversample_factor * lambda) Gaussian candidates per generation, ranks them on the Rank-Warped Matérn-5/2 GP,
 // evaluates only the top (lambda - 1) candidates + 1 unbiased Gaussian witness on the real objective, and updates
-// CSA step-size + diagonal covariance. Zero heap allocations inside run(); resumable.
+// CSA step-size + diagonal covariance. Zero heap allocations inside run(); bit-for-bit chunk-invariant resumable.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class SurrogateSepCmaEs {
     ContinuousProblem& problem_;
     SurrogateSepCmaConfig cfg_;
     Random rng_;
-    std::size_t n_, lambda_, mu_, pool_sz_;
+    std::size_t n_, lambda_, mu_, pool_sz_, gen_cursor_ = 0;
     RankGpModel gp_;
     std::vector<double> mean_, old_mean_, ps_, pc_, diag_d_, diag_c_, scale_;
     std::vector<double> weights_, pool_samples_, pool_lcb_, samples_, fitness_;
@@ -788,7 +834,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     double sigma_ = 1.0, best_score_;
     double mueff_, cs_, damps_, cc_, ccov1_, ccovmu_, chi_n_;
     std::uint64_t gen_ = 0;
-    bool initialized_ = false;
+    bool initialized_ = false, pool_drawn_ = false, gen_used_surr_ = false, has_best_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -873,52 +919,57 @@ public:
         }
 
         while (!budget.stopped() || evaluations == 0) {
-            const bool use_surr = (gen_ >= 1) && (pool_sz_ > lambda_) && gp_.fit();
-            const std::size_t draw_cnt = use_surr ? pool_sz_ : lambda_;
+            if (!pool_drawn_) {
+                gen_used_surr_ = (gen_ >= 1) && (pool_sz_ > lambda_) && gp_.fit();
+                const std::size_t draw_cnt = gen_used_surr_ ? pool_sz_ : lambda_;
 
-            for (std::size_t p = 0; p < draw_cnt; ++p) {
-                double* xp = pool_samples_.data() + p * n_;
-                for (std::size_t d = 0; d < n_; ++d) {
-                    const double lo = problem_.lower(d), hi = problem_.upper(d);
-                    const double raw = mean_[d] + sigma_ * scale_[d] * diag_d_[d] * rng_.normal();
-                    xp[d] = real::clamp_box(raw, lo, hi);
+                for (std::size_t p = 0; p < draw_cnt; ++p) {
+                    double* xp = pool_samples_.data() + p * n_;
+                    for (std::size_t d = 0; d < n_; ++d) {
+                        const double lo = problem_.lower(d), hi = problem_.upper(d);
+                        const double raw = mean_[d] + sigma_ * scale_[d] * diag_d_[d] * rng_.normal();
+                        xp[d] = real::clamp_box(raw, lo, hi);
+                    }
+                    if (gen_used_surr_) {
+                        pool_lcb_[p] = gp_.lcb({xp, n_});
+                        ++surrogate_queries;
+                    }
+                    pool_order_[p] = p;
                 }
-                if (use_surr) {
-                    pool_lcb_[p] = gp_.lcb({xp, n_});
-                    ++surrogate_queries;
+
+                if (gen_used_surr_) {
+                    std::partial_sort(pool_order_.begin(), pool_order_.begin() + (lambda_ - 1),
+                                      pool_order_.begin() + draw_cnt, [&](std::size_t a, std::size_t b) {
+                        return pool_lcb_[a] == pool_lcb_[b] ? a < b : pool_lcb_[a] < pool_lcb_[b];
+                    });
+                    const std::size_t rand_pick = (lambda_ - 1) + rng_.index(draw_cnt - (lambda_ - 1));
+                    std::swap(pool_order_[lambda_ - 1], pool_order_[rand_pick]);
                 }
-                pool_order_[p] = p;
+                pool_drawn_ = true;
+                gen_cursor_ = 0;
             }
 
-            if (use_surr) {
-                std::partial_sort(pool_order_.begin(), pool_order_.begin() + (lambda_ - 1),
-                                  pool_order_.begin() + draw_cnt, [&](std::size_t a, std::size_t b) {
-                    return pool_lcb_[a] == pool_lcb_[b] ? a < b : pool_lcb_[a] < pool_lcb_[b];
-                });
-                const std::size_t rand_pick = (lambda_ - 1) + rng_.index(draw_cnt - (lambda_ - 1));
-                std::swap(pool_order_[lambda_ - 1], pool_order_[rand_pick]);
-            }
-
-            std::size_t evaluated = 0;
-            for (std::size_t k = 0; k < lambda_; ++k) {
-                if (evaluations == 0 && k == 0) (void)budget.tick();
+            for (; gen_cursor_ < lambda_; ++gen_cursor_) {
+                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.tick();
                 else if (!budget.tick()) break;
-                const double* src = pool_samples_.data() + pool_order_[k] * n_;
-                double* xk = samples_.data() + k * n_;
+                const double* src = pool_samples_.data() + pool_order_[gen_cursor_] * n_;
+                double* xk = samples_.data() + gen_cursor_ * n_;
                 copy(View<const double>{src, n_}, View<double>{xk, n_});
 
                 const double sc = problem_.evaluate(View<const double>{xk, n_});
                 if (!std::isfinite(sc)) throw std::domain_error("nonfinite SurrogateSepCmaEs fitness");
-                fitness_[k] = sc;
+                fitness_[gen_cursor_] = sc;
                 ++evaluations;
-                ++evaluated;
                 gp_.add_sample({xk, n_}, orient(sc));
-                if (better(sc, best_score_)) {
+                if (!has_best_ || better(sc, best_score_)) {
                     best_score_ = sc;
                     copy(View<const double>{xk, n_}, View<double>{best_.data(), n_});
+                    has_best_ = true;
                 }
             }
-            if (evaluated < lambda_) break;
+            if (gen_cursor_ < lambda_) break;
+            pool_drawn_ = false;
+            gen_cursor_ = 0;
             ++gen_;
 
             std::iota(order_.begin(), order_.end(), 0);
@@ -934,7 +985,7 @@ public:
                 for (std::size_t d = 0; d < n_; ++d) mean_[d] += w * xk[d];
             }
 
-            const double eff_chi = use_surr ? (chi_n_ * (1.0 + 0.15 * std::log(double(cfg_.oversample_factor)))) : chi_n_;
+            const double eff_chi = gen_used_surr_ ? (chi_n_ * (1.0 + 0.15 * std::log(double(cfg_.oversample_factor)))) : chi_n_;
             const double cs_fac = std::sqrt(cs_ * (2.0 - cs_) * mueff_);
             const double cc_fac = std::sqrt(cc_ * (2.0 - cc_) * mueff_);
             double ps_norm2 = 0.0;
@@ -978,6 +1029,8 @@ public:
         }
     }
 
+    bool has_best() const noexcept { return has_best_; }
+    std::uint64_t generations() const noexcept { return gen_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
 };

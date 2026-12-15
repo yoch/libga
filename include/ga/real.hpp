@@ -637,7 +637,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     ContinuousProblem& problem_;
     SepCmaConfig cfg_;
     Random rng_;
-    std::size_t n_, lambda_, mu_;
+    std::size_t n_, lambda_, mu_, gen_cursor_ = 0;
     std::vector<double> mean_, old_mean_, ps_, pc_, diag_d_, diag_c_, scale_;
     std::vector<double> weights_, samples_, fitness_;
     std::vector<std::size_t> order_;
@@ -646,6 +646,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     double mueff_, cs_, damps_, cc_, ccov1_, ccovmu_, chi_n_;
     std::uint64_t gen_ = 0;
     bool initialized_ = false;
+    bool has_best_ = false;
 
     static std::size_t checked_mul(std::size_t a, std::size_t b) {
         if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a)
@@ -725,11 +726,10 @@ public:
         }
 
         while (!budget.stopped() || evaluations == 0) {
-            std::size_t evaluated = 0;
-            for (std::size_t k = 0; k < lambda_; ++k) {
-                if (evaluations == 0 && k == 0) (void)budget.tick();
+            for (; gen_cursor_ < lambda_; ++gen_cursor_) {
+                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.tick();
                 else if (!budget.tick()) break;
-                double* xk = samples_.data() + k * n_;
+                double* xk = samples_.data() + gen_cursor_ * n_;
                 for (std::size_t d = 0; d < n_; ++d) {
                     const double lo = problem_.lower(d), hi = problem_.upper(d);
                     const double z = rng_.normal();
@@ -738,15 +738,16 @@ public:
                 }
                 const double sc = problem_.evaluate(View<const double>{xk, n_});
                 if (!std::isfinite(sc)) throw std::domain_error("nonfinite SepCmaEs fitness");
-                fitness_[k] = sc;
+                fitness_[gen_cursor_] = sc;
                 ++evaluations;
-                ++evaluated;
-                if (better(sc, best_score_)) {
+                if (!has_best_ || better(sc, best_score_)) {
                     best_score_ = sc;
                     copy(View<const double>{xk, n_}, View<double>{best_.data(), n_});
+                    has_best_ = true;
                 }
             }
-            if (evaluated < lambda_) break;
+            if (gen_cursor_ < lambda_) break;
+            gen_cursor_ = 0;
             ++gen_;
 
             std::iota(order_.begin(), order_.end(), 0);
@@ -805,6 +806,8 @@ public:
         }
     }
 
+    bool has_best() const noexcept { return has_best_; }
+    std::uint64_t generations() const noexcept { return gen_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
 };

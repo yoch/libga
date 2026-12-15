@@ -866,8 +866,12 @@ static void pfsp_tests() {
             int naive_best = std::numeric_limits<int>::max();
             int naive_pos = 0;
             for (int pos = 0; pos <= L; ++pos) {
-                std::vector<int> cand = saved;
-                cand.insert(cand.begin() + pos, u);
+                // Manual copy instead of vector::insert: GCC 15 emits a false-positive
+                // -Warray-bounds on the inlined value-insert path under -Werror.
+                std::vector<int> cand(static_cast<std::size_t>(L) + 1);
+                for (int i = 0; i < pos; ++i) cand[static_cast<std::size_t>(i)] = saved[static_cast<std::size_t>(i)];
+                cand[static_cast<std::size_t>(pos)] = u;
+                for (int i = pos; i < L; ++i) cand[static_cast<std::size_t>(i) + 1] = saved[static_cast<std::size_t>(i)];
                 const int c = pfsp.makespan(cand.data(), L + 1, ws);
                 if (c < naive_best) { naive_best = c; naive_pos = pos; }
             }

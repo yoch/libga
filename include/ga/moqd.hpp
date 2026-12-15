@@ -25,6 +25,7 @@ template<class QDProblem, Objective Direction = Objective::minimize> class MapEl
     std::vector<std::size_t> active_cells_;
     std::size_t best_cell_ = 0;
     double best_score_;
+    bool has_best_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -63,13 +64,13 @@ template<class QDProblem, Objective Direction = Objective::minimize> class MapEl
             active_cells_.push_back(cell);
             fitness_[cell] = sc;
             copy(cand, Genes{archive_.data() + cell * n_, n_});
-            if (better(sc, best_score_)) { best_score_ = sc; best_cell_ = cell; }
+            if (!has_best_ || better(sc, best_score_)) { best_score_ = sc; best_cell_ = cell; has_best_ = true; }
             return true;
         }
         if (better(sc, fitness_[cell])) {
             fitness_[cell] = sc;
             copy(cand, Genes{archive_.data() + cell * n_, n_});
-            if (better(sc, best_score_)) { best_score_ = sc; best_cell_ = cell; }
+            if (!has_best_ || better(sc, best_score_)) { best_score_ = sc; best_cell_ = cell; has_best_ = true; }
             return true;
         }
         return false;
@@ -132,6 +133,7 @@ public:
         }
         return sum;
     }
+    bool has_best() const noexcept { return has_best_; }
     double best_score() const noexcept { return best_score_; }
     ConstGenes best() const noexcept { return {archive_.data() + best_cell_ * n_, n_}; }
 };
@@ -159,7 +161,8 @@ template<class MultiObjProblem> class MoeaD {
     MultiObjProblem& problem_;
     MoeadConfig cfg_;
     Random rng_;
-    std::size_t n_, m_, pop_, T_, init_done_ = 0;
+    std::size_t n_, m_, pop_, T_, init_done_ = 0, step_cursor_ = 0;
+    bool perm_ready_ = false;
     std::vector<Gene> pop_genes_, child_;
     std::vector<double> weights_, objs_, child_objs_, ideal_;
     std::vector<std::size_t> neighbors_, perm_, upd_order_;
@@ -241,22 +244,28 @@ public:
             const std::size_t i = init_done_;
             Genes xi{pop_genes_.data() + i * n_, n_};
             problem_.initialize(xi, rng_, i);
-            problem_.evaluate_multi(readonly(xi), {objs_.data() + i * m_, m_});
+            problem_.evaluate_multi(readonly(xi), {child_objs_.data(), m_});
+            for (std::size_t j = 0; j < m_; ++j) {
+                if (!std::isfinite(child_objs_[j])) throw std::domain_error("nonfinite MoeaD objective");
+            }
+            for (std::size_t j = 0; j < m_; ++j) {
+                objs_[i * m_ + j] = child_objs_[j];
+                if (child_objs_[j] < ideal_[j]) ideal_[j] = child_objs_[j];
+            }
             ++evaluations;
             ++init_done_;
-            for (std::size_t j = 0; j < m_; ++j) {
-                const double fj = objs_[i * m_ + j];
-                if (!std::isfinite(fj)) throw std::domain_error("nonfinite MoeaD objective");
-                if (fj < ideal_[j]) ideal_[j] = fj;
-            }
         }
 
         while (!budget.stopped()) {
-            std::iota(perm_.begin(), perm_.end(), 0);
-            rng_.shuffle(perm_.data(), pop_);
-            for (std::size_t step = 0; step < pop_; ++step) {
+            if (!perm_ready_) {
+                std::iota(perm_.begin(), perm_.end(), 0);
+                rng_.shuffle(perm_.data(), pop_);
+                perm_ready_ = true;
+                step_cursor_ = 0;
+            }
+            for (; step_cursor_ < pop_; ++step_cursor_) {
                 if (!budget.tick()) return;
-                const std::size_t i = perm_[step];
+                const std::size_t i = perm_[step_cursor_];
                 const bool use_nb = (rng_.unit() < cfg_.neighbor_mating_prob);
                 const std::size_t p1 = use_nb ? neighbors_[i * T_ + rng_.index(T_)] : rng_.index(pop_);
                 std::size_t p2 = use_nb ? neighbors_[i * T_ + rng_.index(T_)] : rng_.index(pop_);
@@ -267,12 +276,13 @@ public:
                                    {child_.data(), n_}, rng_, budget);
                 problem_.mutate({child_.data(), n_}, rng_);
                 problem_.evaluate_multi(ConstGenes{child_.data(), n_}, {child_objs_.data(), m_});
+                for (std::size_t j = 0; j < m_; ++j) {
+                    if (!std::isfinite(child_objs_[j])) throw std::domain_error("nonfinite MoeaD child objective");
+                }
                 ++evaluations;
 
                 for (std::size_t j = 0; j < m_; ++j) {
-                    const double fj = child_objs_[j];
-                    if (!std::isfinite(fj)) throw std::domain_error("nonfinite MoeaD child objective");
-                    if (fj < ideal_[j]) ideal_[j] = fj;
+                    if (child_objs_[j] < ideal_[j]) ideal_[j] = child_objs_[j];
                 }
 
                 // Shuffled unbiased replacement pool (MOEA/D-DE, Li & Zhang 2009)
@@ -295,6 +305,8 @@ public:
                     }
                 }
             }
+            perm_ready_ = false;
+            step_cursor_ = 0;
         }
     }
 
