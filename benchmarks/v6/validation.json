@@ -1,0 +1,154 @@
+{
+  "binary_sha256": "da52653c2cce9c1cc07b1f17237731095a3953598c3450c8fa9a80ac97c71e08",
+  "standalone_sha256": "9892e6a137ac77b89d1c926e835422c144a63a2c5b8adbad84a54fd80bbd99e9",
+  "cpp_tests": "Test project build\n    Start 1: correctness\n1/2 Test #1: correctness ......................   Passed    2.91 sec\n    Start 2: audit\n2/2 Test #2: audit ............................   Passed    0.05 sec\n\n100% tests passed out of 2\n\nTotal Test time (real) =   2.97 sec\n",
+  "fixed_work": {
+    "repeats": 10,
+    "seed": 611,
+    "work": 10000000,
+    "same_tour_and_non_timing_stats": true,
+    "tour_sha256": "a8b839050a5655488b9c435823a1c64a1e2125fe6fa4642c3a2754c98c1a5897",
+    "stats": {
+      "length": 13130.006410795786,
+      "sparse": false,
+      "work": 10000000,
+      "children": 491,
+      "accepted": 217,
+      "duplicates": 59,
+      "renewals": 0,
+      "improvements": 12,
+      "migrations": 0,
+      "opt_attempts": 5817273,
+      "opt_moves": 18120,
+      "three_attempts": 0,
+      "three_moves": 0,
+      "lk_moves": 646,
+      "nonseq_moves": 269,
+      "eax_cycles": 860,
+      "repairs": 1080,
+      "repair_aborts": 0,
+      "gpx_calls": 320,
+      "gpx_success": 96,
+      "gpx_components": 139,
+      "block2_uses": 185,
+      "allocations_total": 149,
+      "loop_allocations": 0
+    }
+  },
+  "standalone": {
+    "compiles": true,
+    "valid_single_city": true,
+    "no_diagnostics": true,
+    "rejects_over_300": true
+  },
+  "invalid_inputs_rejected": 4,
+  "n301_accepted": true,
+  "sparse_2005_accepted": true,
+  "assignment": [
+    {
+      "dataset": "pb1",
+      "score": 44.0,
+      "optimum": 44,
+      "genes": [
+        1,
+        4,
+        5,
+        3,
+        2,
+        0
+      ],
+      "same_as_historical_decode": true
+    },
+    {
+      "dataset": "pb2",
+      "score": 217.0,
+      "optimum": 217,
+      "genes": [
+        10,
+        15,
+        19,
+        4,
+        1,
+        18,
+        2,
+        14,
+        13,
+        0,
+        3,
+        16,
+        17,
+        5,
+        9,
+        7,
+        12,
+        11,
+        6,
+        8
+      ],
+      "same_as_historical_decode": true
+    }
+  ],
+  "cvrp_check": {
+    "customers": 50,
+    "cost": 6658,
+    "routes": 9,
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "maxsat_check": {
+    "vars": 60,
+    "clauses": 260,
+    "satisfied_weight": 2607.0,
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "qap_check": {
+    "n": 20,
+    "cost": 179150.0,
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "pfsp_check": {
+    "jobs": 10,
+    "machines": 4,
+    "makespan": 313,
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "vrptw_check": {
+    "customers": 8,
+    "distance": 351.0,
+    "routes": 4,
+    "time_warp": 0.0,
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "gcp_check": {
+    "vertices": 15,
+    "colors": 3,
+    "conflicts": 0,
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "ranking_check": {
+    "solvers": [
+      "lshade",
+      "sepcma",
+      "brkga",
+      "bo",
+      "sa-lshade",
+      "sa-sepcma"
+    ],
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "surrogate_check": {
+    "solvers": [
+      "bo",
+      "sa-lshade",
+      "sa-sepcma"
+    ],
+    "deterministic": true,
+    "loop_allocations": 0
+  }
+}

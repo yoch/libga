@@ -66,7 +66,7 @@ for _ in range(10):
     r = subprocess.run([str(build / 'tsp'), '--seed', '611', '--work', '10000000', '--json'],
                        input=raw, capture_output=True, text=True, env=env, check=True)
     data = json.loads(r.stderr)
-    assert data['work'] == 10000000 and data['loop_allocations'] == 0
+    assert data['work'] == 10000000 and data['loop_allocations'] == 0 and data['sparse'] is False
     data.pop('elapsed')
     runs.append((r.stdout, data))
 assert all(r == runs[0] for r in runs)
@@ -81,18 +81,25 @@ a = subprocess.run([str(build / 'tsp'), '--seed', '1', '--seconds', '4.8'],
                    input='1\n0 0\n', capture_output=True, text=True, check=True)
 b = subprocess.run([str(standalone)], input='1\n0 0\n', capture_output=True, text=True, check=True)
 assert a.stdout == b.stdout == '0 0\n' and not b.stderr
-result['standalone'] = {'compiles': True, 'valid_single_city': True, 'no_diagnostics': True}
+# Verify CodinGame standalone rejects > 300 cities while CLI accepts up to 15000 (sparse > 2000) and rejects 15001
+cg_rej = subprocess.run([str(standalone)], input='301\n' + '0 0\n' * 301, capture_output=True, text=True)
+assert cg_rej.returncode != 0
+result['standalone'] = {'compiles': True, 'valid_single_city': True, 'no_diagnostics': True, 'rejects_over_300': True}
 
-for text in ['0\n', '3001\n', '2\n0 0\n', '2\nnan 0\n0 1\n']:
+for text in ['0\n', '15001\n', '2\n0 0\n', '2\nnan 0\n0 1\n']:
     r = subprocess.run([str(build / 'tsp'), '--work', '0'], input=text, capture_output=True, text=True)
     assert r.returncode != 0
-# Positive check that n = 301 is accepted in V4 (limit raised from 300 to 3000)
 r301 = subprocess.run([str(build / 'tsp'), '--work', '0'],
                       input='301\n' + ''.join(f'{i} 0\n' for i in range(301)),
                       capture_output=True, text=True, check=True)
 assert len(r301.stdout.split()) == 302
+r2005 = subprocess.run([str(build / 'tsp'), '--work', '100', '--json'],
+                       input='2005\n' + ''.join(f'{(i * 37) % 1000} {(i * 91) % 1000}\n' for i in range(2005)),
+                       capture_output=True, text=True, check=True)
+assert len(r2005.stdout.split()) == 2006 and json.loads(r2005.stderr)['sparse'] is True and json.loads(r2005.stderr)['loop_allocations'] == 0
 result['invalid_inputs_rejected'] = 4
 result['n301_accepted'] = True
+result['sparse_2005_accepted'] = True
 
 def historical_score(matrix, genes):
     columns = {}
@@ -233,6 +240,132 @@ if True:
     ver_q = sum(F[i][j] * D[qperm[i]][qperm[j]] for i in range(nq) for j in range(nq))
     assert abs(ver_q - qcost) < 1e-6
     result['qap_check'] = {'n': nq, 'cost': ver_q, 'deterministic': True, 'loop_allocations': 0}
+
+# Validate V5 + V6 CLI solvers (PFSP, VRPTW, GCP, Ranking, Surrogate) with independent Python verifiers & 0 loop allocations
+assert (build / 'pfsp').exists()
+if True:
+    assert subprocess.run([str(build / 'pfsp'), '--work', '10abc'], input='2 2\n1 2\n3 4\n', capture_output=True, text=True).returncode != 0
+    pfsp_in = "10 4\n" + "\n".join(f"{(i*17+3)%40+5} {(i*31+7)%40+5} {(i*13+11)%40+5} {(i*23+19)%40+5}" for i in range(10)) + "\n"
+    p_rows = [[int(x) for x in l.split()] for l in pfsp_in.splitlines()[1:]]
+    p1 = subprocess.run([str(build / 'pfsp'), '--seed', '77', '--work', '20000', '--json'],
+                        input=pfsp_in, capture_output=True, text=True, check=True)
+    p2 = subprocess.run([str(build / 'pfsp'), '--seed', '77', '--work', '20000', '--json'],
+                        input=pfsp_in, capture_output=True, text=True, check=True)
+    assert p1.stdout == p2.stdout
+    pstats = json.loads(p1.stderr)
+    assert pstats['loop_allocations'] == 0
+    rep_cmax = int(p1.stdout.splitlines()[0])
+    pperm = list(map(int, p1.stdout.splitlines()[1].split()))
+    assert sorted(pperm) == list(range(10))
+    comp = [0] * 4
+    for j_id in pperm:
+        comp[0] += p_rows[j_id][0]
+        for mc in range(1, 4):
+            comp[mc] = max(comp[mc], comp[mc - 1]) + p_rows[j_id][mc]
+    assert comp[-1] == rep_cmax
+    result['pfsp_check'] = {'jobs': 10, 'machines': 4, 'makespan': rep_cmax, 'deterministic': True, 'loop_allocations': 0}
+
+assert (build / 'vrptw').exists()
+if True:
+    assert subprocess.run([str(build / 'vrptw'), '--work', '-1'], input='1 10\n0 0 0 100 0\n1 1 5 0 50 0\n', capture_output=True, text=True).returncode != 0
+    vrptw_in = (
+        "8 20\n"
+        "50 50 0 300 0\n"
+        "20 80 6 15 90 10\n"
+        "24 82 5 45 120 10\n"
+        "80 20 7 20 100 10\n"
+        "82 24 4 65 140 10\n"
+        "15 20 6 30 110 10\n"
+        "18 25 5 80 160 10\n"
+        "80 80 8 25 105 10\n"
+        "76 78 6 70 155 10\n"
+    )
+    vrows = [[float(x) for x in l.split()] for l in vrptw_in.splitlines()[1:]]
+    v1 = subprocess.run([str(build / 'vrptw'), '--seed', '77', '--work', '50000', '--integer', '--json'],
+                        input=vrptw_in, capture_output=True, text=True, check=True)
+    v2 = subprocess.run([str(build / 'vrptw'), '--seed', '77', '--work', '50000', '--integer', '--json'],
+                        input=vrptw_in, capture_output=True, text=True, check=True)
+    assert v1.stdout == v2.stdout
+    vstats = json.loads(v1.stderr)
+    assert vstats['loop_allocations'] == 0 and vstats['time_warp'] == 0.0
+    vout = [l.split() for l in v1.stdout.splitlines() if l.strip()]
+    vdist_rep = float(vout[0][0]); vnr = int(vout[0][1]); vtw_rep = float(vout[0][2])
+    assert vtw_rep == 0.0 and len(vout) - 1 == vnr
+    vseen = set(); vdist_ver = 0.0
+    for rl in vout[1:]:
+        nds = list(map(int, rl))
+        assert nds[0] == 0 and nds[-1] == 0
+        t = vrows[0][2] + vrows[0][4]; qload = 0
+        for u, w in zip(nds, nds[1:]):
+            d = math.floor(math.dist((vrows[u][0], vrows[u][1]), (vrows[w][0], vrows[w][1])) + 0.5)
+            vdist_ver += d
+            arr = t + d
+            if w != 0:
+                assert 1 <= w <= 8 and w not in vseen
+                vseen.add(w)
+                qload += int(vrows[w][2])
+                arr = max(arr, vrows[w][3])
+                assert arr <= vrows[w][4] + 1e-9
+                t = arr + vrows[w][5]
+            else:
+                assert arr <= vrows[0][3] + 1e-9
+        assert qload <= 20
+    assert len(vseen) == 8 and abs(vdist_ver - vdist_rep) < 1e-6
+    result['vrptw_check'] = {'customers': 8, 'distance': vdist_ver, 'routes': vnr, 'time_warp': 0.0, 'deterministic': True, 'loop_allocations': 0}
+
+assert (build / 'gcp').exists()
+if True:
+    assert subprocess.run([str(build / 'gcp'), '--colors', '1'], input='p edge 3 1\ne 1 2\n', capture_output=True, text=True).returncode != 0
+    edges_g = [(u, v) for u in range(1, 16) for v in range(u + 1, 16) if (u % 3) != (v % 3)]
+    gcp_in = f"p edge 15 {len(edges_g)} 3\n" + "\n".join(f"e {u} {v}" for u, v in edges_g) + "\n"
+    g1 = subprocess.run([str(build / 'gcp'), '--seed', '77', '--work', '10000', '--json'],
+                        input=gcp_in, capture_output=True, text=True, check=True)
+    g2 = subprocess.run([str(build / 'gcp'), '--seed', '77', '--work', '10000', '--json'],
+                        input=gcp_in, capture_output=True, text=True, check=True)
+    assert g1.stdout == g2.stdout
+    gstats = json.loads(g1.stderr)
+    assert gstats['loop_allocations'] == 0 and gstats['conflicts'] == 0
+    gcols = list(map(int, g1.stdout.splitlines()[1].split()))
+    assert len(gcols) == 15 and all(0 <= c < 3 for c in gcols)
+    assert all(gcols[u - 1] != gcols[v - 1] for u, v in edges_g)
+    result['gcp_check'] = {'vertices': 15, 'colors': 3, 'conflicts': 0, 'deterministic': True, 'loop_allocations': 0}
+
+assert (build / 'ranking').exists()
+if True:
+    rk_lines = ["4 4 3"]
+    for qi in range(4):
+        rk_lines.append("6")
+        for d in range(6):
+            rel = 3 if d == 0 else (2 if d == 1 else (1 if d == 2 else 0))
+            f0 = 3.0 - 0.5 * d + 0.05 * qi
+            f1 = 2.0 - 0.3 * d
+            f2 = 0.2 * d
+            f3 = ((qi + d) % 3) * 0.4
+            rk_lines.append(f"{rel} {f0:.3f} {f1:.3f} {f2:.3f} {f3:.3f}")
+    rk_in = "\n".join(rk_lines) + "\n"
+    for solver in ['lshade', 'sepcma', 'brkga', 'bo', 'sa-lshade', 'sa-sepcma']:
+        w_b = '200' if solver in ('bo', 'sa-lshade', 'sa-sepcma') else '600'
+        k1 = subprocess.run([str(build / 'ranking'), '--solver', solver, '--seed', '77', '--work', w_b, '--json'],
+                            input=rk_in, capture_output=True, text=True, check=True)
+        k2 = subprocess.run([str(build / 'ranking'), '--solver', solver, '--seed', '77', '--work', w_b, '--json'],
+                            input=rk_in, capture_output=True, text=True, check=True)
+        assert k1.stdout == k2.stdout
+        kstats = json.loads(k1.stderr)
+        assert kstats['loop_allocations'] == 0 and kstats['ndcg'] >= 0.99
+    result['ranking_check'] = {'solvers': ['lshade', 'sepcma', 'brkga', 'bo', 'sa-lshade', 'sa-sepcma'], 'deterministic': True, 'loop_allocations': 0}
+
+assert (build / 'surrogate').exists()
+if True:
+    assert subprocess.run([str(build / 'surrogate'), '--benchmark', 'unknown'], capture_output=True, text=True).returncode != 0
+    for solver in ['bo', 'sa-lshade', 'sa-sepcma']:
+        s1 = subprocess.run([str(build / 'surrogate'), '--benchmark', 'oscillator8', '--solver', solver, '--seed', '42', '--work', '140', '--json'],
+                            capture_output=True, text=True, check=True)
+        s2 = subprocess.run([str(build / 'surrogate'), '--benchmark', 'oscillator8', '--solver', solver, '--seed', '42', '--work', '140', '--json'],
+                            capture_output=True, text=True, check=True)
+        assert s1.stdout == s2.stdout
+        sstats = json.loads(s1.stderr)
+        assert sstats['loop_allocations'] == 0 and sstats['evaluations'] == 140 and sstats['surrogate_queries'] > 0
+    result['surrogate_check'] = {'solvers': ['bo', 'sa-lshade', 'sa-sepcma'], 'deterministic': True, 'loop_allocations': 0}
 
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_text(json.dumps(result, indent=2) + '\n')

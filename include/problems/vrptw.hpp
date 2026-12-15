@@ -1,0 +1,729 @@
+#pragma once
+#include "ga/core.hpp"
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace problems {
+
+struct VrptwNode {
+    double x, y;
+    int demand;
+    double ready, due, service;
+};
+
+struct VrptwConfig {
+    int neighbours = 20;
+    double tw_penalty = 500.0;   // Penalty per unit of time-warp violation (enforces 0 TW when feasible)
+    double cap_penalty = 500.0;
+    bool local_search = true;
+    bool srex_crossover = true;
+    double mutation = 0.25;
+};
+
+// Capacitated Vehicle Routing Problem with Hard Time Windows (VRPTW, Solomon format):
+// - Associative O(1) Time-Warp Segment Monoid (Vidal et al., Operations Research 2013) with 64-bit loads
+//   and separate depot_start / depot_end (exact even when depot.service > 0 and depot.ready > 0).
+// - True O(1) inter-route Relocate(1,0), Swap(1,1) and 2-opt* via per-route cached prefix/suffix monoid tables.
+// - Exact Time-Window Split DP decoding giant tours into capacity- and TW-feasible routes.
+// - Genuine Selective Route Exchange (SREX by angular sector) alternating with OX + directed-arc route-set distance.
+// Zero heap allocations inside run(); const-safe with Workspace for concurrent multi-thread sharing.
+class Vrptw {
+public:
+    struct Segment {
+        int first = 0, last = 0;
+        std::int64_t load = 0;
+        double dist = 0.0, dur = 0.0, tw = 0.0, E = 0.0, L = 0.0;
+    };
+
+private:
+    struct Neighbor { int node; double dist; };
+    int n_; // number of customers (1..n_; 0 is depot)
+    int k_;
+    int capacity_;
+    VrptwConfig config_;
+    std::vector<VrptwNode> nodes_; // size n_ + 1 (index 0 = depot)
+    std::vector<double> dist_;     // (n_ + 1) x (n_ + 1)
+    std::vector<Neighbor> near_;   // (n_ + 1) x k_
+
+public:
+    struct Workspace {
+        std::vector<double> dp_v;
+        std::vector<int> dp_pred;
+        std::vector<int> route_nodes, r_start, r_len, r_order, r_seg_off;
+        std::vector<double> r_angle;
+        // Per-route flat prefix/suffix Segment tables (size 2*n + 2) for strict O(1) inter-route move evaluation!
+        std::vector<Segment> r_seg, all_pref, all_suff, pref_tmp, suff_tmp;
+        // SREX secondary parent snapshot
+        std::vector<int> srex_nodes, srex_start, srex_len, srex_ord;
+        std::vector<double> srex_angle;
+        std::vector<int> node_route, node_pos, temp, order;
+        std::vector<std::uint32_t> seen;
+        std::vector<int> pred_a, succ_a;
+        int num_routes = 0;
+        std::uint32_t stamp = 1;
+        std::uint64_t split_calls = 0, local_moves = 0;
+
+        explicit Workspace(int n) :
+            dp_v(n + 1, 0.0), dp_pred(n + 1, 0),
+            route_nodes(std::max(1, n * 2), 0),
+            r_start(n + 1, 0), r_len(n + 1, 0), r_order(n + 1, 0), r_seg_off(n + 1, 0), r_angle(n + 1, 0.0),
+            r_seg(n + 1), all_pref(2 * n + 3), all_suff(2 * n + 3), pref_tmp(n + 3), suff_tmp(n + 3),
+            srex_nodes(std::max(1, n), 0), srex_start(n + 1, 0), srex_len(n + 1, 0), srex_ord(n + 1, 0), srex_angle(n + 1, 0.0),
+            node_route(n + 1, -1), node_pos(n + 1, -1), temp(n + 1, 0), order(n, 0), seen(n + 1, 0),
+            pred_a(n + 1, 0), succ_a(n + 1, 0) {}
+    };
+
+private:
+    Workspace default_ws_;
+
+    static int validate_args(std::size_t sz, int capacity, VrptwNode const& depot, VrptwConfig const& cfg) {
+        if (sz < 1 || sz > 2000 || capacity < 1 ||
+            !std::isfinite(depot.x) || !std::isfinite(depot.y) ||
+            !std::isfinite(depot.ready) || !std::isfinite(depot.due) || !std::isfinite(depot.service) ||
+            depot.due < depot.ready || depot.service < 0.0 ||
+            !std::isfinite(cfg.tw_penalty) || cfg.tw_penalty < 0.0 ||
+            !std::isfinite(cfg.cap_penalty) || cfg.cap_penalty < 0.0 ||
+            !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
+            throw std::invalid_argument("invalid VRPTW depot, dimensions or configuration");
+        return int(sz);
+    }
+
+    std::uint32_t next_stamp(Workspace& ws) const noexcept {
+        if (ws.stamp == std::numeric_limits<std::uint32_t>::max()) {
+            std::fill(ws.seen.begin(), ws.seen.end(), 0);
+            ws.stamp = 0;
+        }
+        return ++ws.stamp;
+    }
+
+    static std::uint64_t directed_edge_zobrist(int u, int v) noexcept {
+        const std::uint64_t packed = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u)) << 32)
+                                   | static_cast<std::uint32_t>(v);
+        return ga::mix64(packed ^ UINT64_C(0x94d049bb133111eb));
+    }
+
+    double route_centroid_angle(int const* nodes, int len) const noexcept {
+        if (len <= 0) return 0.0;
+        double dx_sum = 0.0, dy_sum = 0.0;
+        for (int p = 0; p < len; ++p) {
+            const int u = nodes[p];
+            dx_sum += (nodes_[u].x - nodes_[0].x) / double(len);
+            dy_sum += (nodes_[u].y - nodes_[0].y) / double(len);
+        }
+        return std::atan2(dy_sum, dx_sum);
+    }
+
+    static double angular_diff(double a, double b) noexcept {
+        double d = std::abs(a - b);
+        if (d > 3.14159265358979323846) d = 6.28318530717958647692 - d;
+        return d;
+    }
+
+public:
+    Vrptw(VrptwNode const& depot, std::vector<VrptwNode> const& customers,
+          int capacity, bool integer_distances = false, VrptwConfig cfg = {}) :
+        n_(validate_args(customers.size(), capacity, depot, cfg)),
+        k_(std::min(std::max(0, cfg.neighbours), std::max(0, n_ - 1))),
+        capacity_(capacity),
+        config_(cfg),
+        nodes_(n_ + 1),
+        dist_(std::size_t(n_ + 1) * (n_ + 1), 0.0),
+        near_(std::size_t(n_ + 1) * k_),
+        default_ws_(n_) {
+        nodes_[0] = depot;
+        nodes_[0].demand = 0;
+        for (int i = 0; i < n_; ++i) {
+            const auto& c = customers[i];
+            if (!std::isfinite(c.x) || !std::isfinite(c.y) || c.demand < 0 || c.demand > capacity_ ||
+                !std::isfinite(c.ready) || !std::isfinite(c.due) || !std::isfinite(c.service) ||
+                c.due < c.ready || c.service < 0.0)
+                throw std::invalid_argument("invalid VRPTW customer attributes");
+            nodes_[i + 1] = c;
+        }
+        const int V = n_ + 1;
+        for (int i = 0; i < V; ++i) for (int j = i + 1; j < V; ++j) {
+            const double d = std::hypot(nodes_[i].x - nodes_[j].x, nodes_[i].y - nodes_[j].y);
+            if (!std::isfinite(d)) throw std::invalid_argument("overflowing VRPTW distance");
+            dist_[std::size_t(i) * V + j] = dist_[std::size_t(j) * V + i] = integer_distances ? std::floor(d + 0.5) : d;
+        }
+        if (k_ > 0) {
+            std::vector<int> cand(n_);
+            for (int u = 1; u <= n_; ++u) {
+                for (int idx = 0; idx < n_; ++idx) cand[idx] = idx + 1;
+                const double* row = dist_.data() + std::size_t(u) * V;
+                std::partial_sort(cand.begin(), cand.begin() + k_ + 1, cand.end(), [&](int a, int b) {
+                    if (a == u || b == u) return a == u && b != u;
+                    const double wa = row[a] + 0.25 * std::max(0.0, nodes_[a].ready - (nodes_[u].due + nodes_[u].service + row[a]));
+                    const double wb = row[b] + 0.25 * std::max(0.0, nodes_[b].ready - (nodes_[u].due + nodes_[u].service + row[b]));
+                    return wa == wb ? a < b : wa < wb;
+                });
+                for (int q = 0; q < k_; ++q) near_[std::size_t(u) * k_ + q] = {cand[q + 1], row[cand[q + 1]]};
+            }
+        }
+    }
+
+    Workspace make_workspace() const { return Workspace(n_); }
+    std::size_t size() const noexcept { return n_; }
+    int capacity() const noexcept { return capacity_; }
+    const VrptwNode& node(int u) const noexcept { return nodes_[u]; }
+    double distance_at(int a, int b) const noexcept { return dist_[std::size_t(a) * (n_ + 1) + b]; }
+
+    Segment singleton(int u) const noexcept {
+        const auto& nd = nodes_[u];
+        return Segment{u, u, std::int64_t(nd.demand), 0.0, nd.service, 0.0, nd.ready, nd.due};
+    }
+    // Depot return sentinel: 0 return service time so depot.service is not double-counted when closing a route.
+    Segment depot_end() const noexcept {
+        return Segment{0, 0, 0, 0.0, 0.0, 0.0, nodes_[0].ready, nodes_[0].due};
+    }
+
+    // Vidal O(1) associative concatenation of Segment A followed immediately by Segment B.
+    Segment concat(Segment const& A, Segment const& B) const noexcept {
+        const double tau = distance_at(A.last, B.first);
+        const double delta = A.dur - A.tw + tau;
+        const double d_wt = std::max(0.0, B.E - delta - A.L);
+        const double d_tw = std::max(0.0, A.E + delta - B.L);
+        return Segment{
+            A.first,
+            B.last,
+            A.load + B.load,
+            A.dist + B.dist + tau,
+            A.dur + B.dur + tau + d_wt,
+            A.tw + B.tw + d_tw,
+            std::max(B.E - delta, A.E) - d_wt,
+            std::min(B.L - delta, A.L) + d_tw
+        };
+    }
+
+    double route_penalized_cost(Segment const& full_route) const noexcept {
+        const std::int64_t cap_excess = std::max<std::int64_t>(0, full_route.load - std::int64_t(capacity_));
+        return full_route.dist + config_.tw_penalty * full_route.tw + config_.cap_penalty * double(cap_excess);
+    }
+
+    // Exact forward simulation oracle for unit-test verification against the O(1) Segment monoid.
+    Segment simulate_route_exact(const int* custs, int len) const noexcept {
+        Segment s = singleton(0);
+        double t = nodes_[0].ready + nodes_[0].service;
+        double total_d = 0.0, total_tw = 0.0;
+        std::int64_t total_q = 0;
+        int prev = 0;
+        for (int i = 0; i < len; ++i) {
+            const int u = custs[i];
+            const double d = distance_at(prev, u);
+            total_d += d;
+            total_q += nodes_[u].demand;
+            double arr = t + d;
+            if (arr < nodes_[u].ready) arr = nodes_[u].ready;
+            if (arr > nodes_[u].due) { total_tw += (arr - nodes_[u].due); arr = nodes_[u].due; }
+            t = arr + nodes_[u].service;
+            prev = u;
+        }
+        const double d_back = distance_at(prev, 0);
+        total_d += d_back;
+        double arr0 = t + d_back;
+        if (arr0 > nodes_[0].due) total_tw += (arr0 - nodes_[0].due);
+        s.last = 0;
+        s.load = total_q;
+        s.dist = total_d;
+        s.tw = total_tw;
+        return s;
+    }
+
+    bool valid(ga::ConstGenes x, Workspace& ws) const {
+        if (x.size != std::size_t(n_)) return false;
+        const std::uint32_t st = next_stamp(ws);
+        for (int u : x) {
+            if (u < 1 || u > n_ || ws.seen[u] == st) return false;
+            ws.seen[u] = st;
+        }
+        return true;
+    }
+    bool valid(ga::ConstGenes x) { return valid(x, default_ws_); }
+
+    double split_cost(ga::ConstGenes x, Workspace& ws, bool record_pred = false) const noexcept {
+        ++ws.split_calls;
+        const Segment dep_s = singleton(0);
+        const Segment dep_e = depot_end();
+        std::fill(ws.dp_v.begin(), ws.dp_v.end(), std::numeric_limits<double>::infinity());
+        ws.dp_v[0] = 0.0;
+        for (int j = 0; j < n_; ++j) {
+            const double base = ws.dp_v[j];
+            if (!std::isfinite(base)) continue;
+            Segment cur = dep_s;
+            for (int i = j + 1; i <= n_; ++i) {
+                const int u = x[i - 1];
+                if (cur.load + std::int64_t(nodes_[u].demand) > std::int64_t(capacity_) && i > j + 1) break;
+                cur = concat(cur, singleton(u));
+                const Segment closed = concat(cur, dep_e);
+                const double r_cost = route_penalized_cost(closed);
+                if (base + r_cost < ws.dp_v[i]) {
+                    ws.dp_v[i] = base + r_cost;
+                    if (record_pred) ws.dp_pred[i] = j;
+                }
+                if (cur.tw > 1e-9 && i > j + 1) break;
+            }
+        }
+        return ws.dp_v[n_];
+    }
+
+    double decode_routes(ga::ConstGenes x, Workspace& ws) const noexcept {
+        const double cost = split_cost(x, ws, true);
+        int r_cnt = 0, cur = n_;
+        while (cur > 0) {
+            const int prev = ws.dp_pred[cur];
+            ws.temp[r_cnt++] = prev;
+            cur = prev;
+        }
+        ws.num_routes = r_cnt;
+        const Segment dep_s = singleton(0);
+        const Segment dep_e = depot_end();
+        int offset = 0;
+        for (int r = 0; r < r_cnt; ++r) {
+            const int s_i = ws.temp[r_cnt - 1 - r];
+            const int e_i = (r + 1 < r_cnt) ? ws.temp[r_cnt - 2 - r] : n_;
+            const int len = e_i - s_i;
+            ws.r_start[r] = offset;
+            ws.r_len[r] = len;
+            Segment seg = dep_s;
+            for (int t = 0; t < len; ++t) {
+                const int u = x[s_i + t];
+                ws.route_nodes[offset + t] = u;
+                ws.node_route[u] = r;
+                ws.node_pos[u] = t;
+                seg = concat(seg, singleton(u));
+            }
+            ws.r_seg[r] = concat(seg, dep_e);
+            offset += len;
+        }
+        return cost;
+    }
+
+    double evaluate(ga::ConstGenes x, Workspace& ws) const noexcept { return split_cost(x, ws, false); }
+    double evaluate(ga::ConstGenes x) noexcept { return split_cost(x, default_ws_, false); }
+
+    std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const noexcept {
+        decode_routes(x, ws);
+        std::uint64_t h = 0;
+        for (int r = 0; r < ws.num_routes; ++r) {
+            const int st = ws.r_start[r], len = ws.r_len[r];
+            if (len <= 0) continue;
+            int prev = 0;
+            for (int t = 0; t < len; ++t) {
+                const int u = ws.route_nodes[st + t];
+                h ^= directed_edge_zobrist(prev, u);
+                prev = u;
+            }
+            h ^= directed_edge_zobrist(prev, 0);
+        }
+        return h ? h : 1;
+    }
+    std::uint64_t hash(ga::ConstGenes x) noexcept { return hash(x, default_ws_); }
+
+    // Exact directed-arc route-set distance: distance(a, b) == 0 iff a and b decode to the exact same directed routes.
+    double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const noexcept {
+        if (n_ < 2) return 0.0;
+        decode_routes(a, ws);
+        for (int r = 0; r < ws.num_routes; ++r) {
+            const int s = ws.r_start[r], l = ws.r_len[r];
+            for (int p = 0; p < l; ++p) {
+                const int u = ws.route_nodes[s + p];
+                ws.pred_a[u] = (p == 0) ? 0 : ws.route_nodes[s + p - 1];
+                ws.succ_a[u] = (p + 1 == l) ? 0 : ws.route_nodes[s + p + 1];
+            }
+        }
+        decode_routes(b, ws);
+        int matched = 0;
+        for (int r = 0; r < ws.num_routes; ++r) {
+            const int s = ws.r_start[r], l = ws.r_len[r];
+            for (int p = 0; p < l; ++p) {
+                const int u = ws.route_nodes[s + p];
+                const int pr = (p == 0) ? 0 : ws.route_nodes[s + p - 1];
+                const int sc = (p + 1 == l) ? 0 : ws.route_nodes[s + p + 1];
+                if (ws.pred_a[u] == pr && ws.succ_a[u] == sc) ++matched;
+            }
+        }
+        return std::max(0.0, double(n_ - matched) / double(n_));
+    }
+
+    void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
+        for (int i = 0; i < n_; ++i) x[i] = i + 1;
+        if (n_ <= 2) return;
+        if (ordinal == 0) {
+            std::sort(x.begin(), x.end(), [&](int a, int b) {
+                const double ka = 0.5 * (nodes_[a].ready + nodes_[a].due);
+                const double kb = 0.5 * (nodes_[b].ready + nodes_[b].due);
+                return ka == kb ? a < b : ka < kb;
+            });
+            return;
+        }
+        if (ordinal % 5 == 4) {
+            rng.shuffle(x.data, x.size);
+            return;
+        }
+        const std::uint32_t st = next_stamp(ws);
+        const Segment dep_s = singleton(0), dep_e = depot_end();
+        Segment cur = dep_s;
+        int placed = 0;
+        while (placed < n_) {
+            int best1 = -1, best2 = -1;
+            double sc1 = INFINITY, sc2 = INFINITY;
+            for (int u = 1; u <= n_; ++u) if (ws.seen[u] != st) {
+                if (cur.load + std::int64_t(nodes_[u].demand) > std::int64_t(capacity_)) continue;
+                const Segment nxt = concat(cur, singleton(u));
+                const Segment closed = concat(nxt, dep_e);
+                if (closed.tw > 1e-9) continue;
+                const double urgency = nodes_[u].due - (cur.E + cur.dur - cur.tw + distance_at(cur.last, u));
+                const double score = distance_at(cur.last, u) + 0.35 * std::max(0.0, urgency);
+                if (score < sc1) { sc2 = sc1; best2 = best1; sc1 = score; best1 = u; }
+                else if (score < sc2) { sc2 = score; best2 = u; }
+            }
+            if (best1 < 0) {
+                cur = dep_s;
+                for (int u = 1; u <= n_; ++u) if (ws.seen[u] != st) {
+                    const double score = nodes_[u].due + 0.5 * distance_at(0, u);
+                    if (score < sc1) { sc2 = sc1; best2 = best1; sc1 = score; best1 = u; }
+                    else if (score < sc2) { sc2 = score; best2 = u; }
+                }
+            }
+            const int pick = (best2 >= 0 && (ordinal % 2 == 1) && (rng.next() & 1)) ? best2 : best1;
+            cur = concat(cur, singleton(pick));
+            ws.seen[pick] = st;
+            x[placed++] = pick;
+        }
+    }
+    void initialize(ga::Genes x, ga::Random& rng, std::size_t ord) { initialize(x, default_ws_, rng, ord); }
+
+    // Genuine angular-sector SREX (Nagata & Bräysy / Vidal) alternating with Giant-Tour OX.
+    void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget&) const {
+        if (n_ < 3) { ga::copy(a, out); return; }
+        int out_p = 0;
+
+        if (config_.srex_crossover && (rng.next() & 1) == 0) {
+            decode_routes(a, ws);
+            const int Ra = ws.num_routes;
+            if (Ra >= 2) {
+                for (int i = 0; i < n_; ++i) ws.srex_nodes[i] = ws.route_nodes[i];
+                for (int r = 0; r < Ra; ++r) {
+                    ws.srex_start[r] = ws.r_start[r];
+                    ws.srex_len[r] = ws.r_len[r];
+                    ws.srex_angle[r] = route_centroid_angle(ws.srex_nodes.data() + ws.srex_start[r], ws.srex_len[r]);
+                    ws.srex_ord[r] = r;
+                }
+                std::sort(ws.srex_ord.begin(), ws.srex_ord.begin() + Ra, [&](int r1, int r2) {
+                    return ws.srex_angle[r1] == ws.srex_angle[r2] ? r1 < r2 : ws.srex_angle[r1] < ws.srex_angle[r2];
+                });
+
+                decode_routes(b, ws);
+                const int Rb = ws.num_routes;
+                if (Rb >= 2) {
+                    for (int r = 0; r < Rb; ++r) {
+                        ws.r_angle[r] = route_centroid_angle(ws.route_nodes.data() + ws.r_start[r], ws.r_len[r]);
+                        ws.r_order[r] = r;
+                    }
+                    std::sort(ws.r_order.begin(), ws.r_order.begin() + Rb, [&](int r1, int r2) {
+                        return ws.r_angle[r1] == ws.r_angle[r2] ? r1 < r2 : ws.r_angle[r1] < ws.r_angle[r2];
+                    });
+
+                    const int k = 1 + int(rng.index(std::size_t(std::min(Ra, Rb) - 1)));
+                    const int ia = int(rng.index(std::size_t(Ra)));
+                    const double ref_ang = ws.srex_angle[ws.srex_ord[ia]];
+                    int ib = 0;
+                    double best_da = 1e9;
+                    for (int j = 0; j < Rb; ++j) {
+                        const double da = angular_diff(ws.r_angle[ws.r_order[j]], ref_ang);
+                        if (da < best_da) { best_da = da; ib = j; }
+                    }
+                    const std::uint32_t st_a = next_stamp(ws);
+                    int size_sa = 0;
+                    for (int t = 0; t < k; ++t) {
+                        const int ra = ws.srex_ord[(ia + t) % Ra];
+                        for (int p = 0; p < ws.srex_len[ra]; ++p) {
+                            ws.seen[ws.srex_nodes[ws.srex_start[ra] + p]] = st_a;
+                            ++size_sa;
+                        }
+                    }
+                    int best_ib = ib, best_symdiff = 2 * n_;
+                    for (int shift = -1; shift <= 1; ++shift) {
+                        const int cand_ib = (ib + shift + Rb) % Rb;
+                        int overlap = 0, size_sb = 0;
+                        for (int t = 0; t < k; ++t) {
+                            const int rb = ws.r_order[(cand_ib + t) % Rb];
+                            for (int p = 0; p < ws.r_len[rb]; ++p) {
+                                ++size_sb;
+                                if (ws.seen[ws.route_nodes[ws.r_start[rb] + p]] == st_a) ++overlap;
+                            }
+                        }
+                        const int symdiff = size_sa + size_sb - 2 * overlap;
+                        if (symdiff < best_symdiff) { best_symdiff = symdiff; best_ib = cand_ib; }
+                    }
+
+                    const std::uint32_t st_out = next_stamp(ws);
+                    for (int t = 0; t < k; ++t) {
+                        const int rb = ws.r_order[(best_ib + t) % Rb];
+                        for (int p = 0; p < ws.r_len[rb]; ++p) {
+                            const int u = ws.route_nodes[ws.r_start[rb] + p];
+                            out[out_p++] = u;
+                            ws.seen[u] = st_out;
+                        }
+                    }
+                    for (int t = k; t < Ra; ++t) {
+                        const int ra = ws.srex_ord[(ia + t) % Ra];
+                        for (int p = 0; p < ws.srex_len[ra]; ++p) {
+                            const int u = ws.srex_nodes[ws.srex_start[ra] + p];
+                            if (ws.seen[u] != st_out) { out[out_p++] = u; ws.seen[u] = st_out; }
+                        }
+                    }
+                    for (int i = 0; i < n_; ++i) {
+                        const int u = b[i];
+                        if (ws.seen[u] != st_out) { out[out_p++] = u; ws.seen[u] = st_out; }
+                    }
+                }
+            }
+        }
+        if (out_p != n_) {
+            int l = int(rng.index(n_)), r = int(rng.index(n_));
+            if (l > r) std::swap(l, r);
+            const std::uint32_t st2 = next_stamp(ws);
+            for (int i = l; i <= r; ++i) { out[i] = a[i]; ws.seen[a[i]] = st2; }
+            int p = (r + 1 == n_) ? 0 : r + 1, idx = p;
+            for (int j = 0; j < n_; ++j) {
+                const int v = b[idx];
+                if (++idx == n_) idx = 0;
+                if (ws.seen[v] != st2) { out[p] = v; if (++p == n_) p = 0; }
+            }
+        }
+        if (std::equal(out.begin(), out.end(), a.begin()) || rng.unit() < config_.mutation * 0.3) {
+            const int i = int(rng.index(n_)), j = int(rng.index(n_));
+            std::swap(out[i], out[j]);
+        }
+    }
+
+    // Intra-route 1-customer relocation + TRUE O(1) inter-route Relocate(1,0), Swap(1,1) and 2-opt*
+    // using per-route cached prefix/suffix monoid tables (rebuilt only when routes change).
+    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        if (!config_.local_search || n_ < 2 || budget.stopped()) {
+            cost = split_cost(ga::readonly(x), ws, false);
+            return;
+        }
+        const double initial_cost = decode_routes(ga::readonly(x), ws);
+        const Segment dep_s = singleton(0);
+        const Segment dep_e = depot_end();
+
+        auto rebuild_route_monoid = [&](int r) noexcept {
+            const int st = ws.r_start[r], l = ws.r_len[r], off = ws.r_seg_off[r];
+            Segment* pref = ws.all_pref.data() + off;
+            Segment* suff = ws.all_suff.data() + off;
+            pref[0] = dep_s;
+            for (int p = 0; p < l; ++p) pref[p + 1] = concat(pref[p], singleton(ws.route_nodes[st + p]));
+            suff[l] = dep_e;
+            for (int p = l - 1; p >= 0; --p) suff[p] = concat(singleton(ws.route_nodes[st + p]), suff[p + 1]);
+            ws.r_seg[r] = concat(pref[l], dep_e);
+        };
+
+        auto rebuild_all_lookup_and_monoids = [&]() noexcept {
+            int seg_off = 0;
+            for (int r = 0; r < ws.num_routes; ++r) {
+                const int st = ws.r_start[r], l = ws.r_len[r];
+                ws.r_seg_off[r] = seg_off;
+                for (int p = 0; p < l; ++p) {
+                    const int u = ws.route_nodes[st + p];
+                    ws.node_route[u] = r;
+                    ws.node_pos[u] = p;
+                }
+                rebuild_route_monoid(r);
+                seg_off += l + 1;
+            }
+        };
+
+        for (int i = 0; i < n_; ++i) ws.order[i] = i + 1;
+        bool improved = true;
+        int passes = 0;
+
+        while (improved && passes < 10 && !budget.stopped()) {
+            improved = false;
+            ++passes;
+            rng.shuffle(ws.order.data(), std::size_t(n_));
+
+            // 1. Intra-route 1-customer relocation using O(1) prefix/suffix Segment monoid
+            for (int r = 0; r < ws.num_routes && !budget.stopped(); ++r) {
+                const int st = ws.r_start[r], l = ws.r_len[r];
+                if (l < 2) continue;
+                double base_c = route_penalized_cost(ws.r_seg[r]);
+                for (int i = 0; i < l; ++i) {
+                    const int u = ws.route_nodes[st + i];
+                    int k = 0;
+                    for (int p = 0; p < l; ++p) if (p != i) ws.temp[k++] = ws.route_nodes[st + p];
+                    ws.pref_tmp[0] = dep_s;
+                    for (int p = 0; p < l - 1; ++p) ws.pref_tmp[p + 1] = concat(ws.pref_tmp[p], singleton(ws.temp[p]));
+                    ws.suff_tmp[l - 1] = dep_e;
+                    for (int p = l - 2; p >= 0; --p) ws.suff_tmp[p] = concat(singleton(ws.temp[p]), ws.suff_tmp[p + 1]);
+
+                    const Segment su = singleton(u);
+                    int best_pos = -1;
+                    double best_c = base_c - 1e-10;
+                    Segment win_seg = ws.r_seg[r];
+                    for (int pos = 0; pos <= l - 1; ++pos) {
+                        if (pos == i) continue;
+                        if (!budget.tick()) goto finish_vrptw;
+                        const Segment cand = concat(concat(ws.pref_tmp[pos], su), ws.suff_tmp[pos]);
+                        const double cc = route_penalized_cost(cand);
+                        if (cc < best_c) { best_c = cc; best_pos = pos; win_seg = cand; }
+                    }
+                    if (best_pos >= 0) {
+                        for (int p = 0; p < best_pos; ++p) ws.route_nodes[st + p] = ws.temp[p];
+                        ws.route_nodes[st + best_pos] = u;
+                        for (int p = best_pos; p < l - 1; ++p) ws.route_nodes[st + p + 1] = ws.temp[p];
+                        ws.r_seg[r] = win_seg;
+                        base_c = best_c;
+                        ++ws.local_moves;
+                        improved = true;
+                        break;
+                    }
+                }
+            }
+            rebuild_all_lookup_and_monoids();
+
+            // 2. Inter-route Relocate(1,0), Swap(1,1) and 2-opt* evaluated in strict O(1) per candidate!
+            for (int idx = 0; idx < n_ && !budget.stopped(); ++idx) {
+                const int u = ws.order[idx];
+                const int ru = ws.node_route[u], pu = ws.node_pos[u];
+                if (ru < 0 || ws.r_len[ru] <= 0) continue;
+
+                const Segment* pref_u = ws.all_pref.data() + ws.r_seg_off[ru];
+                const Segment* suff_u = ws.all_suff.data() + ws.r_seg_off[ru];
+                const double old_cu = route_penalized_cost(ws.r_seg[ru]);
+                const Segment ru_without_u = concat(pref_u[pu], suff_u[pu + 1]);
+                const double new_cu_rem = route_penalized_cost(ru_without_u);
+
+                const Neighbor* nbs = near_.data() + std::size_t(u) * k_;
+                bool moved = false;
+                for (int q = 0; q < k_ && !moved; ++q) {
+                    const int v = nbs[q].node;
+                    const int rv = ws.node_route[v];
+                    if (rv < 0 || rv == ru || ws.r_len[rv] <= 0) continue;
+                    if (!budget.tick()) goto finish_vrptw;
+                    const int pv = ws.node_pos[v];
+                    const int lv = ws.r_len[rv], sv = ws.r_start[rv];
+                    const double old_cv = route_penalized_cost(ws.r_seg[rv]);
+
+                    const Segment* pref_v = ws.all_pref.data() + ws.r_seg_off[rv];
+                    const Segment* suff_v = ws.all_suff.data() + ws.r_seg_off[rv];
+
+                    // 2a. Inter-route Relocate u before or after v in strict O(1)
+                    if (ws.r_seg[rv].load + std::int64_t(nodes_[u].demand) <= std::int64_t(capacity_)) {
+                        const Segment su = singleton(u);
+                        const Segment cand_before = concat(concat(pref_v[pv], su), suff_v[pv]);
+                        const Segment cand_after = concat(concat(pref_v[pv + 1], su), suff_v[pv + 1]);
+                        const double cb = route_penalized_cost(cand_before);
+                        const double ca = route_penalized_cost(cand_after);
+                        const bool before_win = (cb <= ca);
+                        const double best_cv = before_win ? cb : ca;
+                        if ((old_cu + old_cv) - (new_cu_rem + best_cv) > 1e-10) {
+                            const int target_pos = before_win ? pv : (pv + 1);
+                            int out_off = 0;
+                            for (int r = 0; r < ws.num_routes; ++r) {
+                                const int s = ws.r_start[r], l = ws.r_len[r];
+                                const int new_s = out_off;
+                                if (r == ru) {
+                                    for (int p = 0; p < l; ++p) if (p != pu) ws.temp[out_off++] = ws.route_nodes[s + p];
+                                    ws.r_len[r] = l - 1;
+                                } else if (r == rv) {
+                                    for (int p = 0; p < target_pos; ++p) ws.temp[out_off++] = ws.route_nodes[s + p];
+                                    ws.temp[out_off++] = u;
+                                    for (int p = target_pos; p < l; ++p) ws.temp[out_off++] = ws.route_nodes[s + p];
+                                    ws.r_len[r] = l + 1;
+                                } else {
+                                    for (int p = 0; p < l; ++p) ws.temp[out_off++] = ws.route_nodes[s + p];
+                                }
+                                ws.r_start[r] = new_s;
+                            }
+                            std::copy(ws.temp.begin(), ws.temp.begin() + n_, ws.route_nodes.begin());
+                            rebuild_all_lookup_and_monoids();
+                            ++ws.local_moves;
+                            moved = improved = true;
+                            break;
+                        }
+                    }
+
+                    // 2b. Inter-route Swap(u, v) in strict O(1)
+                    if (ws.r_seg[ru].load - std::int64_t(nodes_[u].demand) + std::int64_t(nodes_[v].demand) <= std::int64_t(capacity_) &&
+                        ws.r_seg[rv].load - std::int64_t(nodes_[v].demand) + std::int64_t(nodes_[u].demand) <= std::int64_t(capacity_)) {
+                        const Segment new_ru = concat(concat(pref_u[pu], singleton(v)), suff_u[pu + 1]);
+                        const Segment new_rv = concat(concat(pref_v[pv], singleton(u)), suff_v[pv + 1]);
+                        const double nc_u = route_penalized_cost(new_ru), nc_v = route_penalized_cost(new_rv);
+                        if ((old_cu + old_cv) - (nc_u + nc_v) > 1e-10) {
+                            ws.route_nodes[ws.r_start[ru] + pu] = v;
+                            ws.route_nodes[sv + pv] = u;
+                            ws.node_route[v] = ru; ws.node_pos[v] = pu;
+                            ws.node_route[u] = rv; ws.node_pos[u] = pv;
+                            rebuild_route_monoid(ru);
+                            rebuild_route_monoid(rv);
+                            ++ws.local_moves;
+                            moved = improved = true;
+                            break;
+                        }
+                    }
+
+                    // 2c. Inter-route 2-opt* (exchange tails after pu and after pv) in strict O(1)
+                    {
+                        const Segment cand_ru = concat(pref_u[pu + 1], suff_v[pv + 1]);
+                        const Segment cand_rv = concat(pref_v[pv + 1], suff_u[pu + 1]);
+                        if (cand_ru.load <= std::int64_t(capacity_) && cand_rv.load <= std::int64_t(capacity_)) {
+                            const double nc_u = route_penalized_cost(cand_ru), nc_v = route_penalized_cost(cand_rv);
+                            if ((old_cu + old_cv) - (nc_u + nc_v) > 1e-10) {
+                                int out_off = 0;
+                                const int su_st = ws.r_start[ru], lu = ws.r_len[ru];
+                                for (int r = 0; r < ws.num_routes; ++r) {
+                                    const int s = ws.r_start[r], l = ws.r_len[r];
+                                    const int new_s = out_off;
+                                    if (r == ru) {
+                                        for (int p = 0; p <= pu; ++p) ws.temp[out_off++] = ws.route_nodes[su_st + p];
+                                        for (int p = pv + 1; p < lv; ++p) ws.temp[out_off++] = ws.route_nodes[sv + p];
+                                    } else if (r == rv) {
+                                        for (int p = 0; p <= pv; ++p) ws.temp[out_off++] = ws.route_nodes[sv + p];
+                                        for (int p = pu + 1; p < lu; ++p) ws.temp[out_off++] = ws.route_nodes[su_st + p];
+                                    } else {
+                                        for (int p = 0; p < l; ++p) ws.temp[out_off++] = ws.route_nodes[s + p];
+                                    }
+                                    ws.r_start[r] = new_s;
+                                    ws.r_len[r] = out_off - new_s;
+                                }
+                                std::copy(ws.temp.begin(), ws.temp.begin() + n_, ws.route_nodes.begin());
+                                rebuild_all_lookup_and_monoids();
+                                ++ws.local_moves;
+                                moved = improved = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+finish_vrptw:
+        int pos = 0;
+        for (int r = 0; r < ws.num_routes; ++r) {
+            const int s = ws.r_start[r], l = ws.r_len[r];
+            for (int p = 0; p < l; ++p) ws.temp[pos++] = ws.route_nodes[s + p];
+        }
+        assert(pos == n_);
+        const double new_cost = split_cost({ws.temp.data(), std::size_t(n_)}, ws, false);
+        if (new_cost <= initial_cost) {
+            std::copy(ws.temp.begin(), ws.temp.begin() + n_, x.begin());
+            cost = new_cost;
+        } else {
+            cost = initial_cost;
+        }
+    }
+    void improve(ga::Genes x, double& cost, ga::Random& rng, ga::Budget& budget) {
+        improve(x, cost, default_ws_, rng, budget);
+    }
+};
+
+} // namespace problems

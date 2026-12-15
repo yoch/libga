@@ -2,11 +2,17 @@
 #define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
 #include "ga/linkage.hpp"
+#include "ga/moqd.hpp"
 #include "ga/real.hpp"
+#include "ga/surrogate.hpp"
 #include "problems/tsp.hpp"
 #include "problems/cvrp.hpp"
+#include "problems/gcp.hpp"
 #include "problems/maxsat.hpp"
+#include "problems/pfsp.hpp"
 #include "problems/qap.hpp"
+#include "problems/ranking.hpp"
+#include "problems/vrptw.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,6 +24,7 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -2222,6 +2229,219 @@ static int audit_final() {
         CHECK(threw_dim && threw_pop);
     }
 
+// SECTION 10: V5 + V6 AUDIT & ORACLES (SepCmaEs, MO/QD, Sparse TSP, PFSP, VRPTW, GCP, Ranking, Surrogate)
+// ============================================================================
+static int audit_v5_v6() {
+    ga::Random rng(202605);
+
+    // 1. SepCmaEs, MapElites, MoeaD resumability & bounds/config validation
+    {
+        struct Sphere4 {
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return -3.0; }
+            double upper(std::size_t) const noexcept { return 3.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 0.0; for (double v : x) s += (v - 0.5) * (v - 0.5); return s;
+            }
+        } sp;
+        ga::real::SepCmaEs<Sphere4> cma(sp, 77);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b1(40), b2(400);
+        cma.run(b1);
+        const auto e1 = cma.evaluations;
+        const double s1 = cma.best_score();
+        cma.run(b2);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(cma.evaluations > e1 && cma.best_score() <= s1);
+
+        struct BadBox {
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return 1.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate(ga::View<const double>) const noexcept { return 0.0; }
+        } bad_box;
+        bool bad_caught = false;
+        try { ga::real::SepCmaEs<BadBox> bad_cma(bad_box, 1); } catch (std::invalid_argument const&) { bad_caught = true; }
+        CHECK(bad_caught);
+
+        // MoeaD resumability & invalid max_replacements == 0 rejection
+        struct BiObj {
+            using Gene = double;
+            std::size_t size() const noexcept { return 4; }
+            std::size_t num_objectives() const noexcept { return 2; }
+            void initialize(ga::View<double> x, ga::Random& r, std::size_t) const { for (double& v : x) v = r.unit(); }
+            void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+                f[0] = x[0]; f[1] = 1.0 - x[0] + x[1] * x[1];
+            }
+            void crossover(ga::View<const double> a, ga::View<const double> b, ga::View<double> out, ga::Random& r, ga::Budget&) const {
+                ga::real::sbx_crossover(a, b, out, 0.0, 1.0, 15.0, r);
+            }
+            void mutate(ga::View<double> x, ga::Random& r) const { ga::real::polynomial_mutation(x, 0.0, 1.0, 0.25, 15.0, r); }
+        } bi;
+        bool bad_mo = false;
+        try { ga::MoeadConfig mc; mc.max_replacements = 0; ga::MoeaD<BiObj> m(bi, 1, mc); } catch (std::invalid_argument const&) { bad_mo = true; }
+        CHECK(bad_mo);
+        ga::MoeadConfig mc; mc.subproblems = 10; mc.neighborhood = 4;
+        ga::MoeaD<BiObj> mo(bi, 7, mc);
+        ga::Budget mb1(3), mb2(200);
+        mo.run(mb1);
+        CHECK(mo.population_size() == 3 && mo.evaluations == 3);
+        mo.run(mb2);
+        CHECK(mo.population_size() == 10 && mo.evaluations == 203);
+    }
+
+    // 2. Sparse TSP degenerate collinear (span_x == 0 / span_y == 0) + exact O(N^2) k-NN oracle
+    {
+        const int n = 2010;
+        std::vector<problems::Point> vert(n);
+        for (int i = 0; i < n; ++i) vert[i] = {42.0, rng.unit() * 1e6};
+        problems::TspConfig cfg; cfg.neighbours = 8;
+        problems::Tsp vtsp(vert, false, cfg);
+        CHECK(vtsp.is_sparse());
+        std::vector<int> cand(n);
+        for (int u : {0, 17, 500, 1999, 2009}) {
+            std::iota(cand.begin(), cand.end(), 0);
+            std::partial_sort(cand.begin(), cand.begin() + 9, cand.end(), [&](int a, int b) {
+                if (a == u || b == u) return a == u && b != u;
+                const double da = vtsp.distance_at(u, a), db = vtsp.distance_at(u, b);
+                return da == db ? a < b : da < db;
+            });
+            for (int q = 0; q < 8; ++q) CHECK(vtsp.neighbour_city(u, q) == cand[q + 1]);
+        }
+    }
+
+    // 3. VRPTW: non-zero depot.service & depot.ready monoid exactness, 64-bit loads, true O(1) monoid improve & thread safety
+    {
+        problems::VrptwNode depot{25.0, 25.0, 0, 12.0, 500.0, 7.5};
+        std::vector<problems::VrptwNode> cust(12);
+        for (int i = 0; i < 12; ++i) {
+            const double r = 25.0 + rng.unit() * 120.0;
+            cust[i] = {rng.unit() * 50.0, rng.unit() * 50.0, 2 + int(rng.index(6)), r, r + 40.0 + rng.unit() * 60.0, 4.0};
+        }
+        const problems::Vrptw vrptw(depot, cust, 20, false);
+        const auto dep_s = vrptw.singleton(0), dep_e = vrptw.depot_end();
+        std::vector<int> ids(12); std::iota(ids.begin(), ids.end(), 1);
+        for (int t = 0; t < 50; ++t) {
+            rng.shuffle(ids.data(), 12);
+            const int len = 1 + int(rng.index(7));
+            const auto ex = vrptw.simulate_route_exact(ids.data(), len);
+            auto seg = dep_s;
+            for (int i = 0; i < len; ++i) seg = vrptw.concat(seg, vrptw.singleton(ids[i]));
+            seg = vrptw.concat(seg, dep_e);
+            CHECK(seg.load == ex.load && std::abs(seg.dist - ex.dist) < 1e-9 && std::abs(seg.tw - ex.tw) < 1e-9);
+        }
+        // 64-bit load test (no int32 signed overflow on 1.5e9 demands)
+        problems::VrptwNode d64{0, 0, 0, 0, 1000, 0};
+        std::vector<problems::VrptwNode> c64 = {{10,0,1500000000,0,500,0}, {20,0,1500000000,0,500,0}, {30,0,1500000000,0,500,0}};
+        problems::Vrptw v64(d64, c64, 1800000000, true);
+        auto w64 = v64.make_workspace();
+        int g64[3] = {1, 2, 3};
+        v64.decode_routes({g64, 3}, w64);
+        CHECK(w64.num_routes == 3);
+
+        // Concurrent std::thread sharing const Vrptw
+        double sc1 = 0, sc2 = 0;
+        std::thread t1([&] { ga::Engine<const problems::Vrptw> e(vrptw, 55); ga::Budget b(8000); e.run(b); sc1 = e.best_score(); });
+        std::thread t2([&] { ga::Engine<const problems::Vrptw> e(vrptw, 55); ga::Budget b(8000); e.run(b); sc2 = e.best_score(); });
+        t1.join(); t2.join();
+        CHECK(sc1 == sc2);
+    }
+
+    // 4. GCP: k=2 bipartite TabuCol + canonical hash/same + concurrent const sharing
+    {
+        std::vector<std::pair<int, int>> bip_edges;
+        for (int u = 0; u < 10; ++u) for (int v = 10; v < 20; ++v) if ((u + v) % 3 != 0) bip_edges.emplace_back(u, v);
+        const problems::Gcp gcp(20, 2, bip_edges);
+        double g1 = -1, g2 = -1;
+        std::thread t1([&] { ga::Engine<const problems::Gcp> e(gcp, 19); ga::Budget b(8000); e.run(b); g1 = e.best_score(); });
+        std::thread t2([&] { ga::Engine<const problems::Gcp> e(gcp, 19); ga::Budget b(8000); e.run(b); g2 = e.best_score(); });
+        t1.join(); t2.join();
+        CHECK(g1 == 0.0 && g2 == 0.0);
+    }
+
+    // 5. PFSP: stale cost ignored in improve() + concurrent const sharing
+    {
+        std::vector<int> proc(12 * 4);
+        for (int& p : proc) p = 1 + int(rng.index(50));
+        const problems::Pfsp pfsp(12, 4, proc);
+        auto ws = pfsp.make_workspace();
+        std::vector<int> x(12); std::iota(x.begin(), x.end(), 0);
+        double bogus_cost = -999999.0;
+        ga::Budget b(2000);
+        pfsp.improve({x.data(), 12}, bogus_cost, ws, rng, b);
+        CHECK(std::abs(bogus_cost - pfsp.evaluate({x.data(), 12}, ws)) < 1e-9);
+        double p1 = 0, p2 = 0;
+        std::thread t1([&] { ga::Engine<const problems::Pfsp> e(pfsp, 23); ga::Budget bg(5000); e.run(bg); p1 = e.best_score(); });
+        std::thread t2([&] { ga::Engine<const problems::Pfsp> e(pfsp, 23); ga::Budget bg(5000); e.run(bg); p2 = e.best_score(); });
+        t1.join(); t2.join();
+        CHECK(p1 == p2);
+    }
+
+    // 6. RankingCalibration: concurrent const Scratch thread-safety + NaN rejection
+    {
+        std::vector<problems::RankingQuery> qs = {{4, {3, 2, 1, 0}, {4,1, 3,2, 2,3, 1,4}}};
+        const problems::RankingCalibration rk(2, qs, 3, -1.0, 5.0);
+        double w[2] = {2.0, -0.5};
+        double r1 = 0, r2 = 0;
+        std::thread t1([&] { auto sc = rk.make_scratch(); r1 = rk.evaluate_ndcg({w, 2}, sc); });
+        std::thread t2([&] { auto sc = rk.make_scratch(); r2 = rk.evaluate_ndcg({w, 2}, sc); });
+        t1.join(); t2.join();
+        CHECK(r1 == r2 && std::abs(r1 - 1.0) < 1e-9);
+        bool nan_caught = false;
+        try { auto sc = rk.make_scratch(); double nw[2] = {std::numeric_limits<double>::quiet_NaN(), 1.0}; (void)rk.evaluate_ndcg({nw, 2}, sc); }
+        catch (std::domain_error const&) { nan_caught = true; }
+        CHECK(nan_caught);
+    }
+
+    // 7. V6 Surrogate: scale-invariant Copula monotonicity at 1e-20 scale, concurrent const QueryScratch,
+    //    resumability of BayesOpt / SurrogateLShade / SurrogateSepCmaEs, and Lehmer overflow safety!
+    {
+        struct Box3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -1.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+        } b3;
+        ga::surrogate::RankGpModel gp_raw(3), gp_tiny(3);
+        gp_raw.reset(b3); gp_tiny.reset(b3);
+        for (int i = 0; i < 16; ++i) {
+            double x[3] = {-1.0 + 2.0 * rng.unit(), -1.0 + 2.0 * rng.unit(), -1.0 + 2.0 * rng.unit()};
+            const double y = x[0] * x[0] + 2.0 * x[1] * x[1] + 3.0 * x[2] * x[2] + 0.1;
+            gp_raw.add_sample({x, 3}, y);
+            gp_tiny.add_sample({x, 3}, y * 1e-20); // Must NOT collapse into ties!
+        }
+        CHECK(gp_raw.fit() && gp_tiny.fit());
+        const ga::surrogate::RankGpModel& cgp_raw = gp_raw;
+        const ga::surrogate::RankGpModel& cgp_tiny = gp_tiny;
+        double xq[3] = {0.1, -0.2, 0.3};
+        double m1 = 0, s1 = 0, m2 = 0, s2 = 0;
+        std::thread t1([&] { auto q = cgp_raw.make_query_scratch(); cgp_raw.predict({xq, 3}, m1, s1, q); });
+        std::thread t2([&] { auto q = cgp_tiny.make_query_scratch(); cgp_tiny.predict({xq, 3}, m2, s2, q); });
+        t1.join(); t2.join();
+        CHECK(std::abs(m1 - m2) < 1e-12 && std::abs(s1 - s2) < 1e-12 && s1 >= 0.0 && s1 <= 1.0 + 1e-12);
+
+        // Resumability & strict 1-tick == 1-eval across all 3 surrogate optimizers + huge-scale Lehmer safety
+        struct HugeSphere3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 0.0; for (double v : x) s += (v - 0.25) * (v - 0.25);
+                return s * 1e200; // Huge objective scale tests Lehmer max_gain normalization!
+            }
+        } hs3;
+
+        ga::surrogate::BayesOpt<HugeSphere3> bo(hs3, 17);
+        ga::surrogate::SurrogateLShade<HugeSphere3> sl(hs3, 17);
+        ga::surrogate::SurrogateSepCmaEs<HugeSphere3> sc(hs3, 17);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b_bo1(20), b_bo2(30); bo.run(b_bo1); bo.run(b_bo2);
+        ga::Budget b_sl1(20), b_sl2(30); sl.run(b_sl1); sl.run(b_sl2);
+        ga::Budget b_sc1(20), b_sc2(30); sc.run(b_sc1); sc.run(b_sc2);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(bo.evaluations == 50 && std::isfinite(bo.best_score()));
+        CHECK(sl.evaluations == 50 && std::isfinite(sl.best_score()));
+        CHECK(sc.evaluations == 50 && std::isfinite(sc.best_score()));
+    }
     return 0;
 }
 
@@ -2236,6 +2456,7 @@ int main() {
     if (audit_r2_cvrp() != 0) return 1;
     if (audit_r2_untouched() != 0) return 1;
     if (audit_final() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final).\n";
+    if (audit_v5_v6() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6).\n";
     return 0;
 }

@@ -1,12 +1,18 @@
 #define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
 #include "ga/linkage.hpp"
+#include "ga/moqd.hpp"
 #include "ga/real.hpp"
+#include "ga/surrogate.hpp"
 #include "problems/assignment.hpp"
 #include "problems/cvrp.hpp"
+#include "problems/gcp.hpp"
 #include "problems/maxsat.hpp"
+#include "problems/pfsp.hpp"
 #include "problems/qap.hpp"
+#include "problems/ranking.hpp"
 #include "problems/tsp.hpp"
+#include "problems/vrptw.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -839,6 +845,534 @@ static void assignment_tests() {
     CHECK(extreme.evaluate({genes.data(), 2}) == 0);
 }
 
+static void pfsp_tests() {
+    ga::Random rng(5001);
+    for (int m : {1, 3, 7, 12}) {
+        const int n = 22;
+        std::vector<int> proc(std::size_t(n) * m);
+        for (int& p : proc) p = int(rng.index(100));
+        problems::Pfsp pfsp(n, m, proc);
+        auto ws = pfsp.make_workspace();
+        std::vector<int> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        rng.shuffle(perm.data(), perm.size());
+
+        std::vector<int> seq(n + 1, 0);
+        for (int L = 0; L < n; ++L) {
+            const int u = perm[L];
+            std::vector<int> saved(seq.begin(), seq.begin() + L);
+            const int fast_best = pfsp.insert_best_position({seq.data(), std::size_t(L + 1)}, L, u, ws);
+
+            int naive_best = std::numeric_limits<int>::max();
+            int naive_pos = 0;
+            for (int pos = 0; pos <= L; ++pos) {
+                std::vector<int> cand = saved;
+                cand.insert(cand.begin() + pos, u);
+                const int c = pfsp.makespan(cand.data(), L + 1, ws);
+                if (c < naive_best) { naive_best = c; naive_pos = pos; }
+            }
+            CHECK(fast_best == naive_best);
+            CHECK(seq[naive_pos] == u);
+            CHECK(pfsp.makespan(seq.data(), L + 1, ws) == naive_best);
+        }
+    }
+    {
+        const int n = 7, m = 5;
+        std::vector<int> proc(n * m);
+        for (int& p : proc) p = 5 + int(rng.index(90));
+        problems::Pfsp pfsp(n, m, proc);
+        std::vector<int> p = {0, 1, 2, 3, 4, 5, 6};
+        double exact_cmax = INFINITY;
+        do { exact_cmax = std::min(exact_cmax, pfsp.evaluate({p.data(), std::size_t(n)})); } while (std::next_permutation(p.begin(), p.end()));
+        ga::Engine<const problems::Pfsp> eng(pfsp, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(15000);
+        eng.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(pfsp.valid(eng.best()));
+        CHECK(std::abs(eng.best_score() - exact_cmax) < 1e-9);
+    }
+}
+
+static void vrptw_tests() {
+    ga::Random rng(5002);
+    {
+        problems::VrptwNode depot{50.0, 50.0, 0, 10.0, 260.0, 0.0};
+        const int n = 18;
+        std::vector<problems::VrptwNode> cust(n);
+        for (int i = 0; i < n; ++i) {
+            const double r = 10.0 + rng.unit() * 180.0;
+            const double w = 8.0 + rng.unit() * 55.0;
+            cust[i] = {rng.unit() * 100.0, rng.unit() * 100.0, 2 + int(rng.index(9)), r, r + w, 5.0 + rng.unit() * 10.0};
+        }
+        problems::Vrptw vrptw(depot, cust, 35, false);
+        const auto dep_s = vrptw.singleton(0), dep_e = vrptw.depot_end();
+        std::vector<int> all_ids(n);
+        std::iota(all_ids.begin(), all_ids.end(), 1);
+        for (int trial = 0; trial < 250; ++trial) {
+            rng.shuffle(all_ids.data(), all_ids.size());
+            const int len = 1 + int(rng.index(10));
+            const auto exact = vrptw.simulate_route_exact(all_ids.data(), len);
+
+            auto left_s = dep_s;
+            for (int i = 0; i < len; ++i) left_s = vrptw.concat(left_s, vrptw.singleton(all_ids[i]));
+            left_s = vrptw.concat(left_s, dep_e);
+
+            auto right_s = dep_e;
+            for (int i = len - 1; i >= 0; --i) right_s = vrptw.concat(vrptw.singleton(all_ids[i]), right_s);
+            right_s = vrptw.concat(dep_s, right_s);
+
+            CHECK(left_s.load == exact.load && right_s.load == exact.load);
+            CHECK(std::abs(left_s.dist - exact.dist) < 1e-9 && std::abs(right_s.dist - exact.dist) < 1e-9);
+            CHECK(std::abs(left_s.tw - exact.tw) < 1e-9 && std::abs(right_s.tw - exact.tw) < 1e-9);
+
+            if (len >= 3) {
+                const int c1 = 1 + int(rng.index(len - 2));
+                const int c2 = c1 + 1 + int(rng.index(len - c1));
+                auto p_seg = dep_s;
+                for (int i = 0; i < c1; ++i) p_seg = vrptw.concat(p_seg, vrptw.singleton(all_ids[i]));
+                auto m_seg = vrptw.singleton(all_ids[c1]);
+                for (int i = c1 + 1; i < c2; ++i) m_seg = vrptw.concat(m_seg, vrptw.singleton(all_ids[i]));
+                auto s_seg = dep_e;
+                for (int i = len - 1; i >= c2; --i) s_seg = vrptw.concat(vrptw.singleton(all_ids[i]), s_seg);
+                const auto comb = vrptw.concat(vrptw.concat(p_seg, m_seg), s_seg);
+                CHECK(std::abs(comb.dist - exact.dist) < 1e-9 && std::abs(comb.tw - exact.tw) < 1e-9);
+            }
+        }
+    }
+    {
+        problems::VrptwNode depot{50.0, 50.0, 0, 0.0, 400.0, 0.0};
+        std::vector<problems::VrptwNode> cust = {
+            {20.0, 80.0, 6, 15.0, 70.0, 10.0},
+            {25.0, 82.0, 5, 45.0, 110.0, 10.0},
+            {80.0, 20.0, 7, 20.0, 85.0, 10.0},
+            {82.0, 24.0, 4, 60.0, 130.0, 10.0},
+            {15.0, 20.0, 6, 30.0, 95.0, 10.0},
+            {18.0, 25.0, 5, 75.0, 150.0, 10.0}
+        };
+        problems::Vrptw vrptw(depot, cust, 12, true);
+        auto ws = vrptw.make_workspace();
+        const int g1[6] = {1, 2, 3, 4, 5, 6};
+        const int g2[6] = {5, 6, 1, 2, 3, 4};
+        CHECK(vrptw.hash({g1, 6}, ws) == vrptw.hash({g2, 6}, ws));
+        CHECK(vrptw.distance({g1, 6}, {g2, 6}, ws) == 0.0);
+
+        std::vector<int> p = {1, 2, 3, 4, 5, 6};
+        double exact_best = INFINITY;
+        do { exact_best = std::min(exact_best, vrptw.evaluate({p.data(), 6}, ws)); } while (std::next_permutation(p.begin(), p.end()));
+        ga::Engine<const problems::Vrptw> eng(vrptw, 77);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(30000);
+        eng.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(vrptw.valid(eng.best()));
+        CHECK(std::abs(eng.best_score() - exact_best) < 1e-8);
+        vrptw.decode_routes(eng.best(), ws);
+        for (int r = 0; r < ws.num_routes; ++r) CHECK(ws.r_seg[r].tw == 0.0 && ws.r_seg[r].load <= 12);
+    }
+}
+
+static void gcp_tests() {
+    ga::Random rng(5003);
+    const int V = 45, K = 5;
+    std::vector<std::pair<int, int>> edges;
+    for (int u = 0; u < K; ++u) for (int v = u + 1; v < K; ++v) edges.emplace_back(u, v);
+    for (int u = 0; u < V; ++u) {
+        for (int v = u + 1; v < V; ++v) {
+            if ((u % K) != (v % K) && rng.unit() < 0.45) edges.emplace_back(u, v);
+        }
+    }
+    problems::Gcp gcp(V, K, edges);
+    auto ws = gcp.make_workspace();
+    std::vector<int> c1(V), c2(V);
+    const int perm_c[5] = {3, 0, 4, 1, 2};
+    for (int v = 0; v < V; ++v) {
+        c1[v] = int(rng.index(K));
+        c2[v] = perm_c[c1[v]];
+    }
+    // Canonical-invariant hash & same must hold even BEFORE calling canonicalize!
+    CHECK(gcp.hash({c1.data(), V}, ws) == gcp.hash({c2.data(), V}, ws));
+    CHECK(gcp.same({c1.data(), V}, {c2.data(), V}, ws));
+    gcp.canonicalize({c1.data(), V}, ws);
+    gcp.canonicalize({c2.data(), V}, ws);
+    CHECK(c1 == c2);
+
+    ga::Engine<const problems::Gcp> eng(gcp, 123);
+    const auto a0 = ga::alloc::current();
+    ga::Budget b(40000);
+    eng.run(b);
+    CHECK(ga::alloc::current() == a0);
+    CHECK(gcp.valid(eng.best()));
+    CHECK(eng.best_score() == 0.0);
+    for (auto const& [u, v] : edges) CHECK(eng.best()[u] != eng.best()[v]);
+}
+
+static void ranking_and_sepcma_tests() {
+    struct ScaledEllipsoid {
+        std::size_t size() const noexcept { return 12; }
+        double lower(std::size_t) const noexcept { return -5.0; }
+        double upper(std::size_t) const noexcept { return 5.0; }
+        double evaluate(ga::View<const double> x) const noexcept {
+            double s = 0.0;
+            for (std::size_t i = 0; i < x.size; ++i) {
+                const double w = std::pow(10.0, 6.0 * double(i) / double(x.size - 1));
+                const double d = x[i] - 0.7;
+                s += w * d * d;
+            }
+            return s;
+        }
+    } ellip;
+
+    {
+        ga::real::SepCmaEs<ScaledEllipsoid> cma0(ellip, 11);
+        ga::Budget b0(0);
+        cma0.run(b0);
+        CHECK(cma0.evaluations == 1 && std::isfinite(cma0.best_score()));
+
+        ga::real::SepCmaEs<ScaledEllipsoid> cma(ellip, 29);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(25000);
+        cma.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(cma.best_score() < 1e-8);
+    }
+
+    ga::Random rng(5004);
+    {
+        const std::size_t F72 = 72;
+        std::vector<problems::RankingQuery> q72(8);
+        for (int qi = 0; qi < 8; ++qi) {
+            q72[qi].num_docs = 10;
+            q72[qi].relevance = {3, 2, 2, 1, 1, 0, 0, 0, 0, 0};
+            q72[qi].features.resize(10 * F72);
+            for (int d = 0; d < 10; ++d)
+                for (std::size_t j = 0; j < F72; ++j)
+                    q72[qi].features[std::size_t(d) * F72 + j] = (j < 6 ? (10 - d) * 0.3 : 0.0) + rng.unit() * 0.2;
+        }
+        problems::RankingCalibration p72(F72, q72, 5, -2.0, 2.0);
+        using Brkga72 = ga::real::BrkgaProblem<problems::RankingCalibration, ga::Objective::maximize>;
+        Brkga72 bp72(p72);
+        ga::Engine<Brkga72, ga::Objective::maximize> eng72(bp72, 103);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b72(600);
+        eng72.run(b72);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(eng72.best_score() > 0.85);
+    }
+
+    const std::size_t F = 10;
+    const double true_w[10] = {4.2, 2.8, -1.4, 3.1, 0.0, -0.9, 2.2, 1.5, 0.0, 3.6};
+    std::vector<problems::RankingQuery> queries(25);
+    for (int qi = 0; qi < 25; ++qi) {
+        const int D = 18;
+        queries[qi].num_docs = D;
+        queries[qi].relevance.resize(D);
+        queries[qi].features.resize(std::size_t(D) * F);
+        std::vector<std::pair<double, int>> latent(D);
+        for (int d = 0; d < D; ++d) {
+            double lat = 0.0;
+            for (std::size_t j = 0; j < F; ++j) {
+                const double fv = rng.unit() * 2.0;
+                queries[qi].features[std::size_t(d) * F + j] = fv;
+                lat += true_w[j] * fv;
+            }
+            latent[d] = {lat, d};
+        }
+        std::sort(latent.begin(), latent.end(), std::greater<std::pair<double, int>>());
+        for (int r = 0; r < D; ++r) {
+            queries[qi].relevance[latent[r].second] = (r == 0) ? 3 : (r < 3 ? 2 : (r < 6 ? 1 : 0));
+        }
+    }
+    problems::RankingCalibration rank_prob(F, queries, 5, -2.0, 5.0);
+    CHECK(std::abs(rank_prob.evaluate({true_w, F}) - 1.0) < 1e-9);
+
+    {
+        ga::real::LShadeConfig lcfg; lcfg.init_pop = 32;
+        ga::real::LShade<problems::RankingCalibration, ga::Objective::maximize> ls(rank_prob, 101, lcfg);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(3000);
+        ls.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(ls.best_score() > 0.94);
+    }
+    {
+        ga::real::SepCmaEs<problems::RankingCalibration, ga::Objective::maximize> sc(rank_prob, 102);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(3000);
+        sc.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(sc.best_score() > 0.94);
+    }
+    {
+        using Brkga = ga::real::BrkgaProblem<problems::RankingCalibration, ga::Objective::maximize>;
+        Brkga bp(rank_prob);
+        ga::Engine<Brkga, ga::Objective::maximize> eng(bp, 103);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(3000);
+        eng.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(eng.best_score() > 0.92);
+    }
+}
+
+static void moqd_tests() {
+    struct RastriginQD {
+        using Gene = double;
+        std::size_t size() const noexcept { return 6; }
+        std::size_t descriptor_dim() const noexcept { return 2; }
+        void initialize(ga::View<double> x, ga::Random& rng, std::size_t) const {
+            for (std::size_t i = 0; i < x.size; ++i) x[i] = -5.12 + rng.unit() * 10.24;
+        }
+        double evaluate(ga::View<const double> x, ga::View<double> desc) const noexcept {
+            desc[0] = (x[0] + 5.12) / 10.24;
+            desc[1] = (x[1] + 5.12) / 10.24;
+            double s = 10.0 * double(x.size);
+            for (std::size_t i = 0; i < x.size; ++i)
+                s += x[i] * x[i] - 10.0 * std::cos(6.283185307179586 * x[i]);
+            return s;
+        }
+        void crossover(ga::View<const double> a, ga::View<const double> b, ga::View<double> out,
+                       ga::Random& rng, ga::Budget&) const {
+            ga::real::sbx_crossover(a, b, out, -5.12, 5.12, 12.0, rng);
+        }
+        void mutate(ga::View<double> x, ga::Random& rng) const {
+            ga::real::polynomial_mutation(x, -5.12, 5.12, 0.30, 15.0, rng);
+        }
+    } qd_prob;
+
+    ga::MapElites<RastriginQD, ga::Objective::minimize> me(qd_prob, 707, 10, 64);
+    const auto a0 = ga::alloc::current();
+    ga::Budget qd_b(12000);
+    me.run(qd_b);
+    CHECK(ga::alloc::current() == a0);
+    CHECK(me.capacity() == 100 && me.coverage() >= 0.85);
+    CHECK(me.best_score() < 8.0 && me.qd_score(200.0) > 0.0);
+
+    struct Zdt1 {
+        using Gene = double;
+        std::size_t size() const noexcept { return 12; }
+        std::size_t num_objectives() const noexcept { return 2; }
+        void initialize(ga::View<double> x, ga::Random& rng, std::size_t) const {
+            for (std::size_t i = 0; i < x.size; ++i) x[i] = rng.unit();
+        }
+        void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+            const double f1 = x[0];
+            double sum = 0.0;
+            for (std::size_t i = 1; i < x.size; ++i) sum += x[i];
+            const double g = 1.0 + 9.0 * sum / double(x.size - 1);
+            f[0] = f1;
+            f[1] = g * (1.0 - std::sqrt(std::max(0.0, f1 / g)));
+        }
+        void crossover(ga::View<const double> a, ga::View<const double> b, ga::View<double> out,
+                       ga::Random& rng, ga::Budget&) const {
+            ga::real::sbx_crossover(a, b, out, 0.0, 1.0, 15.0, rng);
+        }
+        void mutate(ga::View<double> x, ga::Random& rng) const {
+            ga::real::polynomial_mutation(x, 0.0, 1.0, 1.0 / 12.0, 20.0, rng);
+        }
+    } zdt1;
+
+    ga::MoeadConfig mcfg;
+    mcfg.subproblems = 40;
+    mcfg.neighborhood = 8;
+    ga::MoeaD<Zdt1> moead(zdt1, 808, mcfg);
+    const auto a1 = ga::alloc::current();
+    ga::Budget mo_b(16000);
+    moead.run(mo_b);
+    CHECK(ga::alloc::current() == a1);
+    double front_err = 0.0, min_f1 = 1.0, max_f1 = 0.0;
+    for (std::size_t i = 0; i < moead.population_size(); ++i) {
+        const auto f = moead.member_objectives(i);
+        min_f1 = std::min(min_f1, f[0]);
+        max_f1 = std::max(max_f1, f[0]);
+        front_err += std::abs(f[1] - (1.0 - std::sqrt(std::max(0.0, f[0]))));
+    }
+    front_err /= double(moead.population_size());
+    CHECK(front_err < 0.02 && min_f1 < 0.08 && max_f1 > 0.90);
+}
+
+static void sparse_tsp_tests() {
+    ga::Random rng(5005);
+    const int n = 2100;
+    std::vector<problems::Point> pts(n);
+    for (int i = 0; i < n; ++i) {
+        if (i < 1400) {
+            const double cx = (i % 7) * 300.0, cy = ((i / 7) % 5) * 300.0;
+            pts[i] = {cx + rng.normal() * 25.0, cy + rng.normal() * 25.0};
+        } else if (i < 2095) {
+            pts[i] = {rng.unit() * 2000.0, rng.unit() * 1500.0};
+        } else {
+            pts[i] = pts[i - 10];
+        }
+    }
+
+    for (bool integer_d : {false, true}) {
+        problems::TspConfig cfg;
+        cfg.neighbours = 16;
+        problems::Tsp tsp(pts, integer_d, cfg);
+        CHECK(tsp.is_sparse());
+        const int k = tsp.num_neighbours();
+        std::vector<int> cand(n);
+        for (int idx = 0; idx < 40; ++idx) {
+            const int u = (idx < 35) ? (idx * 59) % n : (2095 + (idx - 35));
+            std::iota(cand.begin(), cand.end(), 0);
+            std::partial_sort(cand.begin(), cand.begin() + k + 1, cand.end(), [&](int a, int b) {
+                if (a == u || b == u) return a == u && b != u;
+                const double da = tsp.distance_at(u, a), db = tsp.distance_at(u, b);
+                return da == db ? a < b : da < db;
+            });
+            for (int q = 0; q < k; ++q) {
+                CHECK(tsp.neighbour_city(u, q) == cand[q + 1]);
+                CHECK(std::abs(tsp.neighbour_dist(u, q) - tsp.distance_at(u, cand[q + 1])) < 1e-12);
+            }
+        }
+    }
+
+    problems::Tsp tsp(pts, true);
+    ga::Config gcfg; gcfg.population = 10; gcfg.crowding = true; gcfg.diversity = false;
+    ga::Engine<const problems::Tsp> eng(tsp, 99, gcfg);
+    const auto a0 = ga::alloc::current();
+    ga::Budget b(250000);
+    eng.run(b);
+    CHECK(ga::alloc::current() == a0);
+    CHECK(tsp.valid(eng.best()));
+    CHECK(std::abs(eng.best_score() - tsp.evaluate(eng.best())) < 1e-8);
+}
+
+static void surrogate_tests() {
+    for (int i = 1; i < 1000; ++i) {
+        const double p = double(i) / 1000.0;
+        const double z = ga::surrogate::detail::norm_inv_cdf(p);
+        CHECK(std::abs(ga::surrogate::detail::norm_cdf(z) - p) < 1e-8);
+    }
+
+    struct Box4D {
+        std::size_t size() const noexcept { return 4; }
+        double lower(std::size_t) const noexcept { return -2.0; }
+        double upper(std::size_t) const noexcept { return 2.0; }
+    } box4;
+
+    {
+        ga::surrogate::SurrogateConfig scfg;
+        scfg.max_archive = 16;
+        scfg.transform = ga::surrogate::TargetTransform::rank_normal;
+        ga::surrogate::RankGpModel gp1(4, scfg), gp2(4, scfg);
+        gp1.reset(box4); gp2.reset(box4);
+
+        ga::Random rng(6001);
+        const auto a0 = ga::alloc::current();
+        for (int i = 0; i < 28; ++i) {
+            double x[4]; double raw_y = 1.0;
+            for (int d = 0; d < 4; ++d) { x[d] = -2.0 + rng.unit() * 4.0; raw_y += (d + 1) * x[d] * x[d]; }
+            const double mono_y = std::exp(0.25 * raw_y) + 500.0 * raw_y * raw_y * raw_y;
+            gp1.add_sample({x, 4}, raw_y);
+            gp2.add_sample({x, 4}, mono_y);
+        }
+        CHECK(gp1.fit() && gp2.fit());
+        CHECK(gp1.size() == 16 && gp2.size() == 16);
+
+        for (int q = 0; q < 40; ++q) {
+            double xq[4];
+            for (int d = 0; d < 4; ++d) xq[d] = -2.0 + rng.unit() * 4.0;
+            double m1 = 0.0, s1 = 0.0, m2 = 0.0, s2 = 0.0;
+            gp1.predict({xq, 4}, m1, s1);
+            gp2.predict({xq, 4}, m2, s2);
+            CHECK(std::isfinite(m1) && std::isfinite(s1) && s1 >= 0.0 && s1 <= 1.0 + 1e-12);
+            CHECK(std::abs(m1 - m2) < 1e-12 && std::abs(s1 - s2) < 1e-12);
+            CHECK(std::abs(gp1.expected_improvement({xq, 4}) - gp2.expected_improvement({xq, 4})) < 1e-12);
+            CHECK(std::abs(gp1.lcb({xq, 4}) - gp2.lcb({xq, 4})) < 1e-12);
+        }
+        CHECK(ga::alloc::current() == a0);
+    }
+
+    {
+        ga::surrogate::SurrogateConfig scfg;
+        scfg.max_archive = 24;
+        scfg.transform = ga::surrogate::TargetTransform::standardized;
+        scfg.nugget = 1e-8;
+        scfg.ard_lengthscales = false;
+        ga::surrogate::RankGpModel gp(4, scfg);
+        gp.reset(box4);
+        double obs_x[4] = {0.2, -0.3, 0.4, -0.1};
+        gp.add_sample({obs_x, 4}, 1.25);
+        ga::Random rng(6002);
+        for (int i = 0; i < 12; ++i) {
+            double x[4] = {-1.5 + rng.unit(), -1.5 + rng.unit(), -1.5 + rng.unit(), -1.5 + rng.unit()};
+            gp.add_sample({x, 4}, 5.0 + double(i));
+        }
+        CHECK(gp.fit());
+        double mu_obs = 0.0, sd_obs = 1.0, mu_far = 0.0, sd_far = 1.0;
+        gp.predict({obs_x, 4}, mu_obs, sd_obs);
+        const double far_x[4] = {1.95, 1.95, 1.95, 1.95};
+        gp.predict({far_x, 4}, mu_far, sd_far);
+        CHECK(sd_obs < 0.01 && sd_far > 0.35 && mu_obs < mu_far);
+    }
+
+    struct Hartmann6 {
+        std::size_t size() const noexcept { return 6; }
+        double lower(std::size_t) const noexcept { return 0.0; }
+        double upper(std::size_t) const noexcept { return 1.0; }
+        double evaluate(ga::View<const double> x) const noexcept {
+            static constexpr double alpha[4] = {1.0, 1.2, 3.0, 3.2};
+            static constexpr double A[4][6] = {
+                {10.0, 3.0, 17.0, 3.5, 1.7, 8.0},
+                {0.05, 10.0, 17.0, 0.1, 8.0, 14.0},
+                {3.0, 3.5, 1.7, 10.0, 17.0, 8.0},
+                {17.0, 8.0, 0.05, 10.0, 0.1, 14.0}
+            };
+            static constexpr double P[4][6] = {
+                {0.1312, 0.1696, 0.5569, 0.0124, 0.8283, 0.5886},
+                {0.2329, 0.4135, 0.8307, 0.3736, 0.1004, 0.9991},
+                {0.2348, 0.1451, 0.3522, 0.2883, 0.3047, 0.6650},
+                {0.4047, 0.8828, 0.8732, 0.5743, 0.1091, 0.0381}
+            };
+            double outer = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                double inner = 0.0;
+                for (int j = 0; j < 6; ++j) { const double d = x[j] - P[i][j]; inner -= A[i][j] * d * d; }
+                outer -= alpha[i] * std::exp(inner);
+            }
+            return outer;
+        }
+    } h6;
+
+    {
+        ga::surrogate::BayesOpt<Hartmann6> bo0(h6, 7);
+        ga::Budget b0(0); bo0.run(b0);
+        CHECK(bo0.evaluations == 1 && std::isfinite(bo0.best_score()));
+
+        ga::surrogate::BayesOpt<Hartmann6> bo1(h6, 42), bo2(h6, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b1(140), b2(140);
+        bo1.run(b1); bo2.run(b2);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(bo1.evaluations == 140 && bo1.best_score() == bo2.best_score() && bo1.surrogate_queries == bo2.surrogate_queries);
+        CHECK(bo1.best_score() < -3.20);
+    }
+    {
+        ga::surrogate::SurrogateLShade<Hartmann6> sl0(h6, 7);
+        ga::Budget b0(0); sl0.run(b0);
+        CHECK(sl0.evaluations == 1 && std::isfinite(sl0.best_score()));
+
+        ga::surrogate::SurrogateLShade<Hartmann6> sl(h6, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(150); sl.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(sl.evaluations == 150 && sl.surrogate_queries > 200 && sl.best_score() < -3.05);
+    }
+    {
+        ga::surrogate::SurrogateSepCmaEs<Hartmann6> sc0(h6, 7);
+        ga::Budget b0(0); sc0.run(b0);
+        CHECK(sc0.evaluations == 1 && std::isfinite(sc0.best_score()));
+
+        ga::surrogate::SurrogateSepCmaEs<Hartmann6> sc(h6, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(140); sc.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(sc.evaluations == 140 && sc.surrogate_queries > 200 && sc.best_score() < -3.20);
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -848,7 +1382,14 @@ int main() {
         real_brkga_and_linkage_tests();
         cvrp_maxsat_qap_tests();
         assignment_tests();
-        std::cout << "All V4 property, exact, GPX2, Zobrist, Island, L-SHADE, BRKGA, GOMEA, CVRP, MAX-SAT and QAP checks passed.\n";
+        pfsp_tests();
+        vrptw_tests();
+        gcp_tests();
+        ranking_and_sepcma_tests();
+        moqd_tests();
+        sparse_tsp_tests();
+        surrogate_tests();
+        std::cout << "All V6 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
         return 1;
