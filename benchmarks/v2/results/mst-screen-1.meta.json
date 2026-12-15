@@ -1,0 +1,38 @@
+{
+  "args": {
+    "phase": "mst-screen",
+    "seconds": 1.2,
+    "seeds": 1,
+    "variants": "v1,mst,mst3,three8",
+    "split": "tuning",
+    "part": 1,
+    "parts": 2,
+    "binary": "work/ga-v2/mst-build/tsp"
+  },
+  "binary_sha256": {
+    "v1": "bf2714c007907b496fa77a8b82884d4c703677c38eacb52ee170bcb7125a2953",
+    "mst": "53f80f23705369cf007e051710bd98bc4973a25cf916407de570bf12061efb66",
+    "mst3": "53f80f23705369cf007e051710bd98bc4973a25cf916407de570bf12061efb66",
+    "three8": "53f80f23705369cf007e051710bd98bc4973a25cf916407de570bf12061efb66"
+  },
+  "commands": {
+    "v1": [
+      "work/ga-v2/tsp-v1"
+    ],
+    "mst": [
+      "work/ga-v2/mst-build/tsp",
+      "--mst-candidates"
+    ],
+    "mst3": [
+      "work/ga-v2/mst-build/tsp",
+      "--mst-candidates",
+      "--three-opt",
+      "8"
+    ],
+    "three8": [
+      "work/ga-v2/mst-build/tsp",
+      "--three-opt",
+      "8"
+    ]
+  }
+}

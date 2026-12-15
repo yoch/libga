@@ -1,0 +1,26 @@
+{
+  "pairs": 24,
+  "instances": 8,
+  "seeds_per_instance": 3,
+  "mean_gain_percent": 0.1658054866974489,
+  "bootstrap95": [
+    0.014595313996780546,
+    0.3575434328910272
+  ],
+  "wins": 13,
+  "ties": 8,
+  "losses": 3,
+  "max_wall_v2": 4.811740941135213,
+  "over_five": 0,
+  "zero_hot_allocations": true,
+  "per_instance": {
+    "final-0-uniform-200": -0.0787078835374766,
+    "final-1-uniform-300": 0.07848806063590619,
+    "final-2-clustered-200": 0.004583604079414864,
+    "final-3-clustered-300": 0.07780733453192819,
+    "final-4-annulus-150": 0.6932136299626301,
+    "final-5-annulus-300": 0.41716220793527325,
+    "final-6-grid-250": 0.13389693997191512,
+    "final-7-line-300": 0.0
+  }
+}

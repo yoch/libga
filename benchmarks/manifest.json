@@ -1,0 +1,262 @@
+[
+  {
+    "name": "tuning-uniform-100",
+    "file": "tuning-uniform-100.txt",
+    "n": 100,
+    "split": "tuning",
+    "kind": "uniform",
+    "sha256": "4c9a8c95930cb23df5092f5f95ee10d4de11b57ff6e14031f37728aebf6cff92",
+    "integer": false,
+    "generator_seed": 582209
+  },
+  {
+    "name": "tuning-uniform-200",
+    "file": "tuning-uniform-200.txt",
+    "n": 200,
+    "split": "tuning",
+    "kind": "uniform",
+    "sha256": "fd7e96f0eede37cca28674bd13b9e45f88cd5eaa14bbe4727a8951963ba6ecd3",
+    "integer": false,
+    "generator_seed": 582309
+  },
+  {
+    "name": "tuning-clustered-100",
+    "file": "tuning-clustered-100.txt",
+    "n": 100,
+    "split": "tuning",
+    "kind": "clustered",
+    "sha256": "c182236749f2bb93d256882315fb19a5a774c55eaabdd2df5cf8d82707850bd7",
+    "integer": false,
+    "generator_seed": 583209
+  },
+  {
+    "name": "tuning-clustered-200",
+    "file": "tuning-clustered-200.txt",
+    "n": 200,
+    "split": "tuning",
+    "kind": "clustered",
+    "sha256": "66c0982ec8b6026ecf5e1df5526d7e116f45be17d77e1591e8892c0974a3a60e",
+    "integer": false,
+    "generator_seed": 583309
+  },
+  {
+    "name": "tuning-circle-100",
+    "file": "tuning-circle-100.txt",
+    "n": 100,
+    "split": "tuning",
+    "kind": "circle",
+    "sha256": "fdfceefc417a4b37132c2b7def8e51f1b805bed892ae96bab8c4d232ba76a902",
+    "integer": false,
+    "generator_seed": 584209
+  },
+  {
+    "name": "tuning-circle-200",
+    "file": "tuning-circle-200.txt",
+    "n": 200,
+    "split": "tuning",
+    "kind": "circle",
+    "sha256": "f0de3ad851286cf28fdfa2c9994ba7732885273b4caec89a61751e52d00bf016",
+    "integer": false,
+    "generator_seed": 584309
+  },
+  {
+    "name": "tuning-line-100",
+    "file": "tuning-line-100.txt",
+    "n": 100,
+    "split": "tuning",
+    "kind": "line",
+    "sha256": "ae126681bf5a9bef047dd8a6229ca54fb0fce2c54a1a7ba13da27002b12c6884",
+    "integer": false,
+    "generator_seed": 585209
+  },
+  {
+    "name": "tuning-line-200",
+    "file": "tuning-line-200.txt",
+    "n": 200,
+    "split": "tuning",
+    "kind": "line",
+    "sha256": "26f0ea5c9652cd064b6eaa8c7dcdf58e32d8e4852e8e66e5586abdae66243757",
+    "integer": false,
+    "generator_seed": 585309
+  },
+  {
+    "name": "final-uniform-50",
+    "file": "final-uniform-50.txt",
+    "n": 50,
+    "split": "final",
+    "kind": "uniform",
+    "sha256": "e48ec77b63e6fbc1b9c418d617c632a2e71725237485dd398cc4d5ab991c1e8f",
+    "integer": false,
+    "generator_seed": 9236751
+  },
+  {
+    "name": "final-uniform-150",
+    "file": "final-uniform-150.txt",
+    "n": 150,
+    "split": "final",
+    "kind": "uniform",
+    "sha256": "bf0dca62a9112fd79a4ebcae251b87f6237180cc87920e23a30de5c8df93c063",
+    "integer": false,
+    "generator_seed": 9236851
+  },
+  {
+    "name": "final-uniform-300",
+    "file": "final-uniform-300.txt",
+    "n": 300,
+    "split": "final",
+    "kind": "uniform",
+    "sha256": "37c551f50320a9c29de9e9a0a9ffc5934737ff38765debc8535fdf325bfb08f2",
+    "integer": false,
+    "generator_seed": 9237001
+  },
+  {
+    "name": "final-clustered-50",
+    "file": "final-clustered-50.txt",
+    "n": 50,
+    "split": "final",
+    "kind": "clustered",
+    "sha256": "ceb279e8c09cde55df71d541a8cb5ebc6503e4ece3fc5493c61cf829a5197397",
+    "integer": false,
+    "generator_seed": 9237751
+  },
+  {
+    "name": "final-clustered-150",
+    "file": "final-clustered-150.txt",
+    "n": 150,
+    "split": "final",
+    "kind": "clustered",
+    "sha256": "d86b4181a300e3a233d531926876179b732b330d42294cf22f7d85b049d9bc24",
+    "integer": false,
+    "generator_seed": 9237851
+  },
+  {
+    "name": "final-clustered-300",
+    "file": "final-clustered-300.txt",
+    "n": 300,
+    "split": "final",
+    "kind": "clustered",
+    "sha256": "b7fda477d3ac985959161af324d5fcb9ba9cb6f7dc57dcbdc00688acb655d58a",
+    "integer": false,
+    "generator_seed": 9238001
+  },
+  {
+    "name": "final-circle-50",
+    "file": "final-circle-50.txt",
+    "n": 50,
+    "split": "final",
+    "kind": "circle",
+    "sha256": "2d306c686c4e5e8f5d94332ab3d9ec06c7478975838eae27623029eb4b45c08e",
+    "integer": false,
+    "generator_seed": 9238751
+  },
+  {
+    "name": "final-circle-150",
+    "file": "final-circle-150.txt",
+    "n": 150,
+    "split": "final",
+    "kind": "circle",
+    "sha256": "319e129c89402d8b1d5030337e160587c0cba40061a9da2058a5607cb866bedf",
+    "integer": false,
+    "generator_seed": 9238851
+  },
+  {
+    "name": "final-circle-300",
+    "file": "final-circle-300.txt",
+    "n": 300,
+    "split": "final",
+    "kind": "circle",
+    "sha256": "cb6f136847ce796ee92fb2f38b80bbe41734b761e2057b583972a891f709700b",
+    "integer": false,
+    "generator_seed": 9239001
+  },
+  {
+    "name": "final-line-50",
+    "file": "final-line-50.txt",
+    "n": 50,
+    "split": "final",
+    "kind": "line",
+    "sha256": "419c59167146da36c706334ff8fac657d9b1e72c08902abb0020d89b4c8f5baa",
+    "integer": false,
+    "generator_seed": 9239751
+  },
+  {
+    "name": "final-line-150",
+    "file": "final-line-150.txt",
+    "n": 150,
+    "split": "final",
+    "kind": "line",
+    "sha256": "1d4504c6e49ca2bf2bde2451bc1f872214f75139bd59aecb386191e21335e504",
+    "integer": false,
+    "generator_seed": 9239851
+  },
+  {
+    "name": "final-line-300",
+    "file": "final-line-300.txt",
+    "n": 300,
+    "split": "final",
+    "kind": "line",
+    "sha256": "3a2711cc758523decce4b5d7aadd3c6b2c0184147d3865efd034ec24b9a43452",
+    "integer": false,
+    "generator_seed": 9240001
+  },
+  {
+    "name": "berlin52",
+    "file": "berlin52.txt",
+    "n": 52,
+    "split": "tuning",
+    "kind": "tsplib",
+    "sha256": "eff75584982fa2c91abc647b5f558741c52c9c7dffa153873c7140742fc25ce3",
+    "integer": true,
+    "optimum": 7542,
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/berlin52.tsp.gz",
+    "source_sha256": "5bd7da24ec487b0d0bab1d68c423310297865d0770b31e79e6c99ef7b264b832"
+  },
+  {
+    "name": "kroA100",
+    "file": "kroA100.txt",
+    "n": 100,
+    "split": "tuning",
+    "kind": "tsplib",
+    "sha256": "4a1ed058361c3387eccf72e37b769412d069608e40b96182d1d6761728308122",
+    "integer": true,
+    "optimum": 21282,
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/kroA100.tsp.gz",
+    "source_sha256": "016cb494dcd766cc06531c12a9fa79bd348cb21f2b2bbb9edb864951e8de7aa5"
+  },
+  {
+    "name": "ch150",
+    "file": "ch150.txt",
+    "n": 150,
+    "split": "final",
+    "kind": "tsplib",
+    "sha256": "e221d476ce809cde1229057141828ff7974daaba18b8a4e3fd68198f8c7f5e1b",
+    "integer": true,
+    "optimum": 6528,
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/ch150.tsp.gz",
+    "source_sha256": "30bba012d1b16715c24f9e383bced81143871e2caf7f2b49a09da4ee844762cf"
+  },
+  {
+    "name": "pr226",
+    "file": "pr226.txt",
+    "n": 226,
+    "split": "final",
+    "kind": "tsplib",
+    "sha256": "3946cf66f7328ae2e52903ae459e128d120aeb18bdac609e7ffa1512d5d828bc",
+    "integer": true,
+    "optimum": 80369,
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/pr226.tsp.gz",
+    "source_sha256": "4d313a3558f6d4710a7a7055f029c5155f54c62f316f91c99c51eb46ab6e78c3"
+  },
+  {
+    "name": "a280",
+    "file": "a280.txt",
+    "n": 280,
+    "split": "final",
+    "kind": "tsplib",
+    "sha256": "8b9d107ca5024acb1296e21a39435502a747e7e048eb77857903ee169efa7502",
+    "integer": true,
+    "optimum": 2579,
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/a280.tsp.gz",
+    "source_sha256": "99eea36bd6536a5c8c674534f9055cab2cf401fee6f9cebdd94e6b1eb9ebcbce"
+  }
+]

@@ -1,0 +1,38 @@
+{
+  "args": {
+    "phase": "selection-screen",
+    "seconds": 4.8,
+    "seeds": 1,
+    "variants": "three8,three8t4,three8t8",
+    "split": "tuning",
+    "part": 0,
+    "parts": 2,
+    "binary": "work/ga-v2/build/tsp"
+  },
+  "binary_sha256": {
+    "three8": "b52b9de2ee9e9491baf67bcfeefef3812251a3930a5f04d51f78e98d32a6cb89",
+    "three8t4": "b52b9de2ee9e9491baf67bcfeefef3812251a3930a5f04d51f78e98d32a6cb89",
+    "three8t8": "b52b9de2ee9e9491baf67bcfeefef3812251a3930a5f04d51f78e98d32a6cb89"
+  },
+  "commands": {
+    "three8": [
+      "work/ga-v2/build/tsp",
+      "--three-opt",
+      "8"
+    ],
+    "three8t4": [
+      "work/ga-v2/build/tsp",
+      "--three-opt",
+      "8",
+      "--tournament",
+      "4"
+    ],
+    "three8t8": [
+      "work/ga-v2/build/tsp",
+      "--three-opt",
+      "8",
+      "--tournament",
+      "8"
+    ]
+  }
+}

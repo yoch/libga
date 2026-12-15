@@ -1,0 +1,15 @@
+{
+  "options": [
+    "--population",
+    "24",
+    "--neighbours",
+    "24",
+    "--mutation",
+    "0.5",
+    "--crossover",
+    "eax",
+    "--no-renewal"
+  ],
+  "selection": "tuning only: 390 screening + 128 full-budget + 30 confirmation trials; mutations 0.5, population 24, neighbours 24, EAX, diversity enabled, renewal disabled",
+  "frozen_before_final": true
+}

@@ -1,0 +1,32 @@
+{
+  "args": {
+    "phase": "screen",
+    "seconds": 0.8,
+    "seeds": 1,
+    "variants": "v1,three8,three16",
+    "split": "tuning",
+    "part": 1,
+    "parts": 2,
+    "binary": "work/ga-v2/build/tsp"
+  },
+  "binary_sha256": {
+    "v1": "bf2714c007907b496fa77a8b82884d4c703677c38eacb52ee170bcb7125a2953",
+    "three8": "aafb7a6645561e4625d6600837cf500a36c697b3148cad3108b924fb589d8bfe",
+    "three16": "aafb7a6645561e4625d6600837cf500a36c697b3148cad3108b924fb589d8bfe"
+  },
+  "commands": {
+    "v1": [
+      "work/ga-v2/tsp-v1"
+    ],
+    "three8": [
+      "work/ga-v2/build/tsp",
+      "--three-opt",
+      "8"
+    ],
+    "three16": [
+      "work/ga-v2/build/tsp",
+      "--three-opt",
+      "16"
+    ]
+  }
+}

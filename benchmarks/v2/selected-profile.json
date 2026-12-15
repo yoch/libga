@@ -1,0 +1,21 @@
+{
+  "options": [
+    "--population",
+    "24",
+    "--neighbours",
+    "24",
+    "--mutation",
+    "0.5",
+    "--crossover",
+    "eax",
+    "--no-renewal",
+    "--three-opt",
+    "8",
+    "--tournament",
+    "4"
+  ],
+  "frozen_before_final": true,
+  "tuning_trials": 96,
+  "final_trials_planned": 48,
+  "reported_codingame_reference": 203182
+}

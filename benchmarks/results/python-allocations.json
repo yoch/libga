@@ -1,0 +1,8 @@
+{
+  "generations": 100,
+  "children": 1600,
+  "peak_traced_bytes": 109763,
+  "live_traced_bytes": 55369,
+  "net_live_block_change": 261,
+  "warning": "Python peak/live allocations and C++ cumulative operator-new counts are different measurements."
+}

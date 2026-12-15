@@ -1,0 +1,5 @@
+{"operation":"evaluate-300","repetitions":1000000,"seconds":0.408784,"per_second":2.44628e+06,"allocations":0}
+{"operation":"two-opt-delta","repetitions":3000000,"seconds":0.0583785,"per_second":5.13888e+07,"allocations":0}
+{"operation":"ox-300","repetitions":30000,"seconds":0.0958738,"per_second":312911,"allocations":0}
+{"operation":"eax-300-with-repair","repetitions":1000,"seconds":0.698106,"per_second":1432.45,"allocations":0}
+{"operation":"local-search-300","repetitions":100,"seconds":0.66231,"per_second":150.987,"allocations":0}

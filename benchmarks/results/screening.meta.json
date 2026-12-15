@@ -1,0 +1,43 @@
+{
+  "signature": {
+    "binary_sha256": "e5d1047b5116a451d6e0a9b7655eec6133cf8a3cd1e9566dc7ff82024b99de7d",
+    "python_sha256": "e5e01a6734e4c82c226d7719e82fa28d0211ceaa8c54a44f86f51aa05ab9956b",
+    "seconds": 0.4,
+    "seeds": 3,
+    "seed_base": 901,
+    "variants": [
+      "ga",
+      "ox",
+      "no-crossover",
+      "no-diversity",
+      "no-renewal",
+      "no-relocation",
+      "population12",
+      "population40",
+      "neighbours12",
+      "neighbours40",
+      "mutation50",
+      "mutation08",
+      "renewal150"
+    ],
+    "instances": [
+      "tuning-uniform-100",
+      "tuning-uniform-200",
+      "tuning-clustered-100",
+      "tuning-clustered-200",
+      "tuning-circle-100",
+      "tuning-circle-200",
+      "tuning-line-100",
+      "tuning-line-200",
+      "berlin52",
+      "kroA100"
+    ],
+    "profile": []
+  },
+  "platform": "Linux-6.8.0-142-lowlatency-x86_64-with-glibc2.39",
+  "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "compiler": "g++ (Ubuntu 12.4.0-2ubuntu1~24.04.1) 12.4.0",
+  "cpu": "Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz",
+  "serial": true,
+  "started": "2026-10-11T22:50:22+0300"
+}

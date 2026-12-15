@@ -1,0 +1,20 @@
+[
+  {
+    "compiler": "codingame",
+    "wall": 4.804478181060404,
+    "length": 130896.97519121206,
+    "tour_sha256": "820cc2023d1918047b870d180adac1cd7e973a258cf516b7cac0a2f1ac65bdaf",
+    "binary_sha256": "80b195ff5cc15ff73a419231c444b813e12a4a14c4bce8bd9db555f3c1d623b1",
+    "valid": true,
+    "no_diagnostics": true
+  },
+  {
+    "compiler": "codingame-clang",
+    "wall": 4.8076915219426155,
+    "length": 130896.97519121206,
+    "tour_sha256": "820cc2023d1918047b870d180adac1cd7e973a258cf516b7cac0a2f1ac65bdaf",
+    "binary_sha256": "990c6c9f5af7b0b7ed6b8cfd0c0f9d1a1027a8511694e0dce17d945e12ef7e95",
+    "valid": true,
+    "no_diagnostics": true
+  }
+]

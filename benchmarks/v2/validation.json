@@ -1,0 +1,80 @@
+{
+  "binary_sha256": "2ba031dbf242ba71a417f9ec70210c41916a3f6f747f46d6b30c2c1520dfd1ae",
+  "standalone_sha256": "80b195ff5cc15ff73a419231c444b813e12a4a14c4bce8bd9db555f3c1d623b1",
+  "cpp_tests": "Internal ctest changing into directory: build\nTest project build\n    Start 1: correctness\n1/1 Test #1: correctness ......................   Passed    3.15 sec\n\n100% tests passed, 0 tests failed out of 1\n\nTotal Test time (real) =   3.15 sec\n",
+  "fixed_work": {
+    "repeats": 10,
+    "seed": 611,
+    "work": 10000000,
+    "same_tour_and_non_timing_stats": true,
+    "tour_sha256": "56d2fc43436784208dee484a7d6326b4028c87ae46c48d8c7a5fedca87d8c4fa",
+    "stats": {
+      "length": 13454.354343605422,
+      "work": 10000000,
+      "children": 0,
+      "accepted": 0,
+      "duplicates": 0,
+      "renewals": 0,
+      "improvements": 3,
+      "opt_attempts": 7981674,
+      "opt_moves": 7524,
+      "three_attempts": 1996604,
+      "three_moves": 100,
+      "eax_cycles": 0,
+      "repairs": 0,
+      "repair_aborts": 0,
+      "allocations_total": 633,
+      "loop_allocations": 0
+    }
+  },
+  "standalone": {
+    "compiles": true,
+    "valid_single_city": true,
+    "no_diagnostics": true
+  },
+  "invalid_inputs_rejected": 4,
+  "assignment": [
+    {
+      "dataset": "pb1",
+      "score": 44.0,
+      "optimum": 44,
+      "genes": [
+        1,
+        4,
+        5,
+        3,
+        2,
+        0
+      ],
+      "same_as_historical_decode": true
+    },
+    {
+      "dataset": "pb2",
+      "score": 217.0,
+      "optimum": 217,
+      "genes": [
+        10,
+        15,
+        19,
+        16,
+        1,
+        18,
+        2,
+        14,
+        13,
+        0,
+        3,
+        4,
+        17,
+        5,
+        9,
+        7,
+        12,
+        11,
+        6,
+        8
+      ],
+      "same_as_historical_decode": true
+    }
+  ]
+}

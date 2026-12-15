@@ -1,0 +1,99 @@
+{
+  "runs": 300,
+  "valid": 300,
+  "max_wall": 4.855394273996353,
+  "over_five_seconds": 0,
+  "zero_hot_allocations": true,
+  "comparisons": [
+    {
+      "comparator": "historical",
+      "pairs": 75,
+      "mean_improvement_percent": 6.43525783839382,
+      "median_improvement_percent": 3.7197211107650285,
+      "bootstrap95": [
+        2.6819430944012557,
+        12.010886474959497
+      ],
+      "wins": 58,
+      "ties": 17,
+      "losses": 0,
+      "per_instance": {
+        "a280": 12.811697291244439,
+        "ch150": 8.003577892866392,
+        "final-circle-150": 0.0,
+        "final-circle-300": 36.172913211439585,
+        "final-circle-50": 0.0,
+        "final-clustered-150": 6.570387456980706,
+        "final-clustered-300": 7.584467575004945,
+        "final-clustered-50": 0.47546940644288993,
+        "final-line-150": 0.05286906510071576,
+        "final-line-300": 0.09897294620520025,
+        "final-line-50": 4.440892098500626e-15,
+        "final-uniform-150": 8.596578523878076,
+        "final-uniform-300": 10.173428484116787,
+        "final-uniform-50": 0.8169506998257825,
+        "pr226": 5.171555022801773
+      }
+    },
+    {
+      "comparator": "local",
+      "pairs": 75,
+      "mean_improvement_percent": 0.5279951923699192,
+      "median_improvement_percent": 0.0,
+      "bootstrap95": [
+        0.14845301551655346,
+        0.974138650516064
+      ],
+      "wins": 33,
+      "ties": 41,
+      "losses": 1,
+      "per_instance": {
+        "a280": 1.1331896000469333,
+        "ch150": 0.16188243898450638,
+        "final-circle-150": 0.0,
+        "final-circle-300": 0.0,
+        "final-circle-50": 0.0,
+        "final-clustered-150": 0.1077868061282583,
+        "final-clustered-300": 2.729017292950904,
+        "final-clustered-50": 0.0,
+        "final-line-150": 0.0,
+        "final-line-300": 0.0,
+        "final-line-50": 0.0,
+        "final-uniform-150": 1.383388964827037,
+        "final-uniform-300": 1.8358350492116693,
+        "final-uniform-50": 0.0,
+        "pr226": 0.5688277333994796
+      }
+    },
+    {
+      "comparator": "python",
+      "pairs": 75,
+      "mean_improvement_percent": 9.740328828992297,
+      "median_improvement_percent": 6.3887529992778465,
+      "bootstrap95": [
+        5.1721145479791515,
+        15.565452397931985
+      ],
+      "wins": 66,
+      "ties": 9,
+      "losses": 0,
+      "per_instance": {
+        "a280": 19.426143140122562,
+        "ch150": 11.565498994366523,
+        "final-circle-150": 8.6711458713081,
+        "final-circle-300": 40.82975909713553,
+        "final-circle-50": 1.1102230246251565e-14,
+        "final-clustered-150": 4.78716957175199,
+        "final-clustered-300": 11.783526333413697,
+        "final-clustered-50": 3.4843521293392365,
+        "final-line-150": 0.06235187446888224,
+        "final-line-300": 6.302585398302846,
+        "final-line-50": 0.004696672432866755,
+        "final-uniform-150": 10.563865988150535,
+        "final-uniform-300": 15.969328804193301,
+        "final-uniform-50": 3.911335343135698,
+        "pr226": 8.743173216762678
+      }
+    }
+  ]
+}

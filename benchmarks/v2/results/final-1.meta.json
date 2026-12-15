@@ -1,0 +1,25 @@
+{
+  "args": {
+    "phase": "final",
+    "seconds": 4.8,
+    "seeds": 3,
+    "seed_base": 1801,
+    "variants": "v1,candidate",
+    "split": "final",
+    "part": 1,
+    "parts": 2,
+    "binary": "work/ga-v2/build/tsp"
+  },
+  "binary_sha256": {
+    "v1": "bf2714c007907b496fa77a8b82884d4c703677c38eacb52ee170bcb7125a2953",
+    "candidate": "2ba031dbf242ba71a417f9ec70210c41916a3f6f747f46d6b30c2c1520dfd1ae"
+  },
+  "commands": {
+    "v1": [
+      "work/ga-v2/tsp-v1"
+    ],
+    "candidate": [
+      "work/ga-v2/build/tsp"
+    ]
+  }
+}
