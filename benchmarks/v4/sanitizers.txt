@@ -1,0 +1,9 @@
+Test project build-san
+    Start 1: correctness
+1/1 Test #1: correctness ......................   Passed   34.39 sec
+
+100% tests passed out of 1
+
+Total Test time (real) =  34.39 sec
+
+ThreadSanitizer (-fsanitize=thread): All V4 property, exact, GPX2, Zobrist, Island, L-SHADE, BRKGA, GOMEA, CVRP, MAX-SAT and QAP checks passed. (43.26 sec)

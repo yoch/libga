@@ -1,0 +1,455 @@
+#pragma once
+#include "ga/core.hpp"
+
+namespace ga::real {
+
+inline double clamp_box(double x, double lo, double hi) noexcept {
+    if (!std::isfinite(x)) return 0.5 * (lo + hi);
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+// Simulated Binary Crossover (Deb & Agrawal) with exact box bound handling; zero allocation.
+inline void sbx_crossover(View<const double> a, View<const double> b, View<double> out,
+                          double lo, double hi, double eta_c, Random& rng) noexcept {
+    const std::size_t n = out.size;
+    if (hi < lo) std::swap(lo, hi);
+    const double eta = (std::isfinite(eta_c) && eta_c >= 0.0) ? eta_c : 0.0;
+    const double inv = 1.0 / (eta + 1.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        const double ax = clamp_box(a[i], lo, hi), bx = clamp_box(b[i], lo, hi);
+        const double x1 = std::min(ax, bx), x2 = std::max(ax, bx);
+        if (rng.unit() > 0.5 || (x2 - x1) <= 1e-14) {
+            out[i] = (rng.next() & 1) ? ax : bx;
+            continue;
+        }
+        const double diff = x2 - x1;
+        const bool lower_child = (rng.next() & 1) != 0;
+        const double beta = lower_child ? (1.0 + 2.0 * (x1 - lo) / diff) : (1.0 + 2.0 * (hi - x2) / diff);
+        const double alpha = 2.0 - std::pow(beta, -(eta + 1.0));
+        const double u = rng.unit();
+        const double bq = (u <= 1.0 / alpha) ? std::pow(u * alpha, inv) : std::pow(1.0 / (2.0 - u * alpha), inv);
+        const double c = lower_child ? 0.5 * ((x1 + x2) - bq * diff) : 0.5 * ((x1 + x2) + bq * diff);
+        out[i] = clamp_box(c, lo, hi);
+    }
+}
+
+// Polynomial Mutation (Deb) with box bounds [lo, hi]; zero allocation.
+inline void polynomial_mutation(View<double> x, double lo, double hi, double prob, double eta_m, Random& rng) noexcept {
+    const double span = hi - lo;
+    if (span <= 0.0) return;
+    const double inv = 1.0 / (eta_m + 1.0);
+    for (std::size_t i = 0; i < x.size; ++i) {
+        if (rng.unit() >= prob) continue;
+        const double y = clamp_box(x[i], lo, hi);
+        const double d1 = (y - lo) / span, d2 = (hi - y) / span;
+        const double r = rng.unit();
+        double deltaq;
+        if (r <= 0.5) {
+            const double val = 2.0 * r + (1.0 - 2.0 * r) * std::pow(1.0 - d1, eta_m + 1.0);
+            deltaq = std::pow(val, inv) - 1.0;
+        } else {
+            const double val = 2.0 * (1.0 - r) + 2.0 * (r - 0.5) * std::pow(1.0 - d2, eta_m + 1.0);
+            deltaq = 1.0 - std::pow(val, inv);
+        }
+        x[i] = clamp_box(y + deltaq * span, lo, hi);
+    }
+}
+
+// Heavy-tailed Laplace Crossover (Deep & Thakur) for multimodal continuous optimization.
+inline void laplace_crossover(View<const double> a, View<const double> b, View<double> out,
+                              double lo, double hi, double scale_b, Random& rng) noexcept {
+    for (std::size_t i = 0; i < out.size; ++i) {
+        double u = rng.unit();
+        if (u < 1e-15) u = 1e-15;
+        const double beta = (rng.next() & 1) ? -scale_b * std::log(u) : scale_b * std::log(u);
+        const double c = ((rng.next() & 1) ? a[i] : b[i]) + beta * std::abs(a[i] - b[i]);
+        out[i] = clamp_box(c, lo, hi);
+    }
+}
+
+// 3-parent rotation-invariant Parent-Centric Crossover (PCX, Deb et al.) using caller scratch of size 2 * n.
+inline void pcx_crossover(View<const double> p0, View<const double> p1, View<const double> p2,
+                          View<double> out, View<double> scratch, double lo, double hi,
+                          double sigma_eta, double sigma_zeta, Random& rng) noexcept {
+    const std::size_t n = out.size;
+    double* d = scratch.data;
+    double* e1 = scratch.data + n;
+    double d_norm2 = 0.0, e1_dot_d = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double mean = (p0[i] + p1[i] + p2[i]) / 3.0;
+        d[i] = p0[i] - mean;
+        e1[i] = p1[i] - p0[i];
+        d_norm2 += d[i] * d[i];
+        e1_dot_d += e1[i] * d[i];
+    }
+    if (d_norm2 <= 1e-24 || !std::isfinite(d_norm2)) {
+        sbx_crossover(p0, p1, out, lo, hi, 10.0, rng);
+        return;
+    }
+    // Exact perpendicular distance via residual e1 - proj_d(e1) (avoids cos^2 cancellation/overflow).
+    const double d_inv = 1.0 / std::sqrt(d_norm2);
+    const double proj_scale = e1_dot_d / d_norm2;
+    double perp2 = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double r = e1[i] - proj_scale * d[i];
+        perp2 += r * r;
+    }
+    const double perp_dist = std::isfinite(perp2) ? std::sqrt(perp2) : 0.0;
+    // Generate true rotation-invariant isotropic noise orthogonal to u = d / ||d||.
+    double z_dot_u = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        e1[i] = rng.normal();
+        z_dot_u += e1[i] * (d[i] * d_inv);
+    }
+    const double w_zeta = rng.normal() * sigma_zeta;
+    const double scale_eta = sigma_eta * perp_dist;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double ortho = (e1[i] - z_dot_u * (d[i] * d_inv)) * scale_eta;
+        out[i] = clamp_box(p0[i] + w_zeta * d[i] + ortho, lo, hi);
+    }
+}
+
+struct LShadeConfig {
+    std::size_t init_pop = 0;     // 0 => auto max(18, 8 * dim)
+    std::size_t min_pop = 4;
+    std::size_t history_size = 6;
+    double p_best_rate = 0.15;
+    double archive_rate = 1.4;
+};
+
+// Self-adaptive Differential Evolution (L-SHADE / jSO style: current-to-pbest/1/bin + archive + Lehmer memory + LPSR).
+// Zero allocations inside run(); deterministic under fixed work Budget.
+// ContinuousProblem exposes: size(), lower(i), upper(i), evaluate(View<const double>).
+template<class ContinuousProblem, Objective Direction = Objective::minimize> class LShade {
+    ContinuousProblem& problem_;
+    LShadeConfig cfg_;
+    Random rng_;
+    std::size_t n_, max_pop_, cur_pop_, initialized_ = 0, max_arch_, cur_max_arch_, cur_arch_ = 0, mem_idx_ = 0;
+    bool lpsr_started_ = false;
+    std::vector<double> pop_, next_pop_, archive_, trial_, fitness_, next_fitness_;
+    std::vector<double> mem_f_, mem_cr_, s_f_, s_cr_, weights_;
+    std::vector<std::size_t> order_;
+    std::vector<double> best_;
+    double best_score_;
+
+    static std::size_t validate_max_pop(std::size_t dim, LShadeConfig const& cfg) {
+        const std::size_t mp = cfg.init_pop ? cfg.init_pop : std::max<std::size_t>(18, 8 * dim);
+        if (!dim || mp < 4 || cfg.min_pop < 4 || cfg.history_size < 1 ||
+            !std::isfinite(cfg.archive_rate) || cfg.archive_rate < 0.0 || cfg.archive_rate > 100.0 ||
+            !std::isfinite(cfg.p_best_rate) || cfg.p_best_rate <= 0.0 || cfg.p_best_rate > 1.0)
+            throw std::invalid_argument("invalid LShade configuration");
+        return mp;
+    }
+
+    bool better(double a, double b) const noexcept {
+        if constexpr (Direction == Objective::minimize) return a < b;
+        else return a > b;
+    }
+    View<double> indiv(std::vector<double>& buf, std::size_t i) noexcept { return {buf.data() + i * n_, n_}; }
+    View<const double> indiv(std::vector<double> const& buf, std::size_t i) const noexcept { return {buf.data() + i * n_, n_}; }
+
+    void push_archive(View<const double> x) noexcept {
+        if (cur_max_arch_ == 0) return;
+        if (cur_arch_ < cur_max_arch_) {
+            copy(x, indiv(archive_, cur_arch_++));
+        } else {
+            copy(x, indiv(archive_, rng_.index(cur_max_arch_)));
+        }
+    }
+public:
+    std::uint64_t evaluations = 0;
+
+    LShade(ContinuousProblem& problem, std::uint64_t seed, LShadeConfig cfg = {}) :
+        problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
+        max_pop_(validate_max_pop(problem.size(), cfg)),
+        cur_pop_(max_pop_),
+        max_arch_(static_cast<std::size_t>(std::llround(cfg.archive_rate * double(max_pop_)))),
+        cur_max_arch_(max_arch_),
+        pop_(max_pop_ * n_), next_pop_(max_pop_ * n_), archive_(std::max<std::size_t>(1, max_arch_) * n_),
+        trial_(n_), fitness_(max_pop_), next_fitness_(max_pop_),
+        mem_f_(cfg.history_size, 0.5),
+        mem_cr_(cfg.history_size, 0.8),
+        s_f_(max_pop_), s_cr_(max_pop_), weights_(max_pop_),
+        order_(max_pop_), best_(n_),
+        best_score_(Direction == Objective::minimize ? std::numeric_limits<double>::infinity()
+                                                     : -std::numeric_limits<double>::infinity()) {}
+
+    void run(Budget& budget) {
+        const std::size_t min_p = std::min(max_pop_, std::max<std::size_t>(4, cfg_.min_pop));
+        // Resumable population initialization within box bounds.
+        for (std::size_t i = initialized_; i < max_pop_; ++i) {
+            if (i > 0 && !budget.tick()) break;
+            if (i == 0) (void)budget.tick();
+            auto xi = indiv(pop_, i);
+            for (std::size_t d = 0; d < n_; ++d) {
+                const double lo = problem_.lower(d), hi = problem_.upper(d);
+                xi[d] = lo + rng_.unit() * (hi - lo);
+            }
+            const double sc = problem_.evaluate(readonly(xi));
+            if (!std::isfinite(sc)) throw std::domain_error("nonfinite LShade fitness");
+            fitness_[i] = sc;
+            ++evaluations;
+            ++initialized_;
+            if (better(sc, best_score_)) { best_score_ = sc; copy(readonly(xi), {best_.data(), n_}); }
+        }
+        if (!lpsr_started_) cur_pop_ = initialized_;
+        if (cur_pop_ < 4) return;
+
+        while (!budget.stopped()) {
+            std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
+            std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
+                return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
+            });
+            const std::size_t p_top = std::max<std::size_t>(2,
+                std::min(cur_pop_, static_cast<std::size_t>(std::llround(cfg_.p_best_rate * double(cur_pop_)))));
+
+            std::size_t n_succ = 0;
+            std::size_t processed = 0;
+
+            for (std::size_t i = 0; i < cur_pop_; ++i) {
+                if (!budget.tick()) break;
+                ++processed;
+                const std::size_t r_mem = rng_.index(mem_f_.size());
+                const double mu_f = mem_f_[r_mem];
+                const double mu_cr = mem_cr_[r_mem];
+
+                double F;
+                do { F = rng_.cauchy(mu_f, 0.1); } while (F <= 0.0);
+                if (F > 1.0) F = 1.0;
+
+                double CR = (mu_cr < 0.0) ? 0.0 : clamp_box(mu_cr + 0.1 * rng_.normal(), 0.0, 1.0);
+
+                const std::size_t pbest = order_[rng_.index(p_top)];
+                std::size_t r1;
+                do { r1 = rng_.index(cur_pop_); } while (r1 == i);
+                const std::size_t pool = cur_pop_ + cur_arch_;
+                std::size_t r2;
+                do { r2 = rng_.index(pool); } while (r2 == i || r2 == r1);
+
+                const auto xi = indiv(pop_, i);
+                const auto xp = indiv(pop_, pbest);
+                const auto x1 = indiv(pop_, r1);
+                const auto x2 = (r2 < cur_pop_) ? indiv(pop_, r2) : indiv(archive_, r2 - cur_pop_);
+
+                const std::size_t j_rand = rng_.index(n_);
+                for (std::size_t d = 0; d < n_; ++d) {
+                    if (d == j_rand || rng_.unit() < CR) {
+                        const double lo = problem_.lower(d), hi = problem_.upper(d);
+                        double v = xi[d] + F * (xp[d] - xi[d]) + F * (x1[d] - x2[d]);
+                        // Midpoint-target repair (standard SHADE boundary handling)
+                        if (v < lo) v = 0.5 * (lo + xi[d]);
+                        else if (v > hi) v = 0.5 * (hi + xi[d]);
+                        trial_[d] = clamp_box(v, lo, hi);
+                    } else {
+                        trial_[d] = xi[d];
+                    }
+                }
+
+                const double f_trial = problem_.evaluate({trial_.data(), n_});
+                if (!std::isfinite(f_trial)) throw std::domain_error("nonfinite LShade trial fitness");
+                ++evaluations;
+
+                if (better(f_trial, best_score_)) {
+                    best_score_ = f_trial;
+                    copy(View<const double>{trial_.data(), n_}, View<double>{best_.data(), n_});
+                }
+
+                if (better(f_trial, fitness_[i])) {
+                    copy(View<const double>{trial_.data(), n_}, indiv(next_pop_, i));
+                    next_fitness_[i] = f_trial;
+                    push_archive(xi);
+                    const double gain = std::abs(f_trial - fitness_[i]);
+                    weights_[n_succ] = gain;
+                    s_f_[n_succ] = F;
+                    s_cr_[n_succ] = CR;
+                    ++n_succ;
+                } else if (f_trial == fitness_[i]) {
+                    copy(View<const double>{trial_.data(), n_}, indiv(next_pop_, i));
+                    next_fitness_[i] = f_trial;
+                } else {
+                    copy(readonly(xi), indiv(next_pop_, i));
+                    next_fitness_[i] = fitness_[i];
+                }
+            }
+
+            for (std::size_t i = 0; i < processed; ++i) {
+                copy(readonly(indiv(next_pop_, i)), indiv(pop_, i));
+                fitness_[i] = next_fitness_[i];
+            }
+
+            if (n_succ > 0) {
+                // Scale gains by max_g to avoid sum_w overflow to +inf / NaN; weighted Lehmer mean with terminal -1.0.
+                double max_g = 0.0;
+                for (std::size_t k = 0; k < n_succ; ++k) max_g = std::max(max_g, weights_[k]);
+                const bool finite_scale = std::isfinite(max_g) && max_g > 0.0;
+                double sw = 0.0, num_f = 0.0, den_f = 0.0, num_cr = 0.0, den_cr = 0.0, max_cr = 0.0;
+                for (std::size_t k = 0; k < n_succ; ++k) {
+                    const double wk = finite_scale ? (weights_[k] / max_g) : 1.0;
+                    sw += wk;
+                    num_f += wk * s_f_[k] * s_f_[k];
+                    den_f += wk * s_f_[k];
+                    num_cr += wk * s_cr_[k] * s_cr_[k];
+                    den_cr += wk * s_cr_[k];
+                    max_cr = std::max(max_cr, s_cr_[k]);
+                }
+                if (sw > 0.0) {
+                    mem_f_[mem_idx_] = (den_f > 1e-15) ? (num_f / den_f) : 0.5;
+                    mem_cr_[mem_idx_] = (mem_cr_[mem_idx_] < 0.0 || max_cr == 0.0)
+                        ? -1.0 : ((den_cr > 1e-15) ? (num_cr / den_cr) : 0.0);
+                    mem_idx_ = (mem_idx_ + 1) % mem_f_.size();
+                }
+            }
+
+            // Linear Population Size Reduction (LPSR) when work budget is bounded.
+            if (!budget.is_timed() && budget.limit() < std::numeric_limits<std::uint64_t>::max() / 2) {
+                const double frac = std::min(1.0, double(budget.work) / double(std::max<std::uint64_t>(1, budget.limit())));
+                const std::size_t target_pop = std::max(min_p,
+                    static_cast<std::size_t>(std::llround(double(max_pop_) - frac * double(max_pop_ - min_p))));
+                if (target_pop < cur_pop_) {
+                    std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
+                    std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
+                        return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
+                    });
+                    for (std::size_t i = 0; i < target_pop; ++i) {
+                        copy(readonly(indiv(pop_, order_[i])), indiv(next_pop_, i));
+                        next_fitness_[i] = fitness_[order_[i]];
+                    }
+                    for (std::size_t i = 0; i < target_pop; ++i) {
+                        copy(readonly(indiv(next_pop_, i)), indiv(pop_, i));
+                        fitness_[i] = next_fitness_[i];
+                    }
+                    cur_pop_ = target_pop;
+                    lpsr_started_ = true;
+                    const std::size_t target_arch = std::min(max_arch_,
+                        static_cast<std::size_t>(std::llround(cfg_.archive_rate * double(cur_pop_))));
+                    cur_max_arch_ = target_arch;
+                    while (cur_arch_ > cur_max_arch_) {
+                        const std::size_t k = rng_.index(cur_arch_);
+                        --cur_arch_;
+                        if (k != cur_arch_) copy(readonly(indiv(archive_, cur_arch_)), indiv(archive_, k));
+                    }
+                }
+            }
+        }
+    }
+
+    View<const double> best() const noexcept { return {best_.data(), n_}; }
+    double best_score() const noexcept { return best_score_; }
+};
+
+struct BrkgaConfig {
+    double bias = 0.72;          // Probability of inheriting allele from fitter parent
+    double mutant_rate = 0.12;   // Per-offspring probability of injecting a pure random mutant
+    double allele_mutation = 0.03;
+    bool path_relinking = true;  // Direct Implicit Path Relinking (IPR) inside polish()
+    std::size_t ipr_block = 0;   // 0 => auto max(1, ndiff / 8)
+};
+
+// Multi-Parent / Biased Random-Key Genetic Algorithm with Direct Implicit Path-Relinking (BRKGA-IPR) adapter.
+// Wraps any Decoder exposing: size() and decode(View<const double> keys) -> double.
+// Compatible directly with ga::Engine<BrkgaProblem<Decoder, Dir>, Dir> with zero hot-loop allocations.
+template<class Decoder, Objective Direction = Objective::minimize> class BrkgaProblem {
+public:
+    using Gene = double;
+    struct Workspace {
+        std::vector<double> guide;
+        std::vector<double> candidate;
+        std::vector<std::size_t> diff_idx;
+        bool has_guide = false;
+        double guide_score = 0.0;
+    };
+private:
+    const Decoder& decoder_;
+    BrkgaConfig cfg_;
+    std::size_t n_;
+
+    bool better(double a, double b) const noexcept {
+        if constexpr (Direction == Objective::minimize) return a < b;
+        else return a > b;
+    }
+public:
+    BrkgaProblem(const Decoder& decoder, BrkgaConfig cfg = {}) :
+        decoder_(decoder), cfg_(cfg), n_(decoder.size()) {
+        if (!n_ || !std::isfinite(cfg.bias) || cfg.bias < 0.0 || cfg.bias > 1.0 ||
+            !std::isfinite(cfg.mutant_rate) || cfg.mutant_rate < 0.0 || cfg.mutant_rate > 1.0 ||
+            !std::isfinite(cfg.allele_mutation) || cfg.allele_mutation < 0.0 || cfg.allele_mutation > 1.0)
+            throw std::invalid_argument("BRKGA requires nonempty key vector and rates in [0, 1]");
+    }
+    std::size_t size() const noexcept { return n_; }
+    Workspace make_workspace() const {
+        Workspace ws;
+        ws.guide.resize(n_, 0.5);
+        ws.candidate.resize(n_, 0.5);
+        ws.diff_idx.resize(n_, 0);
+        ws.guide_score = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
+                                                            : -std::numeric_limits<double>::infinity();
+        return ws;
+    }
+    void initialize(View<double> x, Workspace&, Random& rng, std::size_t) const {
+        for (std::size_t i = 0; i < n_; ++i) x[i] = rng.unit();
+    }
+    double evaluate(View<const double> x, Workspace&) const {
+        return decoder_.decode(x);
+    }
+    void recombine(View<const double> a, View<const double> b, View<double> out,
+                   Workspace& ws, Random& rng, Budget&) const {
+        if (rng.unit() < cfg_.mutant_rate) {
+            for (std::size_t i = 0; i < n_; ++i) out[i] = rng.unit();
+            return;
+        }
+        const double fa = decoder_.decode(a), fb = decoder_.decode(b);
+        const bool a_elite = (fa == fb) ? ((rng.next() & 1) != 0) : better(fa, fb);
+        const auto elite = a_elite ? a : b;
+        const auto other = a_elite ? b : a;
+        const double elite_sc = a_elite ? fa : fb;
+        if (!ws.has_guide || better(elite_sc, ws.guide_score)) {
+            copy(elite, View<double>{ws.guide.data(), n_});
+            ws.guide_score = elite_sc;
+            ws.has_guide = true;
+        }
+        for (std::size_t i = 0; i < n_; ++i) {
+            if (rng.unit() < cfg_.allele_mutation) out[i] = rng.unit();
+            else out[i] = (rng.unit() < cfg_.bias) ? elite[i] : other[i];
+        }
+    }
+    // Direct Implicit Path-Relinking (Andrade et al.) towards best seen guide vector.
+    void improve(View<double> x, double& score, Workspace& ws, Random& rng, Budget& budget) const {
+        if (!ws.has_guide || better(score, ws.guide_score)) {
+            copy(readonly(x), View<double>{ws.guide.data(), n_});
+            ws.guide_score = score;
+            ws.has_guide = true;
+        }
+        if (!cfg_.path_relinking || n_ < 2 || rng.unit() >= 0.20) return;
+        std::size_t ndiff = 0;
+        for (std::size_t i = 0; i < n_; ++i) {
+            if (std::abs(x[i] - ws.guide[i]) > 0.05) ws.diff_idx[ndiff++] = i;
+        }
+        if (ndiff < 2) return;
+        rng.shuffle(ws.diff_idx.data(), ndiff);
+        const std::size_t blk = cfg_.ipr_block ? cfg_.ipr_block : std::max<std::size_t>(1, ndiff / 8);
+        copy(readonly(x), View<double>{ws.candidate.data(), n_});
+        for (std::size_t pos = 0; pos + blk < ndiff; pos += blk) {
+            if (!budget.tick()) break;
+            for (std::size_t k = 0; k < blk; ++k) {
+                const std::size_t idx = ws.diff_idx[pos + k];
+                ws.candidate[idx] = ws.guide[idx];
+            }
+            const double sc = decoder_.decode({ws.candidate.data(), n_});
+            if (better(sc, score)) {
+                score = sc;
+                copy(View<const double>{ws.candidate.data(), n_}, x);
+            }
+        }
+        if (better(score, ws.guide_score)) {
+            copy(readonly(x), View<double>{ws.guide.data(), n_});
+            ws.guide_score = score;
+        }
+    }
+    double distance(View<const double> a, View<const double> b, Workspace&) const noexcept {
+        double s = 0.0;
+        for (std::size_t i = 0; i < n_; ++i) s += std::abs(a[i] - b[i]);
+        return s / double(n_);
+    }
+};
+
+} // namespace ga::real

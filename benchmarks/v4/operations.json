@@ -1,0 +1,103 @@
+{
+  "machine": "arm64",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "compiler": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+  "fair_fixed_random_tours": true,
+  "v3": [
+    {
+      "operation": "evaluate-300",
+      "repetitions": 1000000,
+      "seconds": 0.132995,
+      "per_second": 7519090.0,
+      "allocations": 0
+    },
+    {
+      "operation": "two-opt-delta",
+      "repetitions": 3000000,
+      "seconds": 0.00513346,
+      "per_second": 584401000.0,
+      "allocations": 0
+    },
+    {
+      "operation": "ox-300",
+      "repetitions": 30000,
+      "seconds": 0.0198298,
+      "per_second": 1512880.0,
+      "allocations": 0
+    },
+    {
+      "operation": "eax-300-with-repair",
+      "repetitions": 1000,
+      "seconds": 0.0171629,
+      "per_second": 58265.3,
+      "allocations": 0
+    },
+    {
+      "operation": "local-search-300",
+      "repetitions": 100,
+      "seconds": 0.0322159,
+      "per_second": 3104.06,
+      "allocations": 0
+    }
+  ],
+  "v4": [
+    {
+      "operation": "evaluate-300",
+      "repetitions": 1000000,
+      "seconds": 0.0490284,
+      "per_second": 20396400.0,
+      "allocations": 0
+    },
+    {
+      "operation": "two-opt-delta",
+      "repetitions": 3000000,
+      "seconds": 0.00514079,
+      "per_second": 583568000.0,
+      "allocations": 0
+    },
+    {
+      "operation": "ox-300",
+      "repetitions": 30000,
+      "seconds": 0.0194192,
+      "per_second": 1544860.0,
+      "allocations": 0
+    },
+    {
+      "operation": "gpx2-300",
+      "repetitions": 30000,
+      "seconds": 0.0957669,
+      "per_second": 313261,
+      "allocations": 0
+    },
+    {
+      "operation": "eax-300-with-repair",
+      "repetitions": 1000,
+      "seconds": 0.0155287,
+      "per_second": 64397,
+      "allocations": 0
+    },
+    {
+      "operation": "local-search-300",
+      "repetitions": 100,
+      "seconds": 0.0391537,
+      "per_second": 2554.04,
+      "allocations": 0
+    }
+  ],
+  "assignment_v3": {
+    "work": 500000,
+    "seed": 291,
+    "score": 217.0,
+    "min_seconds": 0.06223129198770039,
+    "median_seconds": 0.0625321670086123,
+    "runs": 5
+  },
+  "assignment_v4": {
+    "work": 500000,
+    "seed": 291,
+    "score": 217.0,
+    "min_seconds": 0.06071162500302307,
+    "median_seconds": 0.06084091600496322,
+    "runs": 5
+  }
+}

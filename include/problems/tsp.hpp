@@ -2,13 +2,14 @@
 #include "ga/core.hpp"
 #include <array>
 #include <cassert>
+#include <cstring>
 #include <string>
 
 namespace problems {
 struct Point { double x, y; };
-enum class Crossover { ox, eax, none };
+enum class Crossover { ox, eax, gpx2, hybrid, none };
 struct TspConfig {
-    Crossover crossover = Crossover::eax;
+    Crossover crossover = Crossover::hybrid;
     int neighbours = 24;
     bool relocation = true;
     int three_opt = 0;
@@ -16,11 +17,14 @@ struct TspConfig {
     int lk_depth = 4;
     bool nonseq_four_opt = true;
     bool incremental_dlb = true;
+    int eax_brood = 2;
+    bool eax_block2 = true;
     double mutation = 0.30;
 };
 struct TspStats {
     std::uint64_t opt_attempts = 0, opt_moves = 0, eax_cycles = 0, repairs = 0, repair_aborts = 0;
     std::uint64_t three_attempts = 0, three_moves = 0, lk_moves = 0, nonseq_moves = 0;
+    std::uint64_t gpx_calls = 0, gpx_success = 0, gpx_components = 0, block2_uses = 0;
     std::array<std::uint64_t, 4> three_types{};
 };
 
@@ -29,93 +33,150 @@ class Tsp {
     struct TourAdj { int c[2]; double d[2]; };
     static constexpr unsigned char BIT_2OPT = 1, BIT_OR = 2, BIT_3OPT = 4, BIT_LK = 8, BIT_NS = 16;
 
+public:
+    // Per-engine L1/L2 scratch buffers and adaptive operator bandit. Zero allocation during run().
+    struct Workspace {
+        std::vector<TourAdj> tadj;
+        std::vector<int> pos, temp, best_cand, component, stack, order;
+        std::vector<std::uint32_t> seen;
+        std::vector<int> comp_head, comp_tail, comp_next, comp_size;
+        std::vector<unsigned char> dont, dirty;
+        std::vector<std::array<int, 2>> adjacency, base_adj;
+        std::vector<std::array<int, 4>> incidence;
+        std::vector<int> eu, ev, colour, paired_u, paired_v;
+        std::vector<int> cycle, edge_used, cycle_starts;
+        std::vector<double> cycle_deltas;
+        // Block2 & GPX2 scratch buffers
+        std::vector<int> v_links, tabu, active_eset, best_eset;
+        std::vector<int> ar, head_minus, prev_minus, head_plus, prev_plus, gpx_buf;
+        std::vector<std::uint64_t> pref_a, pref_b;
+        // Per-workspace ring cache of fully-polished tour Zobrist hashes (for sound incremental DLB).
+        std::array<std::uint64_t, 256> polished_hashes{};
+        std::size_t polished_pos = 0;
+        ga::OperatorBandit<2> bandit{0.985, 0.25}; // Arm 0: EAX-1AB/Brood, Arm 1: EAX-Block2 + GPX2
+        std::size_t last_arm = 0;
+        bool last_arm_valid = false;
+        bool tadj_valid = false;
+        bool dirty_valid = false;
+        std::uint32_t stamp = 1;
+        std::uint64_t improve_calls = 0;
+        TspStats stats{};
+
+        explicit Workspace(int n) :
+            tadj(n), pos(n), temp(n), best_cand(n), component(n), stack(n), order(n), seen(n, 0),
+            comp_head(n), comp_tail(n), comp_next(n), comp_size(n), dont(n, 0), dirty(n, 0),
+            adjacency(n), base_adj(n), incidence(n),
+            eu(2 * n), ev(2 * n), colour(2 * n), paired_u(2 * n), paired_v(2 * n),
+            cycle(2 * n), edge_used(2 * n), cycle_starts(n + 1), cycle_deltas(n),
+            v_links(n, 0), tabu(n + 1, 0), active_eset(n + 1, 0), best_eset(n + 1, 0),
+            ar(n + 1), head_minus(n, -1), prev_minus(n + 1, -1), head_plus(n, -1), prev_plus(n + 1, -1),
+            gpx_buf(n), pref_a(n + 1, 0), pref_b(n + 1, 0) {}
+    };
+
+private:
     int n_, k_, ka_;
     TspConfig config_;
     std::vector<double> dist_;
     std::vector<Neighbor> near_, alpha_near_;
-    std::vector<TourAdj> tadj_;
-    std::vector<int> pos_, temp_, seen_, component_, stack_, order_;
-    std::vector<int> comp_head_, comp_tail_, comp_next_, comp_size_;
-    std::vector<unsigned char> dont_, seed_dirty_;
-    std::vector<std::array<int, 2>> adjacency_;
-    std::vector<std::array<int, 4>> incidence_;
-    std::vector<int> eu_, ev_, colour_, paired_u_, paired_v_;
-    std::vector<int> cycle_, edge_used_, cycle_starts_;
-    std::vector<double> cycle_deltas_;
-    // Fixed-size cache of recently polished tour hashes for incremental don't-look bits.
-    std::array<std::uint64_t, 256> polished_hashes_{};
-    std::size_t polished_pos_ = 0;
-    std::uint64_t seed_hash_ = 0, improve_calls_ = 0;
-    bool tadj_valid_ = false;
+    std::vector<std::uint64_t> vzobrist_;
+#ifndef GA_CODINGAME
+    Workspace default_ws_;
+#endif
 
-    std::uint64_t tour_hash(ga::ConstGenes x) const {
-        std::uint64_t h = UINT64_C(14695981039346656037);
-        for (int i = 0; i < n_; ++i) { h ^= static_cast<std::uint64_t>(x[i] + 1); h *= UINT64_C(1099511628211); }
-        return h ? h : 1;
+    static int validate_args(std::size_t sz, TspConfig const& cfg) {
+        if (sz < 1 || sz > 3000 || cfg.neighbours < 1 || cfg.lk_depth < 0 || cfg.lk_depth > 7)
+            throw std::invalid_argument("TSP size in 1..3000, positive neighbours and lk_depth in 0..7 required");
+        return int(sz);
     }
-    bool is_polished(std::uint64_t h) const {
-        for (auto v : polished_hashes_) if (v == h) return true;
+
+    static std::uint64_t undirected_edge_zobrist(int u, int v) noexcept {
+        if (u > v) std::swap(u, v);
+        const std::uint64_t packed = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u)) << 32)
+                                   | static_cast<std::uint32_t>(v);
+        return ga::mix64(packed ^ UINT64_C(0x517cc1b727220a95));
+    }
+
+    static bool is_polished(Workspace const& ws, std::uint64_t h) noexcept {
+        for (auto v : ws.polished_hashes) if (v == h) return true;
         return false;
     }
-    void record_polished(std::uint64_t h) {
-        if (!is_polished(h)) { polished_hashes_[polished_pos_] = h; polished_pos_ = (polished_pos_ + 1) & 255; }
-    }
-    void mark_seed_diff(ga::ConstGenes base, ga::ConstGenes mod, bool reset) {
-        if (reset) std::fill(seed_dirty_.begin(), seed_dirty_.end(), 0);
-        positions(base);
-        auto mark = [&](int u) {
-            seed_dirty_[u] = 1;
-            const Neighbor* nb = alpha_near_.data() + std::size_t(u) * ka_;
-            for (int q = 0; q < ka_; ++q) seed_dirty_[nb[q].city] = 1;
-        };
-        for (int i = 0; i < n_; ++i) {
-            const int u = mod[i], v = mod[after(i)], p = pos_[u];
-            if (base[after(p)] != v && base[before(p)] != v) { mark(u); mark(v); }
+    static void record_polished(Workspace& ws, std::uint64_t h) noexcept {
+        if (!is_polished(ws, h)) {
+            ws.polished_hashes[ws.polished_pos] = h;
+            ws.polished_pos = (ws.polished_pos + 1) & 255;
         }
     }
-    void positions(ga::ConstGenes x) { for (int i = 0; i < n_; ++i) pos_[x[i]] = i; }
-    void sync_tadj(ga::ConstGenes x) {
+
+    std::uint32_t next_stamp(Workspace& ws) const noexcept {
+        if (ws.stamp == std::numeric_limits<std::uint32_t>::max()) {
+            std::fill(ws.seen.begin(), ws.seen.end(), 0);
+            ws.stamp = 0;
+        }
+        return ++ws.stamp;
+    }
+
+    void mark_dirty_diff(ga::ConstGenes base, ga::ConstGenes mod, Workspace& ws, bool reset) const noexcept {
+        if (reset) std::fill(ws.dirty.begin(), ws.dirty.end(), 0);
+        positions(base, ws);
+        auto mark = [&](int u) noexcept {
+            ws.dirty[u] = 1;
+            const Neighbor* nb = alpha_near_.data() + std::size_t(u) * ka_;
+            for (int q = 0; q < ka_; ++q) ws.dirty[nb[q].city] = 1;
+        };
+        bool any_diff = false;
+        for (int i = 0; i < n_; ++i) {
+            const int u = mod[i], v = mod[after(i)], p = ws.pos[u];
+            if (base[after(p)] != v && base[before(p)] != v) { mark(u); mark(v); any_diff = true; }
+        }
+        ws.dirty_valid = any_diff || !reset;
+    }
+
+    void positions(ga::ConstGenes x, Workspace& ws) const noexcept {
+        for (int i = 0; i < n_; ++i) ws.pos[x[i]] = i;
+    }
+    void sync_tadj(ga::ConstGenes x, Workspace& ws) const noexcept {
         int prev = x[n_ - 1];
         for (int i = 0; i < n_; ++i) {
             const int cur = x[i], nxt = (i + 1 == n_) ? x[0] : x[i + 1];
-            tadj_[cur] = {{prev, nxt}, {distance_at(cur, prev), distance_at(cur, nxt)}};
+            ws.tadj[cur] = {{prev, nxt}, {distance_at(cur, prev), distance_at(cur, nxt)}};
             prev = cur;
         }
-        tadj_valid_ = true;
+        ws.tadj_valid = true;
     }
-    void remove_edge(int a, int b) {
-        auto& v = adjacency_[a]; if (v[0] == b) v[0] = -1; else { assert(v[1] == b); v[1] = -1; }
-        auto& w = adjacency_[b]; if (w[0] == a) w[0] = -1; else { assert(w[1] == a); w[1] = -1; }
+    static void remove_edge(std::vector<std::array<int, 2>>& adj, int a, int b) noexcept {
+        auto& v = adj[a]; if (v[0] == b) v[0] = -1; else { assert(v[1] == b); v[1] = -1; }
+        auto& w = adj[b]; if (w[0] == a) w[0] = -1; else { assert(w[1] == a); w[1] = -1; }
     }
-    void add_edge(int a, int b) {
-        auto& v = adjacency_[a]; assert(v[0] < 0 || v[1] < 0); v[v[0] < 0 ? 0 : 1] = b;
-        auto& w = adjacency_[b]; assert(w[0] < 0 || w[1] < 0); w[w[0] < 0 ? 0 : 1] = a;
+    static void add_edge(std::vector<std::array<int, 2>>& adj, int a, int b) noexcept {
+        auto& v = adj[a]; assert(v[0] < 0 || v[1] < 0); v[v[0] < 0 ? 0 : 1] = b;
+        auto& w = adj[b]; assert(w[0] < 0 || w[1] < 0); w[w[0] < 0 ? 0 : 1] = a;
     }
-    bool trace_tour(ga::Genes out) {
+    bool trace_tour(Workspace& ws, ga::Genes out) const noexcept {
         int current = 0, previous = -1;
         for (int i = 0; i < n_; ++i) {
-            temp_[i] = current;
-            const auto adj = adjacency_[current];
+            ws.temp[i] = current;
+            const auto adj = ws.adjacency[current];
             const int next = (adj[0] == previous) ? adj[1] : adj[0];
+            if (next < 0 || (i + 1 < n_ && next == 0)) return false;
             previous = current; current = next;
         }
         if (current != 0) return false;
-        std::copy(temp_.begin(), temp_.end(), out.begin());
+        std::copy(ws.temp.begin(), ws.temp.end(), out.begin());
         return true;
     }
-    int init_components() {
-        std::fill(component_.begin(), component_.end(), -1);
+    int init_components(Workspace& ws) const noexcept {
+        std::fill(ws.component.begin(), ws.component.end(), -1);
         int count = 0;
-        for (int i = 0; i < n_; ++i) if (component_[i] < 0) {
-            int top = 0; stack_[top++] = i; component_[i] = count;
-            comp_head_[count] = comp_tail_[count] = i; comp_next_[i] = -1; comp_size_[count] = 1;
+        for (int i = 0; i < n_; ++i) if (ws.component[i] < 0) {
+            int top = 0; ws.stack[top++] = i; ws.component[i] = count;
+            ws.comp_head[count] = ws.comp_tail[count] = i; ws.comp_next[i] = -1; ws.comp_size[count] = 1;
             while (top) {
-                const int u = stack_[--top];
-                for (int v : adjacency_[u]) {
+                const int u = ws.stack[--top];
+                for (int v : ws.adjacency[u]) {
                     assert(v >= 0);
-                    if (component_[v] < 0) {
-                        component_[v] = count; stack_[top++] = v;
-                        comp_next_[comp_tail_[count]] = v; comp_tail_[count] = v; comp_next_[v] = -1; ++comp_size_[count];
+                    if (ws.component[v] < 0) {
+                        ws.component[v] = count; ws.stack[top++] = v;
+                        ws.comp_next[ws.comp_tail[count]] = v; ws.comp_tail[count] = v; ws.comp_next[v] = -1; ++ws.comp_size[count];
                     }
                 }
             }
@@ -123,90 +184,94 @@ class Tsp {
         }
         return count;
     }
-    bool repair(ga::Budget& budget) {
-        // Nagata-style subtour merging: pick smallest component, try nearest-neighbour merges first,
-        // fall back to all vertices if isolated, relabel small-to-large.
-        const int total_comps = init_components();
+
+    bool repair(Workspace& ws, ga::Budget& budget, int* merges_out = nullptr) const {
+        const int total_comps = init_components(ws);
+        if (merges_out) *merges_out = total_comps - 1;
         int active = total_comps;
         while (active > 1) {
             int c_min = -1, min_sz = n_ + 1;
             for (int c = 0; c < total_comps; ++c)
-                if (comp_size_[c] > 0 && comp_size_[c] < min_sz) { min_sz = comp_size_[c]; c_min = c; }
+                if (ws.comp_size[c] > 0 && ws.comp_size[c] < min_sz) { min_sz = ws.comp_size[c]; c_min = c; }
             assert(c_min >= 0);
             double best = std::numeric_limits<double>::infinity();
             int a = -1, b = -1, c = -1, d = -1; bool flip = false;
             auto consider = [&](int u, std::array<int, 2> adj_u, double du0, double du1, int v, double duv) -> bool {
-                const auto adj_v = adjacency_[v];
+                const auto adj_v = ws.adjacency[v];
                 for (int iv = 0; iv < 2; ++iv) {
                     const int vd = adj_v[iv];
                     const double dvd = distance_at(v, vd), duvd = distance_at(u, vd);
                     for (int iu = 0; iu < 2; ++iu) {
-                        if (!budget.tick()) { ++stats.repair_aborts; return false; }
+                        if (!budget.tick()) { ++ws.stats.repair_aborts; return false; }
                         const int ub = adj_u[iu];
-                        const double old = (iu == 0 ? du0 : du1) + dvd;
-                        const double delta = duv + distance_at(ub, vd) - old;
-                        const double alt = duvd + distance_at(ub, v) - old;
+                        const double du = (iu == 0 ? du0 : du1);
+                        // Grouped subtraction avoids (+inf - +inf = NaN) on extreme finite coordinates.
+                        const double delta = (duv - du) + (distance_at(ub, vd) - dvd);
+                        const double alt = (duvd - du) + (distance_at(ub, v) - dvd);
                         if (delta < best) { best = delta; a = u; b = ub; c = v; d = vd; flip = false; }
                         if (alt < best) { best = alt; a = u; b = ub; c = v; d = vd; flip = true; }
                     }
                 }
                 return true;
             };
-            for (int u = comp_head_[c_min]; u >= 0; u = comp_next_[u]) {
-                const auto adj_u = adjacency_[u];
+            for (int u = ws.comp_head[c_min]; u >= 0; u = ws.comp_next[u]) {
+                const auto adj_u = ws.adjacency[u];
                 const double du0 = distance_at(u, adj_u[0]), du1 = distance_at(u, adj_u[1]);
                 const Neighbor* nbs = near_.data() + std::size_t(u) * k_;
                 for (int q = 0; q < k_; ++q)
-                    if (component_[nbs[q].city] != c_min && !consider(u, adj_u, du0, du1, nbs[q].city, nbs[q].dist))
+                    if (ws.component[nbs[q].city] != c_min && !consider(u, adj_u, du0, du1, nbs[q].city, nbs[q].dist))
                         return false;
             }
             if (a < 0) {
-                for (int u = comp_head_[c_min]; u >= 0; u = comp_next_[u]) {
-                    const auto adj_u = adjacency_[u];
+                for (int u = ws.comp_head[c_min]; u >= 0; u = ws.comp_next[u]) {
+                    const auto adj_u = ws.adjacency[u];
                     const double du0 = distance_at(u, adj_u[0]), du1 = distance_at(u, adj_u[1]);
                     const double* dist_u = dist_.data() + std::size_t(u) * n_;
                     for (int v = 0; v < n_; ++v)
-                        if (component_[v] != c_min && !consider(u, adj_u, du0, du1, v, dist_u[v]))
+                        if (ws.component[v] != c_min && !consider(u, adj_u, du0, du1, v, dist_u[v]))
                             return false;
                 }
             }
-            assert(a >= 0);
-            const int c_other = component_[c];
-            remove_edge(a, b); remove_edge(c, d);
-            if (flip) { add_edge(a, d); add_edge(b, c); } else { add_edge(a, c); add_edge(b, d); }
-            for (int u = comp_head_[c_min]; u >= 0; u = comp_next_[u]) component_[u] = c_other;
-            comp_next_[comp_tail_[c_other]] = comp_head_[c_min];
-            comp_tail_[c_other] = comp_tail_[c_min];
-            comp_size_[c_other] += comp_size_[c_min];
-            comp_size_[c_min] = 0;
-            --active; ++stats.repairs;
+            if (a < 0) return false;
+            const int c_other = ws.component[c];
+            remove_edge(ws.adjacency, a, b); remove_edge(ws.adjacency, c, d);
+            if (flip) { add_edge(ws.adjacency, a, d); add_edge(ws.adjacency, b, c); }
+            else { add_edge(ws.adjacency, a, c); add_edge(ws.adjacency, b, d); }
+            for (int u = ws.comp_head[c_min]; u >= 0; u = ws.comp_next[u]) ws.component[u] = c_other;
+            ws.comp_next[ws.comp_tail[c_other]] = ws.comp_head[c_min];
+            ws.comp_tail[c_other] = ws.comp_tail[c_min];
+            ws.comp_size[c_other] += ws.comp_size[c_min];
+            ws.comp_size[c_min] = 0;
+            --active; ++ws.stats.repairs;
         }
         return true;
     }
-    void flip_arc(ga::Genes x, int i, int j) {
+
+    void flip_arc(ga::Genes x, Workspace& ws, int i, int j) const noexcept {
         if (i > j) std::swap(i, j);
         const int l = i + 1, r = j, len_in = r - l + 1, len_out = n_ - len_in;
         if (len_in <= len_out) {
             for (int p = l, q = r; p < q; ++p, --q) {
-                std::swap(x[p], x[q]); pos_[x[p]] = p; pos_[x[q]] = q;
+                std::swap(x[p], x[q]); ws.pos[x[p]] = p; ws.pos[x[q]] = q;
             }
         } else {
             int p = (r + 1 == n_) ? 0 : r + 1, q = (l == 0) ? n_ - 1 : l - 1;
             for (int steps = len_out / 2; steps--; ) {
-                std::swap(x[p], x[q]); pos_[x[p]] = p; pos_[x[q]] = q;
+                std::swap(x[p], x[q]); ws.pos[x[p]] = p; ws.pos[x[q]] = q;
                 if (++p == n_) p = 0;
                 if (--q < 0) q = n_ - 1;
             }
         }
-        tadj_valid_ = false;
+        ws.tadj_valid = false;
     }
-    // General exact k-opt verifier and applier (m in 2..5, sequential or non-sequential).
-    bool try_apply_kopt(ga::Genes x, double& cost, double gain, int m,
-                        const int broken[][2], const int added[][2], int* three_type_out = nullptr) {
-        assert(m >= 2 && m <= 5);
-        int cuts[5];
+
+    // General exact k-opt verifier and applier (m in 2..7, sequential or non-sequential).
+    bool try_apply_kopt(ga::Genes x, Workspace& ws, double& cost, double gain, int m,
+                        const int broken[][2], const int added[][2], int* three_type_out = nullptr) const noexcept {
+        assert(m >= 2 && m <= 7);
+        int cuts[7];
         for (int s = 0; s < m; ++s) {
-            const int pu = pos_[broken[s][0]], pv = pos_[broken[s][1]];
+            const int pu = ws.pos[broken[s][0]], pv = ws.pos[broken[s][1]];
             if (after(pu) == pv) cuts[s] = pu;
             else if (after(pv) == pu) cuts[s] = pv;
             else return false;
@@ -217,7 +282,7 @@ class Tsp {
             while (j >= 0 && cuts[j] > key) { cuts[j + 1] = cuts[j]; --j; }
             cuts[j + 1] = key;
         }
-        int ep[10], ext[10];
+        int ep[14], ext[14];
         for (int s = 0; s < m; ++s) {
             const int prev_cut = (s == 0) ? cuts[m - 1] : cuts[s - 1];
             ep[2 * s] = x[after(prev_cut)]; ep[2 * s + 1] = x[cuts[s]];
@@ -232,7 +297,7 @@ class Tsp {
             if (eb < 0) return false;
             ext[ea] = eb; ext[eb] = ea;
         }
-        int order_seg[5], order_rev[5], cur = 0, visited = 0;
+        int order_seg[7], order_rev[7], cur = 0, visited = 0;
         do {
             order_seg[visited] = cur >> 1; order_rev[visited] = cur & 1;
             cur = ext[cur ^ 1]; ++visited;
@@ -248,70 +313,74 @@ class Tsp {
         int p = cuts[0] + 1;
         for (int step = 1; step < m; ++step) {
             const int seg = order_seg[step], l = cuts[seg - 1] + 1, h = cuts[seg];
-            if (order_rev[step]) for (int idx = h; idx >= l; --idx) temp_[p++] = x[idx];
-            else for (int idx = l; idx <= h; ++idx) temp_[p++] = x[idx];
+            if (order_rev[step]) for (int idx = h; idx >= l; --idx) ws.temp[p++] = x[idx];
+            else for (int idx = l; idx <= h; ++idx) ws.temp[p++] = x[idx];
         }
         assert(p == cuts[m - 1] + 1);
-        for (int idx = cuts[0] + 1; idx <= cuts[m - 1]; ++idx) { x[idx] = temp_[idx]; pos_[x[idx]] = idx; }
-        if (tadj_valid_) {
+        for (int idx = cuts[0] + 1; idx <= cuts[m - 1]; ++idx) { x[idx] = ws.temp[idx]; ws.pos[x[idx]] = idx; }
+        if (ws.tadj_valid) {
             for (int s = 0; s < m; ++s) {
                 const int u = broken[s][0], v = broken[s][1];
-                if (tadj_[u].c[0] == v) tadj_[u].c[0] = -1; else { assert(tadj_[u].c[1] == v); tadj_[u].c[1] = -1; }
-                if (tadj_[v].c[0] == u) tadj_[v].c[0] = -1; else { assert(tadj_[v].c[1] == u); tadj_[v].c[1] = -1; }
+                if (ws.tadj[u].c[0] == v) ws.tadj[u].c[0] = -1; else { assert(ws.tadj[u].c[1] == v); ws.tadj[u].c[1] = -1; }
+                if (ws.tadj[v].c[0] == u) ws.tadj[v].c[0] = -1; else { assert(ws.tadj[v].c[1] == u); ws.tadj[v].c[1] = -1; }
             }
             for (int s = 0; s < m; ++s) {
                 const int u = added[s][0], v = added[s][1];
                 const double d = distance_at(u, v);
-                const int su = (tadj_[u].c[0] < 0) ? 0 : 1; tadj_[u].c[su] = v; tadj_[u].d[su] = d;
-                const int sv = (tadj_[v].c[0] < 0) ? 0 : 1; tadj_[v].c[sv] = u; tadj_[v].d[sv] = d;
+                const int su = (ws.tadj[u].c[0] < 0) ? 0 : 1; ws.tadj[u].c[su] = v; ws.tadj[u].d[su] = d;
+                const int sv = (ws.tadj[v].c[0] < 0) ? 0 : 1; ws.tadj[v].c[sv] = u; ws.tadj[v].d[sv] = d;
             }
         }
         cost -= gain;
-        for (int s = 0; s < m; ++s) { dont_[broken[s][0]] = 0; dont_[broken[s][1]] = 0; }
+        for (int s = 0; s < m; ++s) { ws.dont[broken[s][0]] = 0; ws.dont[broken[s][1]] = 0; }
         return true;
     }
-    // Unified sequential gain-criterion k-opt DFS (handles both 3-opt on near_ and LK 4/5-opt on alpha_near_).
-    // Filters out existing tour edges at every odd step to avoid dead-end 2-cycles.
-    bool sequential_kopt(ga::Genes x, double& cost, ga::Budget& budget,
-                         const Neighbor* cands, int stride, const int widths[4],
+
+    // Unified sequential gain-criterion k-opt DFS (m up to 7) trying highest-gain broken edge first.
+    bool sequential_kopt(ga::Genes x, Workspace& ws, double& cost, ga::Budget& budget,
+                         const Neighbor* cands, int stride, const int widths[6],
                          int max_depth, bool sorted_dist, unsigned char dlb_bit,
-                         int max_nodes_per_root, bool count_three) {
-        if (max_depth < 3 || max_depth > 5 || n_ < 2 * max_depth || stride <= 0) return false;
-        assert(max_depth <= 5);
-        if (!tadj_valid_) sync_tadj(ga::readonly(x));
+                         int max_nodes_per_root, bool count_three) const {
+        if (max_depth < 3 || max_depth > 7 || n_ < 2 * max_depth || stride <= 0) return false;
+        if (!ws.tadj_valid) sync_tadj(ga::readonly(x), ws);
         bool any_moved = false;
-        int t[10];
-        for (auto t1 : order_) {
+        int t[14];
+        for (auto t1 : ws.order) {
             if (budget.stopped()) return any_moved;
-            if (dont_[t1] & dlb_bit) continue;
+            if (ws.dont[t1] & dlb_bit) continue;
             bool moved = false;
             int node_budget = max_nodes_per_root;
             const double* dist_t1 = dist_.data() + std::size_t(t1) * n_;
-            const auto adj1 = tadj_[t1];
+            const auto adj1 = ws.tadj[t1];
             t[0] = t1;
             auto dfs = [&](auto& self, int depth, double g_prev) -> void {
                 const int t_prev = t[2 * depth - 1];
-                const auto adj_prev = tadj_[t_prev];
+                const auto adj_prev = ws.tadj[t_prev];
                 const Neighbor* nbs = cands + std::size_t(t_prev) * stride;
                 const int w = std::min(stride, widths[depth - 1]);
-                for (int q = 0; q < w && !moved && node_budget > 0; ++q) {
+                int tried = 0;
+                for (int q = 0; q < stride && tried < w && !moved && node_budget > 0; ++q) {
                     const double d_add = nbs[q].dist;
                     if (d_add >= g_prev - 1e-10) { if (sorted_dist) break; continue; }
+                    const int t_odd = nbs[q].city;
+                    if (t_odd == adj_prev.c[0] || t_odd == adj_prev.c[1]) continue;
+                    ++tried;
                     if (depth >= 2) {
                         if (!budget.tick()) { node_budget = 0; return; }
                         --node_budget;
                     }
-                    const int t_odd = nbs[q].city;
-                    if (t_odd == adj_prev.c[0] || t_odd == adj_prev.c[1]) continue;
                     bool used = false;
                     for (int z = 0; z < 2 * depth; ++z) if (t[z] == t_odd) { used = true; break; }
                     if (used) continue;
                     t[2 * depth] = t_odd;
                     const double g_mid = g_prev - d_add;
-                    const auto adj_odd = tadj_[t_odd];
+                    const auto adj_odd = ws.tadj[t_odd];
                     const int m = depth + 1;
-                    if (count_three && m == 3) stats.three_attempts += 2;
-                    for (int s = 0; s < 2 && !moved && node_budget > 0; ++s) {
+                    if (count_three && m == 3) ws.stats.three_attempts += 2;
+                    // Greedy edge-break priority: try breaking the longer incident tour edge first.
+                    const int first_s = (adj_odd.d[1] > adj_odd.d[0]) ? 1 : 0;
+                    for (int step_s = 0; step_s < 2 && !moved && node_budget > 0; ++step_s) {
+                        const int s = first_s ^ step_s;
                         const int t_even = adj_odd.c[s];
                         bool used_e = false;
                         for (int z = 0; z < 2 * depth; ++z) if (t[z] == t_even) { used_e = true; break; }
@@ -321,15 +390,15 @@ class Tsp {
                         if (m >= 3 && t_even != adj1.c[0] && t_even != adj1.c[1]) {
                             const double gain = g_next - dist_t1[t_even];
                             if (gain > 1e-10) {
-                                int broken[5][2], added[5][2];
+                                int broken[7][2], added[7][2];
                                 for (int k = 0; k < m; ++k) {
                                     broken[k][0] = t[2 * k]; broken[k][1] = t[2 * k + 1];
                                     added[k][0] = t[2 * k + 1]; added[k][1] = t[(2 * k + 2) % (2 * m)];
                                 }
                                 int type = 0;
-                                if (try_apply_kopt(x, cost, gain, m, broken, added, count_three ? &type : nullptr)) {
-                                    if (count_three) { ++stats.three_moves; ++stats.three_types[type]; }
-                                    else ++stats.lk_moves;
+                                if (try_apply_kopt(x, ws, cost, gain, m, broken, added, count_three ? &type : nullptr)) {
+                                    if (count_three) { ++ws.stats.three_moves; ++ws.stats.three_types[type]; }
+                                    else ++ws.stats.lk_moves;
                                     moved = any_moved = true;
                                     return;
                                 }
@@ -339,67 +408,73 @@ class Tsp {
                     }
                 }
             };
-            for (int dir = 0; dir < 2 && !moved && node_budget > 0; ++dir) {
+            const int first_dir = (adj1.d[1] > adj1.d[0]) ? 1 : 0;
+            for (int step_d = 0; step_d < 2 && !moved && node_budget > 0; ++step_d) {
+                const int dir = first_dir ^ step_d;
                 t[1] = adj1.c[dir];
                 dfs(dfs, 1, adj1.d[dir]);
             }
-            if (!moved && !budget.stopped()) dont_[t1] |= dlb_bit;
+            if (!moved && !budget.stopped()) ws.dont[t1] |= dlb_bit;
         }
         return any_moved;
     }
-    bool three_opt(ga::Genes x, double& cost, ga::Budget& budget) {
+
+    bool three_opt(ga::Genes x, Workspace& ws, double& cost, ga::Budget& budget) const {
         const int w = std::min(k_, config_.three_opt);
         if (w <= 0) return false;
-        const int widths[4] = {w, w, 0, 0};
-        return sequential_kopt(x, cost, budget, near_.data(), k_, widths, 3, true, BIT_3OPT, 1000000, true);
+        const int widths[6] = {w, w, 0, 0, 0, 0};
+        return sequential_kopt(x, ws, cost, budget, near_.data(), k_, widths, 3, true, BIT_3OPT, 1000000, true);
     }
-    bool lk_search(ga::Genes x, double& cost, ga::Budget& budget) {
-        const int depth = std::min({config_.lk_depth, 5, n_ / 2});
+
+    bool lk_search(ga::Genes x, Workspace& ws, double& cost, ga::Budget& budget) const {
+        const int depth = std::min({config_.lk_depth, 7, n_ / 2});
         if (depth < 3 || ka_ <= 0) return false;
-        const int widths[4] = {8, 6, 5, 4};
-        return sequential_kopt(x, cost, budget, alpha_near_.data(), ka_, widths, depth, false, BIT_LK, 384, false);
+        const int widths[6] = {8, 6, 5, 4, 3, 3};
+        return sequential_kopt(x, ws, cost, budget, alpha_near_.data(), ka_, widths, depth, false, BIT_LK, 384, false);
     }
+
     // Non-sequential 4-opt (improving double-bridge) guided by alpha-nearness candidates.
-    bool nonseq_four_opt(ga::Genes x, double& cost, ga::Budget& budget) {
+    bool nonseq_four_opt(ga::Genes x, Workspace& ws, double& cost, ga::Budget& budget) const {
         if (!config_.nonseq_four_opt || n_ < 8 || ka_ <= 0) return false;
         const int w = std::min(ka_, 6);
         bool any_moved = false;
-        for (auto a : order_) {
+        for (auto a : ws.order) {
             if (budget.stopped()) return any_moved;
-            if (dont_[a] & BIT_NS) continue;
+            if (ws.dont[a] & BIT_NS) continue;
             bool moved = false;
-            for (int dir = 0; dir < 2 && !moved; ++dir) {
-                const int i = pos_[a], ib = dir ? before(i) : after(i), b = x[ib];
+            int root_budget = 2048;
+            for (int dir = 0; dir < 2 && !moved && root_budget > 0; ++dir) {
+                const int i = ws.pos[a], ib = dir ? before(i) : after(i), b = x[ib];
                 const double d_ab = distance_at(a, b);
                 const Neighbor* nb_a = alpha_near_.data() + std::size_t(a) * ka_;
                 const double* dist_b = dist_.data() + std::size_t(b) * n_;
-                for (int q = 0; q < w && !moved; ++q) {
+                for (int q = 0; q < w && !moved && root_budget > 0; ++q) {
                     const double d_ac = nb_a[q].dist;
                     if (d_ac >= d_ab - 1e-10) continue;
                     const int c = nb_a[q].city;
                     if (c == b) continue;
-                    const int j = pos_[c], id = dir ? after(j) : before(j), d = x[id];
+                    const int j = ws.pos[c], id = dir ? after(j) : before(j), d = x[id];
                     if (d == a || d == b) continue;
                     const double g1 = d_ab + distance_at(c, d) - d_ac - dist_b[d];
                     if (g1 <= 1e-10) continue;
                     int lo = dir ? ib : i, hi = dir ? j : id;
                     if (lo > hi) std::swap(lo, hi);
                     const int len1 = hi - lo, len2 = n_ - len1;
-                    // Require >= 3 vertices per subtour so the bridge edge cannot degenerate into a 3-opt.
                     if (len1 < 3 || len2 < 3) continue;
                     const bool iter_first = (len1 <= len2);
                     auto in_first = [&](int idx) -> bool { return idx > lo && idx <= hi; };
                     int idx = iter_first ? after(lo) : after(hi);
                     const int count_edges = (iter_first ? len1 : len2) - 1;
-                    for (int step = 0; step < count_edges && !moved; ++step, idx = after(idx)) {
+                    for (int step = 0; step < count_edges && !moved && root_budget > 0; ++step, idx = after(idx)) {
                         const int e = x[idx], f = x[after(idx)];
                         if (e == a || e == b || e == c || e == d || f == a || f == b || f == c || f == d) continue;
                         const double d_ef = distance_at(e, f);
                         const Neighbor* nb_e = alpha_near_.data() + std::size_t(e) * ka_;
                         const double* dist_f = dist_.data() + std::size_t(f) * n_;
-                        for (int r = 0; r < w && !moved; ++r) {
+                        for (int r = 0; r < w && !moved && root_budget > 0; ++r) {
                             if (!budget.tick()) return any_moved;
-                            const int g = nb_e[r].city, kg = pos_[g];
+                            --root_budget;
+                            const int g = nb_e[r].city, kg = ws.pos[g];
                             if (in_first(kg) == iter_first) continue;
                             if (g == a || g == b || g == c || g == d || g == e || g == f) continue;
                             const double d_eg = nb_e[r].dist;
@@ -415,19 +490,64 @@ class Tsp {
                                 if (gain <= 1e-10) continue;
                                 const int b4[4][2] = {{a, b}, {c, d}, {e, f}, {g, h}};
                                 const int a4[4][2] = {{a, c}, {b, d}, {e, cross ? h : g}, {f, cross ? g : h}};
-                                if (try_apply_kopt(x, cost, gain, 4, b4, a4)) {
-                                    ++stats.nonseq_moves; moved = any_moved = true; break;
+                                if (try_apply_kopt(x, ws, cost, gain, 4, b4, a4)) {
+                                    ++ws.stats.nonseq_moves; moved = any_moved = true; break;
                                 }
                             }
                         }
                     }
                 }
             }
-            if (!moved && !budget.stopped()) dont_[a] |= BIT_NS;
+            if (!moved && !budget.stopped()) ws.dont[a] |= BIT_NS;
         }
         return any_moved;
     }
-    bool or_opt(ga::Genes x, double& cost, ga::Budget& budget) {
+
+    // Surgical O(|displacement|) Or-opt(1..3): shifts only the shorter displaced span between i and j.
+    void relocate_segment(ga::Genes x, Workspace& ws, int i, int len, int j, bool rev) const noexcept {
+        int seg[3];
+        for (int s = 0; s < len; ++s) {
+            int idx = i + s; if (idx >= n_) idx -= n_;
+            seg[s] = x[idx];
+        }
+        if (rev) for (int l = 0, r = len - 1; l < r; ++l, --r) std::swap(seg[l], seg[r]);
+
+        int i_end = i + len - 1; if (i_end >= n_) i_end -= n_;
+        int fwd_count = j - i_end; if (fwd_count < 0) fwd_count += n_;
+        const int bwd_count = n_ - len - fwd_count;
+
+        if (fwd_count <= bwd_count) {
+            int dst = i, src = after(i_end);
+            for (int step = 0; step < fwd_count; ++step) {
+                x[dst] = x[src];
+                ws.pos[x[dst]] = dst;
+                dst = after(dst);
+                src = after(src);
+            }
+            for (int s = 0; s < len; ++s) {
+                x[dst] = seg[s];
+                ws.pos[seg[s]] = dst;
+                dst = after(dst);
+            }
+        } else {
+            int dst = i_end, src = before(i);
+            for (int step = 0; step < bwd_count; ++step) {
+                x[dst] = x[src];
+                ws.pos[x[dst]] = dst;
+                dst = before(dst);
+                src = before(src);
+            }
+            int ins = after(j);
+            for (int s = 0; s < len; ++s) {
+                x[ins] = seg[s];
+                ws.pos[seg[s]] = ins;
+                ins = after(ins);
+            }
+        }
+        ws.tadj_valid = false;
+    }
+
+    bool or_opt(ga::Genes x, Workspace& ws, double& cost, ga::Budget& budget) const {
         if (n_ < 5) return false;
         bool any_moved = false;
         const int max_len = std::min(3, n_ - 2), width = std::min(k_, 16);
@@ -435,12 +555,12 @@ class Tsp {
         for (int i = 0, prev = x[n_ - 1]; i < n_; ++i) {
             max_edge = std::max(max_edge, distance_at(prev, x[i])); prev = x[i];
         }
-        for (auto a : order_) {
+        for (auto a : ws.order) {
             if (budget.stopped()) return any_moved;
-            if (dont_[a] & BIT_OR) continue;
+            if (ws.dont[a] & BIT_OR) continue;
             bool moved = false;
             for (int len = 1; len <= max_len && !moved; ++len) {
-                const int i = pos_[a];
+                const int i = ws.pos[a];
                 int i_end = i + len - 1; if (i_end >= n_) i_end -= n_;
                 const int prev = x[before(i)], next = x[after(i_end)], u1 = a, uL = x[i_end];
                 const double d_pn = distance_at(prev, next);
@@ -452,8 +572,8 @@ class Tsp {
                     const double d_bu1 = nb_u1[q].dist;
                     if (len == 1 && d_bu1 >= cutoff) break;
                     if (!budget.tick()) return any_moved;
-                    ++stats.opt_attempts;
-                    const int b = nb_u1[q].city, j = pos_[b];
+                    ++ws.stats.opt_attempts;
+                    const int b = nb_u1[q].city, j = ws.pos[b];
                     int rel = j - i; if (rel < 0) rel += n_;
                     if (rel < len || rel == n_ - 1) continue;
                     const int c = x[after(j)];
@@ -463,48 +583,36 @@ class Tsp {
                     const bool rev = gain_rev > gain_fwd;
                     const double gain = rev ? gain_rev : gain_fwd;
                     if (gain <= 1e-10) continue;
-                    int seg[3];
-                    for (int s = 0; s < len; ++s) { int idx = i + s; if (idx >= n_) idx -= n_; seg[s] = x[idx]; }
-                    int p = 0, idx = after(i_end);
-                    while (true) {
-                        temp_[p++] = x[idx];
-                        if (idx == j) {
-                            if (rev) for (int s = len - 1; s >= 0; --s) temp_[p++] = seg[s];
-                            else for (int s = 0; s < len; ++s) temp_[p++] = seg[s];
-                        }
-                        idx = after(idx);
-                        if (idx == i) break;
-                    }
-                    assert(p == n_);
-                    for (int t = 0; t < n_; ++t) { x[t] = temp_[t]; pos_[x[t]] = t; }
-                    tadj_valid_ = false;
+                    relocate_segment(x, ws, i, len, j, rev);
                     cost -= gain;
                     max_edge = std::max({max_edge, d_pn, rev ? dist_uL[b] : d_bu1, rev ? distance_at(u1, c) : dist_uL[c]});
-                    dont_[prev] = dont_[u1] = dont_[uL] = dont_[next] = dont_[b] = dont_[c] = 0;
-                    moved = any_moved = true; ++stats.opt_moves;
+                    ws.dont[prev] = ws.dont[u1] = ws.dont[uL] = ws.dont[next] = ws.dont[b] = ws.dont[c] = 0;
+                    moved = any_moved = true; ++ws.stats.opt_moves;
                 }
             }
-            if (!moved && !budget.stopped()) dont_[a] |= BIT_OR;
+            if (!moved && !budget.stopped()) ws.dont[a] |= BIT_OR;
         }
         return any_moved;
     }
+
     void build_candidates() {
         if (k_ <= 0) return;
-        const bool use_alpha = config_.alpha_candidates && n_ > k_ + 1 && n_ >= 6;
+        std::vector<int> cand(n_);
+        const bool use_alpha = config_.alpha_candidates && n_ > k_ + 1 && n_ >= 6 && n_ <= 1500;
         if (!use_alpha) {
             for (int i = 0; i < n_; ++i) {
                 const double* row = dist_.data() + std::size_t(i) * n_;
-                std::iota(temp_.begin(), temp_.end(), 0);
-                std::partial_sort(temp_.begin(), temp_.begin() + k_ + 1, temp_.end(), [&](int a, int b) {
+                std::iota(cand.begin(), cand.end(), 0);
+                std::partial_sort(cand.begin(), cand.begin() + k_ + 1, cand.end(), [&](int a, int b) {
                     if (a == i || b == i) return a == i && b != i;
                     return row[a] == row[b] ? a < b : row[a] < row[b];
                 });
-                for (int j = 0; j < k_; ++j) near_[std::size_t(i) * k_ + j] = {temp_[j + 1], row[temp_[j + 1]]};
+                for (int j = 0; j < k_; ++j) near_[std::size_t(i) * k_ + j] = {cand[j + 1], row[cand[j + 1]]};
                 for (int j = 0; j < ka_; ++j) alpha_near_[std::size_t(i) * ka_ + j] = near_[std::size_t(i) * k_ + j];
             }
             return;
         }
-        // Held-Karp 1-tree subgradient ascent (Helsgaun 2000) directly on the full distance matrix (n <= 300).
+        // Held-Karp 1-tree subgradient ascent (Helsgaun 2000).
         std::vector<double> pi(n_, 0.0), best_pi(n_, 0.0), key(n_), tree_w(n_);
         std::vector<int> parent(n_, -1), deg(n_, 0), last_v(n_, 0), in_mst(n_, 0);
         int special = 0, special_nb = 1;
@@ -553,11 +661,12 @@ class Tsp {
         const double W0 = one_tree(pi);
         double W = W0, best_W = W0;
         if (std::isfinite(W0) && W0 > 1e-12) {
+            const int max_iters = std::min(72, std::max(12, 24000 / n_));
             double step = W0 / (2.0 * n_);
             int period = std::min(std::max(10, n_ / 2), 40);
             int total_iters = 0;
-            while (period > 0 && step > 1e-9 * W0 / n_ && total_iters < 72) {
-                for (int it = 0; it < period && total_iters < 72; ++it, ++total_iters) {
+            while (period > 0 && step > 1e-9 * W0 / n_ && total_iters < max_iters) {
+                for (int it = 0; it < period && total_iters < max_iters; ++it, ++total_iters) {
                     bool all_zero = true;
                     for (int i = 0; i < n_; ++i) if (deg[i] != 2) { all_zero = false; break; }
                     if (all_zero) {
@@ -591,7 +700,7 @@ class Tsp {
             add_arc(parent[u], u, tree_w[u]);
         }
         std::vector<double> beta(n_), alpha(n_);
-        std::vector<int> bfs_q(n_), bfs_p(n_), cand(n_);
+        std::vector<int> bfs_q(n_), bfs_p(n_);
         const int alpha_quota = std::min(k_, std::max(8, k_ / 2));
         const double eps_snap = 1e-12 * std::max(1.0, std::isfinite(W0) ? W0 / n_ : 1.0);
         for (int i = 0; i < n_; ++i) {
@@ -617,7 +726,6 @@ class Tsp {
                 else {
                     const double cij = row[j] + pi_i + best_pi[j];
                     double a_val = std::max(0.0, cij - ((i == special || j == special) ? special_cost : beta[j]));
-                    // Snap tiny numerical noise before sorting so comparator is a strict weak ordering.
                     if (a_val <= eps_snap) a_val = 0.0;
                     alpha[j] = a_val;
                 }
@@ -640,14 +748,15 @@ class Tsp {
             for (int j = 0; j < k_; ++j) near_[std::size_t(i) * k_ + j] = {cand[j + 1], row[cand[j + 1]]};
         }
     }
+
     // Uniform or localized non-sequential double-bridge perturbation (A B C D -> A D C B).
-    // Exact Floyd stars-and-bars sampling guarantees O(1) termination and true uniformity.
-    void double_bridge(ga::Genes x, ga::Random& rng) {
+    void double_bridge(ga::Genes x, Workspace& ws, ga::Random& rng) const {
         if (n_ < 8) {
             if (n_ >= 4) {
                 const int len = 2 + int(rng.index(n_ - 3));
                 const int i = 1 + int(rng.index(n_ - len));
                 std::reverse(x.begin() + i, x.begin() + i + len);
+                normalize(x);
             }
             return;
         }
@@ -669,31 +778,278 @@ class Tsp {
         };
         std::sort(cuts, cuts + 4);
         int p = 0;
-        for (int i = 0; i <= cuts[0]; ++i) temp_[p++] = x[i];
-        for (int i = cuts[2] + 1; i <= cuts[3]; ++i) temp_[p++] = x[i];
-        for (int i = cuts[1] + 1; i <= cuts[2]; ++i) temp_[p++] = x[i];
-        for (int i = cuts[0] + 1; i <= cuts[1]; ++i) temp_[p++] = x[i];
-        for (int i = cuts[3] + 1; i < n_; ++i) temp_[p++] = x[i];
+        for (int i = 0; i <= cuts[0]; ++i) ws.temp[p++] = x[i];
+        for (int i = cuts[2] + 1; i <= cuts[3]; ++i) ws.temp[p++] = x[i];
+        for (int i = cuts[1] + 1; i <= cuts[2]; ++i) ws.temp[p++] = x[i];
+        for (int i = cuts[0] + 1; i <= cuts[1]; ++i) ws.temp[p++] = x[i];
+        for (int i = cuts[3] + 1; i < n_; ++i) ws.temp[p++] = x[i];
         assert(p == n_);
-        std::copy(temp_.begin(), temp_.end(), x.begin());
+        std::copy(ws.temp.begin(), ws.temp.end(), x.begin());
         normalize(x);
     }
+
+    // Helper for GPX2: scan rotated tour ar[0..n_] for disjoint boundary-matched common intervals.
+    // Only pushes/queries true diverging portals (preventing bucket pollution on long shared subpaths),
+    // never advances cursor on unswitched components (preserving enclosing components), and reports
+    // the first discovered portal so a follow-up scan rotated to it sees all components (including L > n/2).
+    int gpx2_scan(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws, int rot,
+                  int* first_portal_out, ga::Budget* budget) const {
+        for (int t = 0; t < n_; ++t) {
+            int idx = rot + t; if (idx >= n_) idx -= n_;
+            ws.ar[t] = a[idx];
+            ws.pref_a[t + 1] = ws.pref_a[t] ^ vzobrist_[ws.ar[t]];
+        }
+        ws.ar[n_] = ws.ar[0];
+
+        std::fill(ws.head_minus.begin(), ws.head_minus.end(), -1);
+        std::fill(ws.head_plus.begin(), ws.head_plus.end(), -1);
+
+        auto cyclic_xor_b = [&](int start, int cnt) noexcept -> std::uint64_t {
+            if (cnt <= 0) return 0;
+            const int end = start + cnt;
+            if (end <= n_) return ws.pref_b[end] ^ ws.pref_b[start];
+            return (ws.pref_b[n_] ^ ws.pref_b[start]) ^ ws.pref_b[end - n_];
+        };
+
+        int cursor = 0, out_p = 0, switched = 0;
+
+        auto push_bucket = [&](int t) noexcept {
+            if (t >= n_) return;
+            const int pb = ws.pos[ws.ar[t]];
+            const int nxt_a = ws.ar[t + 1];
+            if (b[after(pb)] != nxt_a) {
+                int dm = pb - t; if (dm < 0) dm += n_;
+                ws.prev_minus[t] = ws.head_minus[dm];
+                ws.head_minus[dm] = t;
+            }
+            if (b[before(pb)] != nxt_a) {
+                int dp = pb + t; if (dp >= n_) dp -= n_;
+                ws.prev_plus[t] = ws.head_plus[dp];
+                ws.head_plus[dp] = t;
+            }
+        };
+
+        push_bucket(0);
+
+        for (int e = 1; e <= n_; ++e) {
+            if (budget && (e & 15) == 0 && !budget->tick()) return 0;
+            const int pb_e = ws.pos[ws.ar[e]];
+            const int prev_a = ws.ar[e - 1];
+            const int e_mod = (e == n_) ? 0 : e;
+            int dm = pb_e - e_mod; if (dm < 0) dm += n_;
+            int dp = pb_e + e_mod; if (dp >= n_) dp -= n_;
+
+            int best_s = -1, best_dir = 0;
+            double best_gain = 1e-11;
+
+            for (int dir_pass = 0; dir_pass < 2; ++dir_pass) {
+                const bool fwd = (dir_pass == 0);
+                // Only query if incoming edge (ar[e-1], ar[e]) diverges from parent b in this orientation.
+                if (fwd ? (b[before(pb_e)] == prev_a) : (b[after(pb_e)] == prev_a)) continue;
+                int s = fwd ? ws.head_minus[dm] : ws.head_plus[dp];
+                int probes = 0;
+                while (s >= cursor && probes < 16) {
+                    const int L = e - s;
+                    if (L >= 3 && L <= n_ - 2) {
+                        ++probes;
+                        const std::uint64_t xa = ws.pref_a[e] ^ ws.pref_a[s + 1];
+                        const int pb_s = ws.pos[ws.ar[s]];
+                        const int b_start = fwd ? ((pb_s + 1 == n_) ? 0 : (pb_s + 1))
+                                                : ((pb_s - (L - 1) < 0) ? (pb_s - (L - 1) + n_) : (pb_s - (L - 1)));
+                        if (xa == cyclic_xor_b(b_start, L - 1)) {
+                            const int end_b = fwd ? ((pb_s + L >= n_) ? (pb_s + L - n_) : (pb_s + L))
+                                                  : ((pb_s - L < 0) ? (pb_s - L + n_) : (pb_s - L));
+                            if (b[end_b] == ws.ar[e]) {
+                                const std::uint32_t st = next_stamp(ws);
+                                for (int t = s + 1; t < e; ++t) ws.seen[ws.ar[t]] = st;
+                                bool exact_set = true, diff = false;
+                                int bp = pb_s;
+                                for (int step = 1; step < L; ++step) {
+                                    bp = fwd ? after(bp) : before(bp);
+                                    const int vb = b[bp];
+                                    if (ws.seen[vb] != st) { exact_set = false; break; }
+                                    if (vb != ws.ar[s + step]) diff = true;
+                                }
+                                if (exact_set && diff) {
+                                    if (first_portal_out && *first_portal_out < 0) {
+                                        int orig_idx = rot + s; if (orig_idx >= n_) orig_idx -= n_;
+                                        *first_portal_out = orig_idx;
+                                    }
+                                    double ca = 0.0, cb = 0.0;
+                                    int pa_v = ws.ar[s], pb_v = ws.ar[s], bp2 = pb_s;
+                                    for (int step = 1; step <= L; ++step) {
+                                        const int cur_a = ws.ar[s + step];
+                                        ca += distance_at(pa_v, cur_a); pa_v = cur_a;
+                                        bp2 = fwd ? after(bp2) : before(bp2);
+                                        const int cur_b = b[bp2];
+                                        cb += distance_at(pb_v, cur_b); pb_v = cur_b;
+                                    }
+                                    const double gain = ca - cb;
+                                    if (gain > best_gain) {
+                                        best_gain = gain;
+                                        best_s = s;
+                                        best_dir = fwd ? 1 : -1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    s = fwd ? ws.prev_minus[s] : ws.prev_plus[s];
+                }
+            }
+
+            if (best_s >= 0) {
+                for (int t = cursor; t <= best_s; ++t) ws.gpx_buf[out_p++] = ws.ar[t];
+                int bp = ws.pos[ws.ar[best_s]];
+                const int L = e - best_s;
+                for (int step = 1; step < L; ++step) {
+                    bp = (best_dir > 0) ? after(bp) : before(bp);
+                    ws.gpx_buf[out_p++] = b[bp];
+                }
+                ++switched;
+                cursor = e;
+            }
+            push_bucket(e);
+        }
+
+        if (switched > 0) {
+            for (int t = cursor; t < n_; ++t) ws.gpx_buf[out_p++] = ws.ar[t];
+            assert(out_p == n_);
+        }
+        return switched;
+    }
+
+    // Build a localized Block2 E-set via Tabu Search minimizing #C degree-4 portal vertices (Nagata Stage II).
+    // Returns true strictly when a genuine multi-cycle E-set (best_selected >= 2) is constructed.
+    bool build_block2_eset(Workspace& ws, int num_cycles, ga::Random& rng, ga::Budget& budget) const {
+        if (num_cycles < 3) return false;
+        std::fill(ws.v_links.begin(), ws.v_links.end(), 0);
+        for (int c = 0; c < num_cycles; ++c) {
+            ws.active_eset[c] = 0;
+            ws.best_eset[c] = 0;
+            ws.tabu[c] = 0;
+        }
+
+        int c_vertices = 0;
+        int selected_count = 0;
+        double sum_delta = 0.0;
+
+        auto toggle_cycle = [&](int c) noexcept {
+            const int sign = ws.active_eset[c] ? -1 : +1;
+            ws.active_eset[c] ^= 1;
+            selected_count += sign;
+            sum_delta += sign * ws.cycle_deltas[c];
+            for (int idx = ws.cycle_starts[c]; idx < ws.cycle_starts[c + 1]; ++idx) {
+                const int e = ws.cycle[idx];
+                for (int v : {ws.eu[e], ws.ev[e]}) {
+                    if (ws.incidence[v][1] < 0) continue; // Only degree-4 G_AB vertices are mergeable C-portals
+                    const bool was_c = (ws.v_links[v] == 2);
+                    ws.v_links[v] += sign;
+                    const bool now_c = (ws.v_links[v] == 2);
+                    c_vertices += int(now_c) - int(was_c);
+                }
+            }
+        };
+
+        auto eval_toggle_c_diff = [&](int c) noexcept -> int {
+            const int sign = ws.active_eset[c] ? -1 : +1;
+            int dc = 0;
+            for (int idx = ws.cycle_starts[c]; idx < ws.cycle_starts[c + 1]; ++idx) {
+                const int e = ws.cycle[idx];
+                for (int v : {ws.eu[e], ws.ev[e]}) {
+                    if (ws.incidence[v][1] < 0) continue;
+                    const bool was_c = (ws.v_links[v] == 2);
+                    ws.v_links[v] += sign;
+                    const bool now_c = (ws.v_links[v] == 2);
+                    dc += int(now_c) - int(was_c);
+                }
+            }
+            for (int idx = ws.cycle_starts[c]; idx < ws.cycle_starts[c + 1]; ++idx) {
+                const int e = ws.cycle[idx];
+                for (int v : {ws.eu[e], ws.ev[e]}) {
+                    if (ws.incidence[v][1] < 0) continue;
+                    ws.v_links[v] -= sign;
+                }
+            }
+            return dc;
+        };
+
+        int seed_c = int(rng.index(num_cycles));
+        for (int tries = 0; tries < 2; ++tries) {
+            const int cand = int(rng.index(num_cycles));
+            if (ws.cycle_starts[cand + 1] - ws.cycle_starts[cand] < ws.cycle_starts[seed_c + 1] - ws.cycle_starts[seed_c])
+                seed_c = cand;
+        }
+        toggle_cycle(seed_c);
+        int best_c = std::numeric_limits<int>::max();
+        int best_selected = 0;
+        double best_delta = std::numeric_limits<double>::infinity();
+
+        const int max_steps = std::min(14, num_cycles * 2);
+        for (int step = 1; step <= max_steps; ++step) {
+            if (!budget.tick()) break;
+            if (best_selected >= 2 && best_c <= 2) break;
+            int chosen = -1;
+            int chosen_c = std::numeric_limits<int>::max();
+            double chosen_delta = std::numeric_limits<double>::infinity();
+
+            for (int c = 0; c < num_cycles; ++c) {
+                const int next_sel = selected_count + (ws.active_eset[c] ? -1 : +1);
+                if (next_sel < 1 || next_sel >= num_cycles) continue;
+                bool touches_eset = ws.active_eset[c] != 0;
+                for (int idx = ws.cycle_starts[c]; idx < ws.cycle_starts[c + 1] && !touches_eset; ++idx) {
+                    const int e = ws.cycle[idx];
+                    if (ws.v_links[ws.eu[e]] > 0 || ws.v_links[ws.ev[e]] > 0) touches_eset = true;
+                }
+                if (!touches_eset) continue;
+                const int cand_c = c_vertices + eval_toggle_c_diff(c);
+                const double cand_d = sum_delta + (ws.active_eset[c] ? -ws.cycle_deltas[c] : ws.cycle_deltas[c]);
+                const bool improves_best = (next_sel >= 2) &&
+                    (cand_c < best_c || (cand_c == best_c && cand_d < best_delta - 1e-9));
+                if (ws.tabu[c] > step && !improves_best) continue;
+                if (cand_c < chosen_c || (cand_c == chosen_c && cand_d < chosen_delta)) {
+                    chosen = c; chosen_c = cand_c; chosen_delta = cand_d;
+                }
+            }
+            if (chosen < 0) break;
+            toggle_cycle(chosen);
+            ws.tabu[chosen] = step + 3 + int(rng.index(3));
+            if (selected_count >= 2 &&
+                (c_vertices < best_c || (c_vertices == best_c && sum_delta < best_delta - 1e-9))) {
+                best_c = c_vertices;
+                best_selected = selected_count;
+                best_delta = sum_delta;
+                for (int c = 0; c < num_cycles; ++c) ws.best_eset[c] = ws.active_eset[c];
+            }
+        }
+        return best_selected >= 2;
+    }
+
 public:
-    TspStats stats;
+#ifndef GA_CODINGAME
+    TspStats& stats;
+#endif
+
     Tsp(std::vector<Point> const& points, bool integer_distances = false, TspConfig config = {}) :
-        n_(int(points.size())),
-        k_(std::min(std::max(0, config.neighbours), std::max(0, n_ - 1))),
+        n_(validate_args(points.size(), config)),
+        k_(std::min(config.neighbours, std::max(0, n_ - 1))),
         ka_(std::min(k_, 8)),
         config_(config),
-        dist_(std::size_t(n_) * n_, 0.0), near_(std::size_t(n_) * k_), alpha_near_(std::size_t(n_) * ka_),
-        tadj_(n_), pos_(n_), temp_(n_), seen_(n_), component_(n_), stack_(n_), order_(n_),
-        comp_head_(n_), comp_tail_(n_), comp_next_(n_), comp_size_(n_), dont_(n_), seed_dirty_(n_),
-        adjacency_(n_), incidence_(n_), eu_(2 * n_), ev_(2 * n_), colour_(2 * n_), paired_u_(2 * n_), paired_v_(2 * n_),
-        cycle_(2 * n_), edge_used_(2 * n_), cycle_starts_(n_ + 1), cycle_deltas_(n_) {
-        if (n_ < 1 || config.neighbours < 1 || config.lk_depth < 0 || config.lk_depth > 5)
-            throw std::invalid_argument("positive TSP size/neighbours and lk_depth in 0..5 required");
+        dist_(std::size_t(n_) * n_, 0.0),
+        near_(std::size_t(n_) * k_),
+        alpha_near_(std::size_t(n_) * ka_),
+        vzobrist_(n_)
+#ifndef GA_CODINGAME
+        , default_ws_(std::max(1, n_)),
+        stats(default_ws_.stats)
+#endif
+    {
         for (auto const& pt : points)
             if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) throw std::invalid_argument("non-finite TSP coordinates");
+        for (int i = 0; i < n_; ++i) {
+            vzobrist_[i] = ga::mix64(static_cast<std::uint64_t>(i) ^ UINT64_C(0x94d049bb133111eb));
+            if (!vzobrist_[i]) vzobrist_[i] = 1;
+        }
         for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
             const double dx = points[i].x - points[j].x, dy = points[i].y - points[j].y;
             const double m = std::max(std::abs(dx), std::abs(dy));
@@ -703,33 +1059,93 @@ public:
         }
         build_candidates();
     }
-    std::size_t size() const { return n_; }
-    double distance_at(int a, int b) const { return dist_[std::size_t(a) * n_ + b]; }
-    int after(int i) const { return i + 1 == n_ ? 0 : i + 1; }
-    int before(int i) const { return i == 0 ? n_ - 1 : i - 1; }
-    double evaluate(ga::ConstGenes x) const {
-        double score = 0;
-        for (int i = 1; i < n_; ++i) score += distance_at(x[i - 1], x[i]);
+
+    Tsp(Tsp const& other) :
+        n_(other.n_), k_(other.k_), ka_(other.ka_), config_(other.config_),
+        dist_(other.dist_), near_(other.near_), alpha_near_(other.alpha_near_),
+        vzobrist_(other.vzobrist_)
+#ifndef GA_CODINGAME
+        , default_ws_(other.default_ws_), stats(default_ws_.stats)
+#endif
+    {}
+
+    Tsp(Tsp&& other) noexcept :
+        n_(other.n_), k_(other.k_), ka_(other.ka_), config_(other.config_),
+        dist_(std::move(other.dist_)), near_(std::move(other.near_)), alpha_near_(std::move(other.alpha_near_)),
+        vzobrist_(std::move(other.vzobrist_))
+#ifndef GA_CODINGAME
+        , default_ws_(std::move(other.default_ws_)), stats(default_ws_.stats)
+#endif
+    {}
+
+    Workspace make_workspace() const { return Workspace(std::max(1, n_)); }
+
+    std::size_t size() const noexcept { return n_; }
+    double distance_at(int a, int b) const noexcept { return dist_[std::size_t(a) * n_ + b]; }
+    int after(int i) const noexcept { return i + 1 == n_ ? 0 : i + 1; }
+    int before(int i) const noexcept { return i == 0 ? n_ - 1 : i - 1; }
+
+    double evaluate(ga::ConstGenes x) const noexcept {
+        if (n_ <= 1) return 0.0;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        int i = 1;
+        for (; i + 3 < n_; i += 4) {
+            s0 += distance_at(x[i - 1], x[i]);
+            s1 += distance_at(x[i], x[i + 1]);
+            s2 += distance_at(x[i + 1], x[i + 2]);
+            s3 += distance_at(x[i + 2], x[i + 3]);
+        }
+        double score = (s0 + s1) + (s2 + s3);
+        for (; i < n_; ++i) score += distance_at(x[i - 1], x[i]);
         return score + distance_at(x[n_ - 1], x[0]);
     }
-    bool valid(ga::ConstGenes x) {
+    double evaluate(ga::ConstGenes x, Workspace&) const noexcept { return evaluate(x); }
+
+    std::uint64_t hash(ga::ConstGenes x) const noexcept {
+        if (n_ < 3) return 1;
+        std::uint64_t h = 0;
+        int prev = x[n_ - 1];
+        for (int i = 0; i < n_; ++i) {
+            const int cur = x[i];
+            h ^= undirected_edge_zobrist(prev, cur);
+            prev = cur;
+        }
+        return h ? h : 1;
+    }
+
+    bool valid(ga::ConstGenes x, Workspace& ws) const {
         if (x.size != std::size_t(n_) || x[0] != 0) return false;
-        std::fill(seen_.begin(), seen_.end(), 0);
-        for (auto i : x) if (i < 0 || i >= n_ || seen_[i]++) return false;
+        const std::uint32_t st = next_stamp(ws);
+        for (auto i : x) {
+            if (i < 0 || i >= n_ || ws.seen[i] == st) return false;
+            ws.seen[i] = st;
+        }
         return true;
     }
-    void normalize(ga::Genes x) {
+#ifndef GA_CODINGAME
+    bool valid(ga::ConstGenes x) { return valid(x, default_ws_); }
+#endif
+
+    void normalize(ga::Genes x) const noexcept {
         auto i = std::find(x.begin(), x.end(), 0);
-        if (i != x.begin()) std::rotate(x.begin(), i, x.end());
+        if (i != x.begin() && i != x.end()) std::rotate(x.begin(), i, x.end());
     }
-    void initialize(ga::Genes x, ga::Random& rng, std::size_t ordinal) {
-        seed_hash_ = 0;
-        if (ordinal == 0) { polished_hashes_.fill(0); polished_pos_ = 0; improve_calls_ = 0; }
+
+    void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
+        ws.dirty_valid = false;
+        ws.last_arm_valid = false;
+        if (ordinal == 0) {
+            ws.improve_calls = 0;
+            ws.bandit.reset();
+            ws.polished_hashes.fill(0);
+            ws.polished_pos = 0;
+        }
         std::iota(x.begin(), x.end(), 0);
         if (n_ < 3) return;
         if (ordinal % 8 == 7) { rng.shuffle(x.data + 1, n_ - 1); return; }
-        std::fill(seen_.begin(), seen_.end(), 0);
-        int current = (ordinal == 0) ? 0 : int(rng.index(n_)); x[0] = current; seen_[current] = 1;
+        const std::uint32_t st = next_stamp(ws);
+        int current = (ordinal == 0) ? 0 : int(rng.index(n_));
+        x[0] = current; ws.seen[current] = st;
         const bool alpha_guided = (ka_ > 0 && (ordinal % 4 != 3));
         const int alpha_width = (ordinal % 4 == 0) ? 1 : (ordinal % 4 == 1 ? 2 : 3);
         for (int i = 1; i < n_; ++i) {
@@ -738,14 +1154,22 @@ public:
                 const Neighbor* nb = alpha_near_.data() + std::size_t(current) * ka_;
                 int avail[3], cnt = 0;
                 for (int q = 0; q < ka_ && cnt < alpha_width; ++q)
-                    if (!seen_[nb[q].city]) avail[cnt++] = nb[q].city;
+                    if (ws.seen[nb[q].city] != st) avail[cnt++] = nb[q].city;
+                if (cnt > 0) chosen = avail[rng.index(cnt)];
+            }
+            if (chosen < 0 && k_ > 0) {
+                const Neighbor* nb = near_.data() + std::size_t(current) * k_;
+                const int width = (ordinal % 4 >= 2) ? 3 : 1;
+                int avail[3], cnt = 0;
+                for (int q = 0; q < k_ && cnt < width; ++q)
+                    if (ws.seen[nb[q].city] != st) avail[cnt++] = nb[q].city;
                 if (cnt > 0) chosen = avail[rng.index(cnt)];
             }
             if (chosen < 0) {
                 int choices[3] = {-1, -1, -1}; double costs[3] = {INFINITY, INFINITY, INFINITY};
                 const int width = (ordinal % 4 >= 2) ? 3 : 1;
                 const double* row = dist_.data() + std::size_t(current) * n_;
-                for (int v = 0; v < n_; ++v) if (!seen_[v]) {
+                for (int v = 0; v < n_; ++v) if (ws.seen[v] != st) {
                     const double d = row[v];
                     for (int s = 0; s < width; ++s) if (d < costs[s]) {
                         for (int t = width - 1; t > s; --t) { costs[t] = costs[t - 1]; choices[t] = choices[t - 1]; }
@@ -754,124 +1178,196 @@ public:
                 }
                 chosen = choices[rng.index(std::min(width, n_ - i))];
             }
-            current = chosen; x[i] = current; seen_[current] = 1;
+            current = chosen; x[i] = current; ws.seen[current] = st;
         }
         normalize(x);
     }
-    double two_opt_delta(ga::ConstGenes x, int i, int j) const {
+#ifndef GA_CODINGAME
+    void initialize(ga::Genes x, ga::Random& rng, std::size_t ordinal) { initialize(x, default_ws_, rng, ordinal); }
+#endif
+
+    double two_opt_delta(ga::ConstGenes x, int i, int j) const noexcept {
         return distance_at(x[i - 1], x[j]) + distance_at(x[i], x[after(j)])
              - distance_at(x[i - 1], x[i]) - distance_at(x[j], x[after(j)]);
     }
-    void reverse(ga::Genes x, int i, int j, double& cost) {
+    void reverse(ga::Genes x, int i, int j, double& cost) const noexcept {
         cost += two_opt_delta(ga::readonly(x), i, j);
         std::reverse(x.begin() + i, x.begin() + j + 1);
     }
-    void improve(ga::Genes x, double& cost, ga::Random& rng, ga::Budget& budget) {
-        if (n_ < 4) return;
-        const bool want_inc = config_.incremental_dlb && seed_hash_ != 0 &&
-                              ((++improve_calls_ & 7) != 0) && tour_hash(ga::readonly(x)) == seed_hash_;
-        seed_hash_ = 0;
-        tadj_valid_ = false;
+
+    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        if (n_ < 4 || budget.stopped()) { ws.dirty_valid = false; return; }
+        const bool want_inc = config_.incremental_dlb && ws.dirty_valid && ((++ws.improve_calls & 7) != 0);
+        ws.dirty_valid = false;
+        ws.tadj_valid = false;
         struct Normalizer {
-            Tsp& self; ga::Genes g; ga::Budget& b; bool full;
+            const Tsp& self; ga::Genes g; Workspace& w; ga::Budget& b; bool full;
             ~Normalizer() {
                 self.normalize(g);
-                if (full && !b.stopped()) self.record_polished(self.tour_hash(ga::readonly(g)));
+                if (full && !b.stopped()) record_polished(w, self.hash(ga::readonly(g)));
             }
-        } guard{*this, x, budget, !want_inc};
-        positions(ga::readonly(x));
+        } guard{*this, x, ws, budget, !want_inc};
+
+        positions(ga::readonly(x), ws);
         const unsigned char skip_high = BIT_OR | BIT_3OPT | BIT_LK | BIT_NS;
         if (want_inc) {
-            for (int i = 0; i < n_; ++i) dont_[i] = seed_dirty_[i] ? 0 : skip_high;
+            for (int i = 0; i < n_; ++i) ws.dont[i] = ws.dirty[i] ? 0 : skip_high;
         } else {
-            std::fill(dont_.begin(), dont_.end(), 0);
+            std::fill(ws.dont.begin(), ws.dont.end(), 0);
         }
-        std::iota(order_.begin(), order_.end(), 0); rng.shuffle(order_.data(), n_);
+        std::iota(ws.order.begin(), ws.order.end(), 0); rng.shuffle(ws.order.data(), n_);
         bool changed = true;
         while (changed && !budget.stopped()) {
             changed = false;
-            for (auto a : order_) {
-                if (dont_[a] & BIT_2OPT) continue;
+            for (auto a : ws.order) {
+                if (ws.dont[a] & BIT_2OPT) continue;
                 bool moved = false;
                 const Neighbor* nbs = near_.data() + std::size_t(a) * k_;
                 for (int dir = 0; dir < 2 && !moved; ++dir) {
-                    const int i = pos_[a], ib = dir ? before(i) : after(i), b = x[ib];
+                    const int i = ws.pos[a], ib = dir ? before(i) : after(i), b = x[ib];
                     const double d_ab = distance_at(a, b);
                     const double* dist_b = dist_.data() + std::size_t(b) * n_;
                     for (int q = 0; q < k_; ++q) {
                         const double d_ac = nbs[q].dist;
                         if (d_ac >= d_ab - 1e-10) break;
                         if (!budget.tick()) return;
-                        ++stats.opt_attempts;
-                        const int c = nbs[q].city, j = pos_[c], id = dir ? before(j) : after(j), d = x[id];
+                        ++ws.stats.opt_attempts;
+                        const int c = nbs[q].city, j = ws.pos[c], id = dir ? before(j) : after(j), d = x[id];
                         if (c == b || d == a) continue;
                         const double delta = d_ac + dist_b[d] - d_ab - distance_at(c, d);
                         if (delta < -1e-10) {
                             cost += delta;
-                            flip_arc(x, dir ? ib : i, dir ? id : j);
-                            dont_[a] = dont_[b] = dont_[c] = dont_[d] = 0;
-                            moved = changed = true; ++stats.opt_moves; break;
+                            flip_arc(x, ws, dir ? ib : i, dir ? id : j);
+                            ws.dont[a] = ws.dont[b] = ws.dont[c] = ws.dont[d] = 0;
+                            moved = changed = true; ++ws.stats.opt_moves; break;
                         }
                     }
                 }
-                if (!moved) dont_[a] |= BIT_2OPT;
+                if (!moved) ws.dont[a] |= BIT_2OPT;
             }
             if (changed) continue;
-            if (config_.relocation && !budget.stopped()) changed = or_opt(x, cost, budget);
-            if (!changed && config_.three_opt > 0 && !budget.stopped()) changed = three_opt(x, cost, budget);
-            if (!changed && config_.lk_depth >= 3 && !budget.stopped()) changed = lk_search(x, cost, budget);
-            if (!changed && config_.nonseq_four_opt && !budget.stopped()) changed = nonseq_four_opt(x, cost, budget);
+            if (config_.relocation && !budget.stopped()) changed = or_opt(x, ws, cost, budget);
+            if (!changed && config_.three_opt > 0 && !budget.stopped()) changed = three_opt(x, ws, cost, budget);
+            if (!changed && config_.lk_depth >= 3 && !budget.stopped()) changed = lk_search(x, ws, cost, budget);
+            if (!changed && config_.nonseq_four_opt && !budget.stopped()) changed = nonseq_four_opt(x, ws, cost, budget);
         }
     }
-    void ox(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, ga::Random& rng) {
-        seed_hash_ = 0;
+#ifndef GA_CODINGAME
+    void improve(ga::Genes x, double& cost, ga::Random& rng, ga::Budget& budget) {
+        improve(x, cost, default_ws_, rng, budget);
+    }
+#endif
+
+    // O(n) Generalized Partition Crossover 2 (GPX2): finds disjoint 2-portal recombining components
+    // (including L > n/2 components via discovered portal rotation) and assembles the optimal switch.
+    bool gpx2(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Budget* budget = nullptr) const {
+        ga::copy(a, out);
+        ws.dirty_valid = false;
+        ++ws.stats.gpx_calls;
+        if (n_ < 6 || (budget && budget->stopped())) return false;
+
+        positions(b, ws);
+        ws.pref_b[0] = 0;
+        for (int j = 0; j < n_; ++j) ws.pref_b[j + 1] = ws.pref_b[j] ^ vzobrist_[b[j]];
+
+        int total_switched = 0;
+        int portal = -1;
+        ws.pref_a[0] = 0;
+        const int c1 = gpx2_scan(ga::readonly(out), b, ws, 0, &portal, budget);
+        if (c1 > 0) {
+            std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
+            total_switched += c1;
+        }
+        if (budget && budget->stopped()) {
+            if (total_switched > 0) { normalize(out); ws.stats.gpx_components += std::uint64_t(total_switched); ++ws.stats.gpx_success; return true; }
+            return false;
+        }
+
+        if (portal > 0) {
+            // Rotate directly to the discovered portal so even complementary L > n/2 components cannot wrap.
+            ws.pref_a[0] = 0;
+            const int c2 = gpx2_scan(ga::readonly(out), b, ws, portal, nullptr, budget);
+            if (c2 > 0) {
+                std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
+                total_switched += c2;
+            }
+        } else {
+            ws.pref_a[0] = 0;
+            const int c2 = gpx2_scan(ga::readonly(out), b, ws, n_ / 2, &portal, budget);
+            if (c2 > 0) {
+                std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
+                total_switched += c2;
+            }
+            if (portal >= 0 && portal != n_ / 2 && !(budget && budget->stopped())) {
+                ws.pref_a[0] = 0;
+                const int c3 = gpx2_scan(ga::readonly(out), b, ws, portal, nullptr, budget);
+                if (c3 > 0) {
+                    std::copy(ws.gpx_buf.begin(), ws.gpx_buf.end(), out.begin());
+                    total_switched += c3;
+                }
+            }
+        }
+        if (total_switched <= 0) return false;
+
+        normalize(out);
+        ws.stats.gpx_components += static_cast<std::uint64_t>(total_switched);
+        ++ws.stats.gpx_success;
+        return true;
+    }
+#ifndef GA_CODINGAME
+    bool gpx2(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out) { return gpx2(a, b, out, default_ws_, nullptr); }
+#endif
+
+    void ox(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng) const {
+        ws.dirty_valid = false;
         if (n_ < 3) { ga::copy(a, out); return; }
         int l = int(rng.index(n_)), r = int(rng.index(n_)); if (l > r) std::swap(l, r);
-        std::fill(seen_.begin(), seen_.end(), 0);
-        for (int i = l; i <= r; ++i) { out[i] = a[i]; seen_[a[i]] = 1; }
+        const std::uint32_t st = next_stamp(ws);
+        for (int i = l; i <= r; ++i) { out[i] = a[i]; ws.seen[a[i]] = st; }
         int p = (r + 1 == n_) ? 0 : r + 1, idx = p;
         for (int j = 0; j < n_; ++j) {
             const auto v = b[idx];
             if (++idx == n_) idx = 0;
-            if (!seen_[v]) { out[p] = v; if (++p == n_) p = 0; }
+            if (ws.seen[v] != st) { out[p] = v; if (++p == n_) p = 0; }
         }
         normalize(out);
     }
-    void eax(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, ga::Random& rng, ga::Budget& budget) {
+#ifndef GA_CODINGAME
+    void ox(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, ga::Random& rng) { ox(a, b, out, default_ws_, rng); }
+#endif
+
+    // EAX V4: adaptive brood on amortized G_AB + Stage II Block2 #C minimization.
+    bool eax_core(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws,
+                  ga::Random& rng, ga::Budget& budget, bool prefer_block2, int brood_limit) const {
         ga::copy(a, out);
-        seed_hash_ = 0;
-        if (n_ < 4 || budget.stopped()) return;
-        const bool parent_polished = config_.incremental_dlb && is_polished(tour_hash(a));
-        for (int i = 0; i < n_; ++i) adjacency_[a[i]] = {a[before(i)], a[after(i)]};
-        for (auto& v : incidence_) v = {-1, -1, -1, -1};
+        ws.dirty_valid = false;
+        if (n_ < 4 || budget.stopped()) return false;
+
+        for (int i = 0; i < n_; ++i) ws.base_adj[a[i]] = {a[before(i)], a[after(i)]};
+        for (auto& v : ws.incidence) v = {-1, -1, -1, -1};
         int edges = 0;
         auto add_coloured = [&](int u, int v, int colour) {
-            const int e = edges++; eu_[e] = u; ev_[e] = v; colour_[e] = colour;
+            const int e = edges++; ws.eu[e] = u; ws.ev[e] = v; ws.colour[e] = colour;
             for (int node : {u, v}) {
-                int slot = 2 * colour; if (incidence_[node][slot] >= 0) ++slot;
-                incidence_[node][slot] = e;
+                int slot = 2 * colour; if (ws.incidence[node][slot] >= 0) ++slot;
+                ws.incidence[node][slot] = e;
             }
         };
-        positions(b);
+        positions(b, ws);
         for (int i = 0; i < n_; ++i) {
-            const int u = a[i], v = a[after(i)], p = pos_[u];
+            const int u = a[i], v = a[after(i)], p = ws.pos[u];
             if (b[after(p)] != v && b[before(p)] != v) add_coloured(u, v, 0);
         }
         const int red_edges = edges;
-        if (!edges) {
-            if (config_.mutation > 0) {
-                double_bridge(out, rng);
-                if (parent_polished) { mark_seed_diff(a, ga::readonly(out), true); seed_hash_ = tour_hash(ga::readonly(out)); }
-            }
-            return;
-        }
+        if (!edges) return false;
+
         for (int i = 0; i < n_; ++i) {
             const int u = b[i], v = b[after(i)];
-            if (adjacency_[u][0] != v && adjacency_[u][1] != v) add_coloured(u, v, 1);
+            if (ws.base_adj[u][0] != v && ws.base_adj[u][1] != v) add_coloured(u, v, 1);
         }
-        auto set_pair = [&](int e, int v, int other) { if (eu_[e] == v) paired_u_[e] = other; else paired_v_[e] = other; };
+        auto set_pair = [&](int e, int v, int other) { if (ws.eu[e] == v) ws.paired_u[e] = other; else ws.paired_v[e] = other; };
         for (int v = 0; v < n_; ++v) {
-            auto inc = incidence_[v];
+            auto inc = ws.incidence[v];
             if (inc[0] < 0) continue;
             if (inc[1] >= 0 && (rng.next() & 1)) std::swap(inc[2], inc[3]);
             for (int i = 0; i < 2; ++i) if (inc[i] >= 0) {
@@ -879,79 +1375,218 @@ public:
                 set_pair(inc[i], v, inc[i + 2]); set_pair(inc[i + 2], v, inc[i]);
             }
         }
-        std::fill(edge_used_.begin(), edge_used_.begin() + edges, 0);
+        std::fill(ws.edge_used.begin(), ws.edge_used.begin() + edges, 0);
         int num_cycles = 0, total_len = 0;
-        for (int seed_e = 0; seed_e < red_edges; ++seed_e) if (!edge_used_[seed_e]) {
-            int e = seed_e, start = e, v = eu_[e], start_v = v;
-            cycle_starts_[num_cycles] = total_len;
+        for (int seed_e = 0; seed_e < red_edges; ++seed_e) if (!ws.edge_used[seed_e]) {
+            int e = seed_e, start = e, v = ws.eu[e], start_v = v;
+            ws.cycle_starts[num_cycles] = total_len;
             double delta = 0.0;
             do {
-                if (!budget.tick()) return;
+                if (!budget.tick()) return false;
                 assert(total_len < 2 * n_);
-                edge_used_[e] = 1; cycle_[total_len++] = e;
-                const double w_e = distance_at(eu_[e], ev_[e]);
-                delta += (colour_[e] == 1) ? w_e : -w_e;
-                const int w = (eu_[e] == v) ? ev_[e] : eu_[e];
-                e = (eu_[e] == w) ? paired_u_[e] : paired_v_[e]; v = w;
+                ws.edge_used[e] = 1; ws.cycle[total_len++] = e;
+                const double w_e = distance_at(ws.eu[e], ws.ev[e]);
+                delta += (ws.colour[e] == 1) ? w_e : -w_e;
+                const int w = (ws.eu[e] == v) ? ws.ev[e] : ws.eu[e];
+                e = (ws.eu[e] == w) ? ws.paired_u[e] : ws.paired_v[e]; v = w;
             } while (e != start || v != start_v);
-            cycle_deltas_[num_cycles++] = delta;
+            ws.cycle_deltas[num_cycles++] = delta;
         }
-        cycle_starts_[num_cycles] = total_len;
-        if (num_cycles <= 1) {
-            if (config_.mutation > 0) {
-                double_bridge(out, rng);
-                if (parent_polished) { mark_seed_diff(a, ga::readonly(out), true); seed_hash_ = tour_hash(ga::readonly(out)); }
+        ws.cycle_starts[num_cycles] = total_len;
+        if (num_cycles <= 1) return false;
+
+        const int trials = std::max(1, std::min(brood_limit, num_cycles));
+        double best_len = std::numeric_limits<double>::infinity();
+        bool have_best = false;
+        int picked_cycles[32];
+        int num_picked = 0;
+
+        for (int tr = 0; tr < trials && !budget.stopped(); ++tr) {
+            std::fill(ws.active_eset.begin(), ws.active_eset.begin() + num_cycles, 0);
+            double raw_delta = 0.0;
+            const bool use_b2 = config_.eax_block2 && num_cycles >= 3 && prefer_block2 && tr == 0;
+            if (use_b2 && build_block2_eset(ws, num_cycles, rng, budget)) {
+                for (int c = 0; c < num_cycles; ++c) {
+                    ws.active_eset[c] = ws.best_eset[c];
+                    if (ws.active_eset[c]) raw_delta += ws.cycle_deltas[c];
+                }
+                ++ws.stats.block2_uses;
+            } else if (num_cycles >= 3 && prefer_block2 && tr > 0) {
+                int picked = 0;
+                for (int c = 0; c < num_cycles; ++c) {
+                    ws.active_eset[c] = int(rng.next() & 1);
+                    picked += ws.active_eset[c];
+                    if (ws.active_eset[c]) raw_delta += ws.cycle_deltas[c];
+                }
+                if (picked == 0) { int c = int(rng.index(num_cycles)); ws.active_eset[c] = 1; raw_delta = ws.cycle_deltas[c]; }
+                else if (picked == num_cycles) { int c = int(rng.index(num_cycles)); ws.active_eset[c] = 0; raw_delta -= ws.cycle_deltas[c]; }
+            } else {
+                int pick = int(rng.index(num_cycles)), alt = int(rng.index(num_cycles));
+                if (ws.cycle_deltas[alt] < ws.cycle_deltas[pick]) pick = alt;
+                for (int tries = 0; tries < 4; ++tries) {
+                    bool dup = false;
+                    for (int p = 0; p < num_picked; ++p) if (picked_cycles[p] == pick) { dup = true; break; }
+                    if (!dup) break;
+                    pick = (pick + 1 + int(rng.index(num_cycles - 1))) % num_cycles;
+                }
+                if (num_picked < 32) picked_cycles[num_picked++] = pick;
+                ws.active_eset[pick] = 1;
+                raw_delta = ws.cycle_deltas[pick];
             }
-            return;
-        }
-        std::fill(seen_.begin(), seen_.begin() + num_cycles, 0);
-        if (num_cycles >= 3 && rng.index(10) < 3) {
-            int picked = 0;
-            for (int c = 0; c < num_cycles; ++c) { seen_[c] = int(rng.next() & 1); picked += seen_[c]; }
-            if (picked == 0) seen_[rng.index(num_cycles)] = 1;
-            else if (picked == num_cycles) seen_[rng.index(num_cycles)] = 0;
-        } else {
-            int pick = int(rng.index(num_cycles)), alt = int(rng.index(num_cycles));
-            if (cycle_deltas_[alt] < cycle_deltas_[pick]) pick = alt;
-            seen_[pick] = 1;
-        }
-        for (int col = 0; col < 2; ++col) {
-            for (int c = 0; c < num_cycles; ++c) if (seen_[c]) {
-                for (int i = cycle_starts_[c]; i < cycle_starts_[c + 1]; ++i) {
-                    const int e = cycle_[i];
-                    if (colour_[e] == col) {
-                        if (col == 0) remove_edge(eu_[e], ev_[e]); else add_edge(eu_[e], ev_[e]);
+
+            std::memcpy(ws.adjacency.data(), ws.base_adj.data(), std::size_t(n_) * sizeof(std::array<int, 2>));
+            for (int col = 0; col < 2; ++col) {
+                for (int c = 0; c < num_cycles; ++c) if (ws.active_eset[c]) {
+                    for (int i = ws.cycle_starts[c]; i < ws.cycle_starts[c + 1]; ++i) {
+                        const int e = ws.cycle[i];
+                        if (ws.colour[e] == col) {
+                            if (col == 0) remove_edge(ws.adjacency, ws.eu[e], ws.ev[e]);
+                            else add_edge(ws.adjacency, ws.eu[e], ws.ev[e]);
+                        }
                     }
                 }
             }
+            ++ws.stats.eax_cycles;
+            int merges = 0;
+            if (!repair(ws, budget, &merges)) break;
+            if (!trace_tour(ws, out)) continue;
+            normalize(out);
+
+            // Fast zero-eval exit only when no repair merge added bridge cost and E-set itself improved cost.
+            if (trials == 1 || (tr == 0 && merges == 0 && raw_delta <= 0.0)) {
+                have_best = true;
+                return true;
+            }
+            const double len = evaluate(ga::readonly(out));
+            if (!have_best || len < best_len) {
+                best_len = len;
+                std::copy(out.begin(), out.end(), ws.best_cand.begin());
+                have_best = true;
+            }
         }
-        ++stats.eax_cycles;
-        if (!repair(budget)) return;
-        const bool ok = trace_tour(out);
-        assert(ok); (void)ok;
-        if (parent_polished) { mark_seed_diff(a, ga::readonly(out), true); seed_hash_ = tour_hash(ga::readonly(out)); }
+
+        if (!have_best) {
+            ga::copy(a, out);
+            return false;
+        }
+        std::copy(ws.best_cand.begin(), ws.best_cand.end(), out.begin());
+        return true;
     }
-    void crossover(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, ga::Random& rng, ga::Budget& budget) {
-        if (config_.crossover == Crossover::ox) ox(a, b, out, rng);
-        else if (config_.crossover == Crossover::eax) eax(a, b, out, rng, budget);
-        else { seed_hash_ = 0; ga::copy(a, out); }
+
+    void eax(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        const bool parent_ok = config_.incremental_dlb && is_polished(ws, hash(a));
+        if (!eax_core(a, b, out, ws, rng, budget, false, std::max(1, config_.eax_brood))) {
+            if (config_.mutation > 0.0 && !budget.stopped()) double_bridge(out, ws, rng);
+        }
+        if (parent_ok && !budget.stopped()) mark_dirty_diff(a, ga::readonly(out), ws, true);
     }
-    void mutate(ga::Genes x, ga::Random& rng) {
-        if (n_ < 4 || rng.unit() >= config_.mutation) return;
-        const std::uint64_t h = tour_hash(ga::readonly(x));
-        const bool cont = config_.incremental_dlb && seed_hash_ != 0 && h == seed_hash_;
-        const bool start = config_.incremental_dlb && !cont && is_polished(h);
-        if (cont || start) std::copy(x.begin(), x.end(), seen_.begin());
-        double_bridge(x, rng);
-        if (cont || start) {
-            mark_seed_diff({seen_.data(), std::size_t(n_)}, ga::readonly(x), start);
-            seed_hash_ = tour_hash(ga::readonly(x));
+#ifndef GA_CODINGAME
+    void eax(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, ga::Random& rng, ga::Budget& budget) {
+        eax(a, b, out, default_ws_, rng, budget);
+    }
+#endif
+
+    // Unified V4 variation hook: 2-arm UCB1 bandit (Arm 0: EAX-1AB/Brood, Arm 1: EAX-Block2 + GPX2)
+    // and double_bridge when recombination yields a clone of either parent a or b.
+    void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        ws.last_arm_valid = false;
+        ws.dirty_valid = false;
+        if (budget.stopped()) { ga::copy(a, out); return; }
+        const bool parent_ok = config_.incremental_dlb && is_polished(ws, hash(a));
+
+        if (config_.crossover == Crossover::none) {
+            ga::copy(a, out);
+            if (config_.mutation > 0.0 && rng.unit() < config_.mutation) double_bridge(out, ws, rng);
+            if (parent_ok) mark_dirty_diff(a, ga::readonly(out), ws, true);
+            return;
+        }
+        if (config_.crossover == Crossover::ox) {
+            ox(a, b, out, ws, rng);
+            if (config_.mutation > 0.0 && rng.unit() < config_.mutation) double_bridge(out, ws, rng);
+            return;
+        }
+        if (config_.crossover == Crossover::gpx2) {
+            const bool ok = gpx2(a, b, out, ws, &budget) && !same(ga::readonly(out), a) && !same(ga::readonly(out), b);
+            if (!ok && !budget.stopped() && config_.mutation > 0.0) { ga::copy(a, out); double_bridge(out, ws, rng); }
+            if (parent_ok && !budget.stopped()) mark_dirty_diff(a, ga::readonly(out), ws, true);
+            return;
+        }
+        if (config_.crossover == Crossover::eax) {
+            const bool ok = eax_core(a, b, out, ws, rng, budget, false, std::max(1, config_.eax_brood));
+            if (budget.stopped()) return;
+            if (!ok || same(ga::readonly(out), a) || same(ga::readonly(out), b)) {
+                ga::copy(a, out);
+                if (config_.mutation > 0.0) double_bridge(out, ws, rng);
+            } else if (config_.mutation > 0.0 && rng.unit() < config_.mutation) {
+                double_bridge(out, ws, rng);
+            }
+            if (parent_ok) mark_dirty_diff(a, ga::readonly(out), ws, true);
+            return;
+        }
+
+        // Crossover::hybrid (default V4):
+        const std::size_t arm = ws.bandit.select(rng);
+        ws.last_arm = arm;
+        ws.last_arm_valid = true;
+
+        bool produced = false;
+        if (arm == 0) {
+            produced = eax_core(a, b, out, ws, rng, budget, false, std::max(1, config_.eax_brood));
         } else {
-            seed_hash_ = 0;
+            produced = eax_core(a, b, out, ws, rng, budget, true, std::max(1, config_.eax_brood));
+            if (produced && !budget.stopped()) {
+                std::copy(out.begin(), out.end(), ws.best_cand.begin());
+                (void)gpx2({ws.best_cand.data(), std::size_t(n_)}, b, out, ws, &budget);
+            } else if (!produced && !budget.stopped() && gpx2(a, b, out, ws, &budget) &&
+                       !same(ga::readonly(out), a) && !same(ga::readonly(out), b)) {
+                produced = true;
+            }
         }
+        if (budget.stopped()) return;
+
+        if (!produced || same(ga::readonly(out), a) || same(ga::readonly(out), b)) {
+            ga::copy(a, out);
+            if (config_.mutation > 0.0) double_bridge(out, ws, rng);
+        } else if (config_.mutation > 0.0 && rng.unit() < config_.mutation * 0.5) {
+            double_bridge(out, ws, rng);
+        }
+        if (parent_ok) mark_dirty_diff(a, ga::readonly(out), ws, true);
     }
-    // O(1) average exact undirected tour equality for normalized tours (x[0] == 0).
-    bool same(ga::ConstGenes a, ga::ConstGenes b) const {
+
+    void on_polished(Workspace& ws, double parent_score, double child_score) const noexcept {
+        if (!ws.last_arm_valid) return;
+        ws.last_arm_valid = false;
+        double reward = 0.0;
+        if (parent_score > 1e-12 && child_score < parent_score - 1e-10) {
+            reward = std::min(1.0, 0.20 + 300.0 * (parent_score - child_score) / parent_score);
+        }
+        ws.bandit.update(ws.last_arm, reward);
+    }
+
+    void crossover(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        if (config_.crossover == Crossover::ox) ox(a, b, out, ws, rng);
+        else if (config_.crossover == Crossover::gpx2) { if (!gpx2(a, b, out, ws, &budget)) ga::copy(a, out); }
+        else if (config_.crossover == Crossover::eax || config_.crossover == Crossover::hybrid) eax(a, b, out, ws, rng, budget);
+        else { ws.dirty_valid = false; ga::copy(a, out); }
+    }
+#ifndef GA_CODINGAME
+    void crossover(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, ga::Random& rng, ga::Budget& budget) {
+        crossover(a, b, out, default_ws_, rng, budget);
+    }
+#endif
+
+    void mutate(ga::Genes x, Workspace& ws, ga::Random& rng) const {
+        if (n_ < 4 || rng.unit() >= config_.mutation) return;
+        const bool keep_dirty = config_.incremental_dlb && ws.dirty_valid;
+        if (keep_dirty) std::copy(x.begin(), x.end(), ws.best_cand.begin());
+        double_bridge(x, ws, rng);
+        if (keep_dirty) mark_dirty_diff({ws.best_cand.data(), std::size_t(n_)}, ga::readonly(x), ws, false);
+    }
+#ifndef GA_CODINGAME
+    void mutate(ga::Genes x, ga::Random& rng) { mutate(x, default_ws_, rng); }
+#endif
+
+    bool same(ga::ConstGenes a, ga::ConstGenes b) const noexcept {
         if (n_ < 3) return true;
         if (a[0] == b[0]) {
             if (a[1] == b[1]) return std::equal(a.begin() + 1, a.end(), b.begin() + 1);
@@ -975,26 +1610,31 @@ public:
         }
         return false;
     }
-    double distance(ga::ConstGenes a, ga::ConstGenes b) {
-        if (n_ < 3) return 0;
+
+    double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const noexcept {
+        if (n_ < 3) return 0.0;
         int prev = a[n_ - 1];
         for (int i = 0; i < n_; ++i) {
             const int cur = a[i], nxt = (i + 1 == n_) ? a[0] : a[i + 1];
-            adjacency_[cur] = {prev, nxt}; prev = cur;
+            ws.adjacency[cur] = {prev, nxt}; prev = cur;
         }
         int u = b[n_ - 1], common = 0;
         for (int i = 0; i < n_; ++i) {
             const int v = b[i];
-            const auto ad = adjacency_[u];
+            const auto ad = ws.adjacency[u];
             common += int(ad[0] == v) + int(ad[1] == v);
             u = v;
         }
         return double(n_ - common) / n_;
     }
+#ifndef GA_CODINGAME
+    double distance(ga::ConstGenes a, ga::ConstGenes b) noexcept { return distance(a, b, default_ws_); }
+
     bool repair_cover(std::vector<std::array<int, 2>> const& cover, ga::Genes out, ga::Budget& budget) {
         if (cover.size() != std::size_t(n_)) throw std::invalid_argument("cover size");
-        adjacency_ = cover;
-        return repair(budget) && trace_tour(out);
+        default_ws_.adjacency = cover;
+        return repair(default_ws_, budget) && trace_tour(default_ws_, out);
     }
+#endif
 };
 } // namespace problems

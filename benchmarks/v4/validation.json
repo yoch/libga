@@ -1,0 +1,108 @@
+{
+  "binary_sha256": "d6835bfa1bf6a6f07c8115d992ffe86495f0ae26f67b6880945b186883623349",
+  "standalone_sha256": "60865bdcef542e238d9a5fb8055e684aea7f80278d2c95caab99d0a85438c453",
+  "cpp_tests": "Test project build\n    Start 1: correctness\n1/1 Test #1: correctness ......................   Passed    2.76 sec\n\n100% tests passed out of 1\n\nTotal Test time (real) =   2.76 sec\n",
+  "fixed_work": {
+    "repeats": 10,
+    "seed": 611,
+    "work": 10000000,
+    "same_tour_and_non_timing_stats": true,
+    "tour_sha256": "3a982d597b3193cccb066e49ef41fa5f80b54b84ea13b833b0dd45d5c0936464",
+    "stats": {
+      "length": 13117.365414045422,
+      "work": 10000000,
+      "children": 513,
+      "accepted": 221,
+      "duplicates": 36,
+      "renewals": 0,
+      "improvements": 11,
+      "migrations": 0,
+      "opt_attempts": 5900467,
+      "opt_moves": 20031,
+      "three_attempts": 0,
+      "three_moves": 0,
+      "lk_moves": 808,
+      "nonseq_moves": 277,
+      "eax_cycles": 932,
+      "repairs": 1108,
+      "repair_aborts": 0,
+      "gpx_calls": 205,
+      "gpx_success": 97,
+      "gpx_components": 117,
+      "block2_uses": 62,
+      "allocations_total": 106,
+      "loop_allocations": 0
+    }
+  },
+  "standalone": {
+    "compiles": true,
+    "valid_single_city": true,
+    "no_diagnostics": true
+  },
+  "invalid_inputs_rejected": 4,
+  "n301_accepted": true,
+  "assignment": [
+    {
+      "dataset": "pb1",
+      "score": 44.0,
+      "optimum": 44,
+      "genes": [
+        1,
+        4,
+        5,
+        3,
+        2,
+        0
+      ],
+      "same_as_historical_decode": true
+    },
+    {
+      "dataset": "pb2",
+      "score": 217.0,
+      "optimum": 217,
+      "genes": [
+        10,
+        15,
+        19,
+        4,
+        1,
+        18,
+        2,
+        14,
+        13,
+        0,
+        3,
+        16,
+        17,
+        5,
+        9,
+        7,
+        12,
+        11,
+        6,
+        8
+      ],
+      "same_as_historical_decode": true
+    }
+  ],
+  "cvrp_check": {
+    "customers": 50,
+    "cost": 6657,
+    "routes": 9,
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "maxsat_check": {
+    "vars": 60,
+    "clauses": 260,
+    "satisfied_weight": 2607.0,
+    "deterministic": true,
+    "loop_allocations": 0
+  },
+  "qap_check": {
+    "n": 20,
+    "cost": 179150.0,
+    "deterministic": true,
+    "loop_allocations": 0
+  }
+}

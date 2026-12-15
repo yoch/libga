@@ -1,0 +1,300 @@
+#pragma once
+#include "ga/core.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <vector>
+
+namespace problems {
+
+struct QapConfig {
+    int tabu_steps = 128;
+    int tabu_tenure = 8;
+    double mutation = 0.25;
+};
+
+// Quadratic Assignment Problem (QAPLIB: min_p sum_{i,j} F[i,j] * D[p[i], p[j]]):
+// - O(n) exact transposition delta + Taillard O(1)-amortized delta matrix update for symmetric zero-diagonal instances
+// - Short Robust Tabu / 2-exchange local search inside improve()
+// - Permutation Path-Relinking recombination exploring interior solutions along the cycle decomposition from A to B
+// Zero heap allocations inside run().
+class Qap {
+    int n_;
+    bool sym_zero_diag_ = true;
+    QapConfig config_;
+    std::vector<double> F_, D_;
+
+public:
+    struct Workspace {
+        std::vector<double> delta; // n x n upper-triangular swap delta cache
+        std::vector<int> tabu;     // n x n iteration matrix: facility i forbidden at location loc until iter
+        std::vector<int> cur, best_x, inv_b, order;
+        std::uint64_t swaps = 0, pr_moves = 0;
+
+        explicit Workspace(int n) :
+            delta(std::size_t(n) * n, 0.0),
+            tabu(std::size_t(n) * n, 0),
+            cur(n, 0), best_x(n, 0), inv_b(n, 0), order(n, 0) {}
+    };
+
+private:
+    Workspace default_ws_;
+
+    static int validate_n(int n, std::size_t f_sz, std::size_t d_sz) {
+        if (n < 1 || n > 1000 || f_sz != std::size_t(n) * n || d_sz != std::size_t(n) * n)
+            throw std::invalid_argument("invalid QAP dimensions");
+        return n;
+    }
+
+    double f_at(int i, int j) const noexcept { return F_[std::size_t(i) * n_ + j]; }
+    double d_at(int p, int q) const noexcept { return D_[std::size_t(p) * n_ + q]; }
+
+public:
+    Qap(int n, std::vector<double> flow, std::vector<double> dist, QapConfig cfg = {}) :
+        n_(validate_n(n, flow.size(), dist.size())), config_(cfg),
+        F_(std::move(flow)), D_(std::move(dist)), default_ws_(n_) {
+        for (double v : F_) if (!std::isfinite(v)) throw std::invalid_argument("nonfinite QAP flow");
+        for (double v : D_) if (!std::isfinite(v)) throw std::invalid_argument("nonfinite QAP distance");
+        for (int i = 0; i < n_ && sym_zero_diag_; ++i) {
+            if (f_at(i, i) != 0.0 || d_at(i, i) != 0.0) sym_zero_diag_ = false;
+            for (int j = i + 1; j < n_; ++j) {
+                if (f_at(i, j) != f_at(j, i) || d_at(i, j) != d_at(j, i)) {
+                    sym_zero_diag_ = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    Workspace make_workspace() const { return Workspace(std::max(1, n_)); }
+    std::size_t size() const noexcept { return n_; }
+    bool is_symmetric_zero_diag() const noexcept { return sym_zero_diag_; }
+
+    bool valid(ga::ConstGenes x, Workspace& ws) const {
+        if (x.size != std::size_t(n_)) return false;
+        std::fill(ws.inv_b.begin(), ws.inv_b.end(), 0);
+        for (int loc : x) {
+            if (loc < 0 || loc >= n_ || ws.inv_b[loc]++) return false;
+        }
+        return true;
+    }
+    bool valid(ga::ConstGenes x) { return valid(x, default_ws_); }
+
+    void initialize(ga::Genes x, Workspace&, ga::Random& rng, std::size_t) const {
+        std::iota(x.begin(), x.end(), 0);
+        rng.shuffle(x.data, x.size);
+    }
+    void initialize(ga::Genes x, ga::Random& rng, std::size_t ord) { initialize(x, default_ws_, rng, ord); }
+
+    double evaluate(ga::ConstGenes x) const noexcept {
+        double sum = 0.0;
+        for (int i = 0; i < n_; ++i) {
+            const double* fi = F_.data() + std::size_t(i) * n_;
+            const double* dpi = D_.data() + std::size_t(x[i]) * n_;
+            for (int j = 0; j < n_; ++j) sum += fi[j] * dpi[x[j]];
+        }
+        return sum;
+    }
+    double evaluate(ga::ConstGenes x, Workspace&) const noexcept { return evaluate(x); }
+
+    // Exact O(n) swap cost difference: evaluate(x with r<->s) - evaluate(x), general asymmetric + diagonal formula.
+    double swap_delta(ga::ConstGenes x, int r, int s) const noexcept {
+        if (r == s) return 0.0;
+        const int pr = x[r], ps = x[s];
+        if (sym_zero_diag_) {
+            double acc = 0.0;
+            const double* fr = F_.data() + std::size_t(r) * n_;
+            const double* fs = F_.data() + std::size_t(s) * n_;
+            const double* dpr = D_.data() + std::size_t(pr) * n_;
+            const double* dps = D_.data() + std::size_t(ps) * n_;
+            for (int k = 0; k < n_; ++k) if (k != r && k != s) {
+                acc += (fr[k] - fs[k]) * (dps[x[k]] - dpr[x[k]]);
+            }
+            return 2.0 * acc;
+        }
+        double acc = (f_at(r, r) - f_at(s, s)) * (d_at(ps, ps) - d_at(pr, pr))
+                   + (f_at(r, s) - f_at(s, r)) * (d_at(ps, pr) - d_at(pr, ps));
+        for (int k = 0; k < n_; ++k) if (k != r && k != s) {
+            const int pk = x[k];
+            acc += (f_at(k, r) - f_at(k, s)) * (d_at(pk, ps) - d_at(pk, pr))
+                 + (f_at(r, k) - f_at(s, k)) * (d_at(ps, pk) - d_at(pr, pk));
+        }
+        return acc;
+    }
+
+    std::uint64_t hash(ga::ConstGenes x) const noexcept {
+        std::uint64_t h = UINT64_C(0x517cc1b727220a95);
+        for (int i = 0; i < n_; ++i)
+            h ^= ga::mix64((static_cast<std::uint64_t>(i) << 32) | static_cast<std::uint32_t>(x[i]));
+        return h ? h : 1;
+    }
+
+    // Permutation Path-Relinking from parent A towards guide parent B with incremental O(n) delta evaluation!
+    void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        if (n_ < 3 || budget.stopped()) { ga::copy(a, out); return; }
+        std::copy(a.begin(), a.end(), ws.cur.begin());
+        for (int i = 0; i < n_; ++i) ws.inv_b[ws.cur[i]] = i;
+
+        std::iota(ws.order.begin(), ws.order.end(), 0);
+        rng.shuffle(ws.order.data(), std::size_t(n_));
+
+        double cur_cost = 0.0;
+        for (int i = 0; i < n_; ++i) {
+            if (!budget.tick()) { ga::copy(a, out); return; }
+            const double* fi = F_.data() + std::size_t(i) * n_;
+            const double* dpi = D_.data() + std::size_t(a[i]) * n_;
+            for (int j = 0; j < n_; ++j) cur_cost += fi[j] * dpi[a[j]];
+        }
+        double best_interior = std::numeric_limits<double>::infinity();
+        bool found_interior = false;
+
+        int diff_left = 0;
+        for (int i = 0; i < n_; ++i) if (ws.cur[i] != b[i]) ++diff_left;
+
+        for (int step = 0; step < n_ && diff_left > 2; ++step) {
+            const int i = ws.order[step];
+            if (ws.cur[i] == b[i]) continue;
+            if (!budget.tick()) break;
+            const int j = ws.inv_b[b[i]];
+            assert(j != i);
+            cur_cost += swap_delta({ws.cur.data(), std::size_t(n_)}, i, j);
+            const int loc_i = ws.cur[i], loc_j = ws.cur[j];
+            std::swap(ws.cur[i], ws.cur[j]);
+            ws.inv_b[loc_i] = j;
+            ws.inv_b[loc_j] = i;
+            --diff_left;
+            if (ws.cur[j] == b[j]) --diff_left;
+            ++ws.pr_moves;
+
+            if (diff_left >= 1 && cur_cost < best_interior) {
+                best_interior = cur_cost;
+                std::copy(ws.cur.begin(), ws.cur.end(), out.begin());
+                found_interior = true;
+            }
+        }
+
+        if (!found_interior) {
+            ga::copy(a, out);
+            // Apply a true k-cycle shift over k distinct indices (guaranteed non-identity).
+            const int kicks = std::max(2, std::min(4, n_ / 4));
+            std::iota(ws.order.begin(), ws.order.end(), 0);
+            for (int k = 0; k < kicks; ++k) {
+                const int pick = k + int(rng.index(std::size_t(n_ - k)));
+                std::swap(ws.order[k], ws.order[pick]);
+            }
+            const int saved = out[ws.order[0]];
+            for (int k = 0; k + 1 < kicks; ++k) out[ws.order[k]] = out[ws.order[k + 1]];
+            out[ws.order[kicks - 1]] = saved;
+        } else if (rng.unit() < config_.mutation * 0.30) {
+            const int i = int(rng.index(n_)), j = (i + 1 + int(rng.index(n_ - 1))) % n_;
+            std::swap(out[i], out[j]);
+        }
+    }
+
+    // Taillard Robust Tabu Search polish with O(1) incremental delta matrix update on symmetric instances!
+    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        if (n_ < 2) return;
+        std::fill(ws.tabu.begin(), ws.tabu.end(), 0);
+        for (int r = 0; r < n_; ++r) {
+            for (int s = r + 1; s < n_; ++s) {
+                if (!budget.tick()) return;
+                ws.delta[std::size_t(r) * n_ + s] = swap_delta(ga::readonly(x), r, s);
+            }
+        }
+
+        double cur_cost = cost;
+        double best_cost = cost;
+        std::copy(x.begin(), x.end(), ws.best_x.begin());
+
+        const int steps = std::min(config_.tabu_steps, std::max(16, n_ * 3));
+        const int base_tenure = std::max(2, std::min(config_.tabu_tenure, n_ - 1));
+
+        for (int iter = 1; iter <= steps && !budget.stopped(); ++iter) {
+            int best_r = -1, best_s = -1;
+            double best_d = std::numeric_limits<double>::infinity();
+
+            for (int r = 0; r < n_; ++r) {
+                const double* d_row = ws.delta.data() + std::size_t(r) * n_;
+                for (int s = r + 1; s < n_; ++s) {
+                    if (!budget.tick()) goto finish_tabu;
+                    const double d = d_row[s];
+                    const bool is_tabu = (ws.tabu[std::size_t(r) * n_ + x[s]] > iter) &&
+                                         (ws.tabu[std::size_t(s) * n_ + x[r]] > iter);
+                    const bool aspires = (cur_cost + d < best_cost - 1e-10);
+                    if ((!is_tabu || aspires) && d < best_d) {
+                        best_d = d;
+                        best_r = r;
+                        best_s = s;
+                    }
+                }
+            }
+            if (best_r < 0) break;
+
+            // Stop tabu ascent early once strictly locally optimal for fast memetic throughput
+            if (best_d >= -1e-10 && iter > n_) break;
+
+            const int u = best_r, v = best_s;
+            const int pu_old = x[u], pv_old = x[v];
+            std::swap(x[u], x[v]);
+            cur_cost += best_d;
+            ++ws.swaps;
+
+            ws.tabu[std::size_t(u) * n_ + pu_old] = iter + base_tenure + int(rng.index(4));
+            ws.tabu[std::size_t(v) * n_ + pv_old] = iter + base_tenure + int(rng.index(4));
+
+            if (cur_cost < best_cost - 1e-10) {
+                best_cost = cur_cost;
+                std::copy(x.begin(), x.end(), ws.best_x.begin());
+            }
+
+            if (iter == steps) break;
+
+            // Update delta matrix: O(1) per (i, j) disjoint from {u, v} when symmetric zero-diagonal!
+            if (sym_zero_diag_) {
+                const double* fu = F_.data() + std::size_t(u) * n_;
+                const double* fv = F_.data() + std::size_t(v) * n_;
+                const double* d_xu = D_.data() + std::size_t(x[u]) * n_;
+                const double* d_xv = D_.data() + std::size_t(x[v]) * n_;
+                for (int i = 0; i < n_; ++i) {
+                    if (i == u || i == v) continue;
+                    if (!budget.tick()) goto finish_tabu;
+                    const double df_i = fu[i] - fv[i];
+                    const int xi = x[i];
+                    const double dd_i = d_xu[xi] - d_xv[xi];
+                    double* row_i = ws.delta.data() + std::size_t(i) * n_;
+                    for (int j = i + 1; j < n_; ++j) {
+                        if (j == u || j == v) continue;
+                        const int xj = x[j];
+                        row_i[j] += 2.0 * (df_i - (fu[j] - fv[j])) * ((d_xu[xj] - d_xv[xj]) - dd_i);
+                    }
+                }
+                for (int k = 0; k < n_; ++k) {
+                    if (!budget.tick()) goto finish_tabu;
+                    if (k != u) {
+                        const int a = std::min(u, k), b = std::max(u, k);
+                        ws.delta[std::size_t(a) * n_ + b] = swap_delta(ga::readonly(x), a, b);
+                    }
+                    if (k != v && k != u) {
+                        const int a = std::min(v, k), b = std::max(v, k);
+                        ws.delta[std::size_t(a) * n_ + b] = swap_delta(ga::readonly(x), a, b);
+                    }
+                }
+            } else {
+                for (int i = 0; i < n_; ++i) {
+                    for (int j = i + 1; j < n_; ++j) {
+                        if (!budget.tick()) goto finish_tabu;
+                        ws.delta[std::size_t(i) * n_ + j] = swap_delta(ga::readonly(x), i, j);
+                    }
+                }
+            }
+        }
+finish_tabu:
+        std::copy(ws.best_x.begin(), ws.best_x.end(), x.begin());
+        cost = best_cost;
+    }
+    void improve(ga::Genes x, double& cost, ga::Random& rng, ga::Budget& budget) {
+        improve(x, cost, default_ws_, rng, budget);
+    }
+};
+
+} // namespace problems

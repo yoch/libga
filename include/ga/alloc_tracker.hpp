@@ -1,0 +1,107 @@
+#pragma once
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <new>
+
+#ifndef GA_CODINGAME
+#if defined(_WIN32)
+#include <malloc.h>
+#else
+#include <stdlib.h>
+#endif
+
+namespace ga::alloc {
+inline std::atomic<std::uint64_t> count{0};
+
+inline std::uint64_t current() noexcept {
+    return count.load(std::memory_order_relaxed);
+}
+
+inline void* try_raw_alloc(std::size_t size, std::size_t alignment) noexcept {
+    const std::size_t bytes = size ? size : 1;
+    if (alignment <= alignof(std::max_align_t)) {
+        if (void* p = std::malloc(bytes)) {
+            count.fetch_add(1, std::memory_order_relaxed);
+            return p;
+        }
+        return nullptr;
+    }
+    constexpr std::size_t max_align = std::size_t(1) << (sizeof(std::size_t) * 8 - 1);
+    if (alignment > max_align) return nullptr;
+    std::size_t eff_align = sizeof(void*);
+    while (eff_align < alignment) eff_align <<= 1;
+#if defined(_WIN32)
+    if (void* p = _aligned_malloc(bytes, eff_align)) {
+        count.fetch_add(1, std::memory_order_relaxed);
+        return p;
+    }
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, eff_align, bytes) == 0 && p) {
+        count.fetch_add(1, std::memory_order_relaxed);
+        return p;
+    }
+#endif
+    return nullptr;
+}
+
+inline void* raw_alloc(std::size_t size, std::size_t alignment) {
+    for (;;) {
+        if (void* p = try_raw_alloc(size, alignment)) return p;
+        auto handler = std::get_new_handler();
+        if (!handler) throw std::bad_alloc();
+        handler();
+    }
+}
+
+inline void raw_free(void* p, bool aligned) noexcept {
+    if (!p) return;
+#if defined(_WIN32)
+    if (aligned) { _aligned_free(p); return; }
+#else
+    (void)aligned;
+#endif
+    std::free(p);
+}
+} // namespace ga::alloc
+
+// Define GA_ALLOC_TRACKER_NO_OPERATORS in secondary translation units of multi-TU targets.
+#ifndef GA_ALLOC_TRACKER_NO_OPERATORS
+#if defined(__GNUC__) || defined(__clang__)
+#define GA_ALLOC_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define GA_ALLOC_NOINLINE __declspec(noinline)
+#else
+#define GA_ALLOC_NOINLINE
+#endif
+
+GA_ALLOC_NOINLINE void* operator new(std::size_t size) { return ga::alloc::raw_alloc(size, alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void* operator new[](std::size_t size) { return ga::alloc::raw_alloc(size, alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void* operator new(std::size_t size, std::align_val_t al) { return ga::alloc::raw_alloc(size, static_cast<std::size_t>(al)); }
+GA_ALLOC_NOINLINE void* operator new[](std::size_t size, std::align_val_t al) { return ga::alloc::raw_alloc(size, static_cast<std::size_t>(al)); }
+GA_ALLOC_NOINLINE void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return ga::alloc::try_raw_alloc(size, alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return ga::alloc::try_raw_alloc(size, alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void* operator new(std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept { return ga::alloc::try_raw_alloc(size, static_cast<std::size_t>(al)); }
+GA_ALLOC_NOINLINE void* operator new[](std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept { return ga::alloc::try_raw_alloc(size, static_cast<std::size_t>(al)); }
+
+GA_ALLOC_NOINLINE void operator delete(void* p) noexcept { ga::alloc::raw_free(p, false); }
+GA_ALLOC_NOINLINE void operator delete[](void* p) noexcept { ga::alloc::raw_free(p, false); }
+GA_ALLOC_NOINLINE void operator delete(void* p, std::size_t) noexcept { ga::alloc::raw_free(p, false); }
+GA_ALLOC_NOINLINE void operator delete[](void* p, std::size_t) noexcept { ga::alloc::raw_free(p, false); }
+GA_ALLOC_NOINLINE void operator delete(void* p, std::align_val_t al) noexcept { ga::alloc::raw_free(p, static_cast<std::size_t>(al) > alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void operator delete[](void* p, std::align_val_t al) noexcept { ga::alloc::raw_free(p, static_cast<std::size_t>(al) > alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void operator delete(void* p, std::size_t, std::align_val_t al) noexcept { ga::alloc::raw_free(p, static_cast<std::size_t>(al) > alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void operator delete[](void* p, std::size_t, std::align_val_t al) noexcept { ga::alloc::raw_free(p, static_cast<std::size_t>(al) > alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void operator delete(void* p, const std::nothrow_t&) noexcept { ga::alloc::raw_free(p, false); }
+GA_ALLOC_NOINLINE void operator delete[](void* p, const std::nothrow_t&) noexcept { ga::alloc::raw_free(p, false); }
+GA_ALLOC_NOINLINE void operator delete(void* p, std::align_val_t al, const std::nothrow_t&) noexcept { ga::alloc::raw_free(p, static_cast<std::size_t>(al) > alignof(std::max_align_t)); }
+GA_ALLOC_NOINLINE void operator delete[](void* p, std::align_val_t al, const std::nothrow_t&) noexcept { ga::alloc::raw_free(p, static_cast<std::size_t>(al) > alignof(std::max_align_t)); }
+#endif
+#else
+namespace ga::alloc {
+inline constexpr std::uint64_t count = 0;
+inline constexpr std::uint64_t current() noexcept { return 0; }
+} // namespace ga::alloc
+#endif
