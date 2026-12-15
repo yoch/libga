@@ -2,7 +2,7 @@
 
 Bibliothèque C++17 header-only d'algorithmes génétiques / mémétiques sans dépendance externe, mono-thread, à gènes contigus, zéro allocation dans la boucle chaude et opérateurs sélectionnés à la compilation.
 
-Elle est livrée avec deux applications (voyageur de commerce hybride EAX + 2-opt/Or-opt/3-opt et problème d'affectation), un export autonome prêt pour CodinGame et les campagnes de benchmarks reproductibles : voir [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) (V2 : 3-opt et sélection des parents) et [docs/RAPPORT.md](docs/RAPPORT.md) (campagne initiale V1).
+Elle est livrée avec deux applications (voyageur de commerce hybride EAX + Held-Karp α-nearness + Lin-Kernighan 2/3/4/5-opt + 4-opt non-séquentiel + crowding, et problème d'affectation), un export autonome prêt pour CodinGame et les campagnes de benchmarks reproductibles : voir [docs/RAPPORT-V3.md](docs/RAPPORT-V3.md) (V3 : optimisations moteur, Held-Karp, LK-5 et crowding — **60/60 optimums exacts** sur 12 instances TSPLIB en 0,25 s), [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) (V2) et [docs/RAPPORT.md](docs/RAPPORT.md) (V1).
 
 ## Structure du dépôt
 
@@ -11,9 +11,9 @@ Elle est livrée avec deux applications (voyageur de commerce hybride EAX + 2-op
 - `apps/` : exécutables CLI (`tsp.cpp`, `assignment.cpp`).
 - `tests/` : tests unitaires et de propriétés C++ (`test.cpp`) + validation globale Python (`validate.py`).
 - `tools/export_codingame.py` : générateur de fichier autonome C++17 sans dépendance locale.
-- `codingame/` : soumissions autonomes pour [CodinGame — Travelling Salesman](https://www.codingame.com/multiplayer/optimization/travelling-salesman) (`travelling_salesman_v2.cpp`, `versions/travelling_salesman_v1.cpp`).
-- `benchmarks/` : corpus gelés (synthétiques + TSPLIB), scripts de mesure/rapport et résultats V1/V2.
-- `docs/` : rapports détaillés ([RAPPORT-V2.md](docs/RAPPORT-V2.md), [RAPPORT.md](docs/RAPPORT.md)).
+- `codingame/` : soumissions autonomes pour [CodinGame — Travelling Salesman](https://www.codingame.com/multiplayer/optimization/travelling-salesman) (`travelling_salesman_v3.cpp`, `travelling_salesman_v2.cpp`, `versions/travelling_salesman_v1.cpp`).
+- `benchmarks/` : corpus gelés (synthétiques + TSPLIB), scripts de mesure/rapport et résultats V1/V2/V3.
+- `docs/` : rapports détaillés ([RAPPORT-V3.md](docs/RAPPORT-V3.md), [RAPPORT-V2.md](docs/RAPPORT-V2.md), [RAPPORT.md](docs/RAPPORT.md)).
 
 ## Compiler et utiliser
 
@@ -32,7 +32,7 @@ ctest --test-dir build --output-on-failure
 
 **Budget et arrêt** : arrêt par défaut à 4,8 secondes depuis l'entrée dans `main`, saisie et préparation comprises (`--seconds` change ce délai). L'horloge est monotone. La marge de 0,2 seconde vise le budget CodinGame de 5 secondes ; elle ne protège pas contre une suspension prolongée par le système. `--work` ignore l'horloge et arrête après un nombre exact de tentatives internes. Une unité de travail est une tentative de recherche locale/réparation, une arête parcourue par EAX ou un pas du moteur : les nombres ne représentent pas des FLOP et ne sont pas interchangeables entre algorithmes.
 
-**Options CLI de `tsp`** : `--json` écrit les mesures sur `stderr`. Options de comparaison : `--mode historical|local|ga`, `--crossover ox|eax|none`, `--population`, `--neighbours`, `--mutation`, `--stagnation`, `--three-opt` (8 par défaut, 0 pour désactiver), `--tournament` (4 pour le TSP), `--no-diversity`, `--diversity`, `--no-renewal`, `--renewal`, `--no-relocation`. Le profil TSP désactive les renouvellements par défaut ; `--renewal` permet de les comparer.
+**Options CLI de `tsp`** : `--json` écrit les mesures sur `stderr`. Options de comparaison : `--mode historical|local|ga`, `--crossover ox|eax|none`, `--population` (56 par défaut), `--neighbours` (24), `--mutation` (0,30), `--stagnation` (450), `--three-opt` (20 par défaut, 0 pour désactiver), `--lk-depth` (5 par défaut, 0..5), `--no-nonseq`, `--no-alpha`, `--alpha`, `--no-inc-dlb`, `--tournament`, `--crowding` (actif par défaut), `--no-crowding`, `--diversity`, `--no-diversity`, `--renewal` (actif par défaut), `--no-renewal`, `--no-relocation`.
 
 ## Réutiliser le cœur
 
@@ -50,9 +50,9 @@ engine.run(budget);
 auto solution = engine.best(); // vue valable pendant la durée de vie du moteur
 ```
 
-`improve(genome, score, rng, budget)` et `distance(a_const, b_const)` sont facultatifs, détectés à la compilation. Sans recherche locale, l'algorithme reste purement génétique ; sans distance spécifique, il emploie la fraction de gènes différents. Une distance nulle signifie deux solutions équivalentes (pour les tours TSP, l'équivalence ignore sens et rotation, et la distance compte les arêtes non communes).
+`improve(genome, score, rng, budget)`, `distance(a_const, b_const)` et `prepare_distance(query_const)` / `distance_prepared(other_const)` sont facultatifs, détectés à la compilation. Sans recherche locale, l'algorithme reste purement génétique ; sans distance spécifique, il emploie la fraction de gènes différents. Une distance nulle signifie deux solutions équivalentes (pour les tours TSP, l'équivalence ignore sens et rotation, et la distance compte les arêtes non communes).
 
-Le moteur sélectionne par tournoi (`config.tournament`, deux candidats par défaut), conserve une élite indépendante, élimine les doublons, remplace selon qualité et proximité si activé, et renouvelle un quart de la population après stagnation. Les espaces du moteur et les espaces temporaires des deux problèmes fournis sont alloués avant les boucles ; aucun descendant ne provoque d'allocation.
+Le moteur supporte la sélection par tournoi (`config.tournament`, deux candidats par défaut) avec remplacement par qualité/proximité (`config.diversity`) ou par crowding déterministe (`config.crowding`, où chaque enfant remplace son parent s'il l'améliore). Il conserve une élite indépendante, élimine les doublons et renouvelle le pire quart d'emplacements distincts après stagnation (`config.renewal`). Les espaces du moteur et les espaces temporaires des deux problèmes fournis sont alloués avant les boucles ; aucun descendant ne provoque d'allocation.
 
 `improve()` reçoit un score courant et peut le maintenir par deltas. Le moteur fait une seule évaluation complète après **toute** la recherche locale, afin de supprimer la dérive numérique. Toute fitness finale non finie est rejetée. Les adaptateurs fournis sont conçus pour un moteur à la fois.
 
@@ -60,7 +60,7 @@ Le flux SplitMix64 est unique et explicitement initialisé. Une graine et un bud
 
 ## Export autonome CodinGame
 
-La version actuelle prête à soumettre est [codingame/travelling_salesman_v2.cpp](codingame/travelling_salesman_v2.cpp). La [V1](codingame/versions/travelling_salesman_v1.cpp) reste conservée.
+La version actuelle prête à soumettre est [codingame/travelling_salesman_v3.cpp](codingame/travelling_salesman_v3.cpp) (~70 Ko, sous la limite CodinGame de 100 Ko). Les [V2](codingame/travelling_salesman_v2.cpp) et [V1](codingame/versions/travelling_salesman_v1.cpp) restent conservées.
 
 ```sh
 python3 tools/export_codingame.py
@@ -87,7 +87,7 @@ python3 tests/validate.py --build build --standalone ./travelling-salesman --out
 
 ## Refaire les mesures
 
-Pour comparer la V2 à la V1, suivre le [protocole V2](docs/RAPPORT-V2.md). La campagne initiale reste documentée dans [docs/RAPPORT.md](docs/RAPPORT.md).
+Pour comparer la V3 à la V2 et rejouer les 12 instances TSPLIB, suivre le [protocole V3](docs/RAPPORT-V3.md). Les campagnes antérieures restent documentées dans [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) et [docs/RAPPORT.md](docs/RAPPORT.md).
 
 Le corpus est déjà livré ; `benchmarks/prepare.py` peut le recréer et télécharge seulement les données TSPLIB absentes. Chaque fichier est vérifié par SHA-256 avant utilisation. Les optimums TSPLIB proviennent de la [liste officielle](https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/TSP-BEST.html).
 

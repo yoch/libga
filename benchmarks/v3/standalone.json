@@ -1,0 +1,10 @@
+{
+  "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+  "source_bytes": 70018,
+  "wall": 4.803152124979533,
+  "length": 130239.82218807984,
+  "tour_sha256": "68bca6a460d23c27214fb95e6d0b0035fde7c6b8793f6e9e2f9f1c2badebcaee",
+  "binary_sha256": "e19e79d104985cb66b5b70e2dd4534ce0efc9b0e3ec0dad615667523cd12c851",
+  "valid": true,
+  "no_diagnostics": true
+}

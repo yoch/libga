@@ -1,0 +1,82 @@
+{
+  "binary_sha256": "250dc945cfa167f5d63dc28a03465c0057f85ca301a19a07d1ec36f21a5fc351",
+  "standalone_sha256": "e19e79d104985cb66b5b70e2dd4534ce0efc9b0e3ec0dad615667523cd12c851",
+  "cpp_tests": "Test project build\n    Start 1: correctness\n1/1 Test #1: correctness ......................   Passed    0.94 sec\n\n100% tests passed out of 1\n\nTotal Test time (real) =   0.95 sec\n",
+  "fixed_work": {
+    "repeats": 10,
+    "seed": 611,
+    "work": 10000000,
+    "same_tour_and_non_timing_stats": true,
+    "tour_sha256": "00f6e866817d104cb4f8127a82b424c70d2d1bc3f70b3749a4b65d6b520d9165",
+    "stats": {
+      "length": 13139.952789273799,
+      "work": 10000000,
+      "children": 216,
+      "accepted": 111,
+      "duplicates": 29,
+      "renewals": 0,
+      "improvements": 7,
+      "opt_attempts": 2645133,
+      "opt_moves": 16828,
+      "three_attempts": 1249126,
+      "three_moves": 222,
+      "lk_moves": 485,
+      "nonseq_moves": 228,
+      "eax_cycles": 213,
+      "repairs": 301,
+      "repair_aborts": 0,
+      "allocations_total": 843,
+      "loop_allocations": 0
+    }
+  },
+  "standalone": {
+    "compiles": true,
+    "valid_single_city": true,
+    "no_diagnostics": true
+  },
+  "invalid_inputs_rejected": 4,
+  "assignment": [
+    {
+      "dataset": "pb1",
+      "score": 44.0,
+      "optimum": 44,
+      "genes": [
+        1,
+        4,
+        5,
+        3,
+        2,
+        0
+      ],
+      "same_as_historical_decode": true
+    },
+    {
+      "dataset": "pb2",
+      "score": 217.0,
+      "optimum": 217,
+      "genes": [
+        10,
+        15,
+        19,
+        4,
+        1,
+        18,
+        2,
+        14,
+        13,
+        0,
+        3,
+        16,
+        17,
+        5,
+        9,
+        7,
+        12,
+        11,
+        6,
+        8
+      ],
+      "same_as_historical_decode": true
+    }
+  ]
+}

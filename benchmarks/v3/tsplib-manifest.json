@@ -1,0 +1,86 @@
+[
+  {
+    "name": "ch150",
+    "n": 150,
+    "optimum": 6528,
+    "gz_sha256": "30bba012d1b16715c24f9e383bced81143871e2caf7f2b49a09da4ee844762cf",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/ch150.tsp.gz"
+  },
+  {
+    "name": "rat195",
+    "n": 195,
+    "optimum": 2323,
+    "gz_sha256": "905bd3e614fa6a50d81eda23edf2d6bb4fa3b6ce1c8bcc2fbb13123e62674e22",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/rat195.tsp.gz"
+  },
+  {
+    "name": "d198",
+    "n": 198,
+    "optimum": 15780,
+    "gz_sha256": "0b8fe46f2760d70e500c034aba2d1b984dab6b10b6520ea148a29961be871ebd",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/d198.tsp.gz"
+  },
+  {
+    "name": "kroA200",
+    "n": 200,
+    "optimum": 29368,
+    "gz_sha256": "41444a31791178c5658e2bdacd7615be6f8a82da16026222b30af4991de92df0",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/kroA200.tsp.gz"
+  },
+  {
+    "name": "kroB200",
+    "n": 200,
+    "optimum": 29437,
+    "gz_sha256": "de6cab0d45a7058fad2a1cec86c598c475c3adb0f922dc20e8d42923209c7a70",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/kroB200.tsp.gz"
+  },
+  {
+    "name": "tsp225",
+    "n": 225,
+    "optimum": 3916,
+    "gz_sha256": "67bb7df0c7dd991604214b11ca9e991c0f7776eee2d5862edacf7b6151b3f3d0",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/tsp225.tsp.gz"
+  },
+  {
+    "name": "ts225",
+    "n": 225,
+    "optimum": 126643,
+    "gz_sha256": "09f774d6e5dfbb0f8474790b3dc04c191783572b14b27e79ae27b9acbdb35291",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/ts225.tsp.gz"
+  },
+  {
+    "name": "pr226",
+    "n": 226,
+    "optimum": 80369,
+    "gz_sha256": "4d313a3558f6d4710a7a7055f029c5155f54c62f316f91c99c51eb46ab6e78c3",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/pr226.tsp.gz"
+  },
+  {
+    "name": "gil262",
+    "n": 262,
+    "optimum": 2378,
+    "gz_sha256": "5e59c60ddc686fc9636b0c45b3267050445eeb1445cfcaf3648b5cd75aa2753c",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/gil262.tsp.gz"
+  },
+  {
+    "name": "pr264",
+    "n": 264,
+    "optimum": 49135,
+    "gz_sha256": "e0c630fd6e8d37db1839b9cf73ebc2b97eed72178288e04ed4d55d476f0b894f",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/pr264.tsp.gz"
+  },
+  {
+    "name": "a280",
+    "n": 280,
+    "optimum": 2579,
+    "gz_sha256": "99eea36bd6536a5c8c674534f9055cab2cf401fee6f9cebdd94e6b1eb9ebcbce",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/a280.tsp.gz"
+  },
+  {
+    "name": "pr299",
+    "n": 299,
+    "optimum": 48191,
+    "gz_sha256": "0c86a77b9fbb6a4674c4bd5afbf317548db855d52a24468be72b44edb97a8ea3",
+    "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/pr299.tsp.gz"
+  }
+]

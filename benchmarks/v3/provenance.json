@@ -1,0 +1,17 @@
+{
+  "reference_v2_commit": "d23b902",
+  "sources": {
+    "include/ga/core.hpp": "56bc365876179b1c718226630feb8fe285f6dda3f6d990d9d11309343d8e1024",
+    "include/problems/tsp.hpp": "3ea7cd7b096562a2228238e44bea62122829e034eb3438286b5039318a0943da",
+    "include/problems/assignment.hpp": "d17e7feb5b43b21fe51a7b69a8c55e22f9e789b089d22f2de66e28abb8aaa52e",
+    "include/problems/historical_tsp.hpp": "510fe1987690f6ad4001e12f62db45118127d78cfb11ba64e0c555d9561826a2",
+    "apps/tsp.cpp": "56498380d1e5c22f883fc7a08b22408d67e812dc3b55536c2a48c3604fdc4eb0",
+    "apps/assignment.cpp": "891421df2ff4a0d2c819198bb384cf3423ba82f67dadf16f46ccf67e062257e3",
+    "tests/test.cpp": "dbd3e13a9e2acc04aed24fc43423c669374d59c6928bd492a80396bbf3d25dce",
+    "tests/validate.py": "e64140ca30955be337d306e321d566ec0fe6590bde5d6b72dca25dfc8bdeeca6",
+    "codingame/travelling_salesman.cpp": "dbc16a2b6cbed6cf6141538a21f7ef272bcefffedaa9aa5be3bafe8b7ff68ac3",
+    "codingame/travelling_salesman_v3.cpp": "dbc16a2b6cbed6cf6141538a21f7ef272bcefffedaa9aa5be3bafe8b7ff68ac3"
+  },
+  "v2_binary_sha256": "5d3d9aa2a2174963983a1e1d813c171c92a1545682dc9125cd73eb65d63a91bc",
+  "v3_binary_sha256": "250dc945cfa167f5d63dc28a03465c0057f85ca301a19a07d1ec36f21a5fc351"
+}

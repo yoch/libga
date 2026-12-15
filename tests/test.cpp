@@ -54,7 +54,7 @@ static void tsp_properties() {
     ga::Budget none(0);CHECK(!p.repair_cover(cover,tour,none));CHECK(p.stats.repair_aborts==1);
 }
 static void three_opt_tests() {
-    ga::Random rng(673);std::uint64_t moves=0;std::array<std::uint64_t,4> types{};
+    ga::Random rng(673);std::uint64_t moves=0,lk_moves=0,ns_moves=0;std::array<std::uint64_t,4> types{};
     for(int n=4;n<=80;++n) {
         std::vector<problems::Point> pts(n);
         for(auto& p:pts) p={rng.unit()*500,rng.unit()*500};
@@ -66,9 +66,23 @@ static void three_opt_tests() {
             p.improve(v,score,rng,budget);CHECK(p.valid(ga::readonly(v)));
             CHECK(score<=start+1e-8);CHECK(std::abs(score-p.evaluate(ga::readonly(v)))<1e-7);
         }
-        moves+=p.stats.three_moves;for(int i=0;i<4;++i) types[i]+=p.stats.three_types[i];
+        moves+=p.stats.three_moves;lk_moves+=p.stats.lk_moves;ns_moves+=p.stats.nonseq_moves;
+        for(int i=0;i<4;++i) types[i]+=p.stats.three_types[i];
     }
-    CHECK(moves>0);for(auto count:types) CHECK(count>0);
+    CHECK(moves>0);CHECK(lk_moves>0);CHECK(ns_moves>0);for(auto count:types) CHECK(count>0);
+    // Verify prepared distance matches exact distance across random, rotated and reversed tours.
+    std::vector<problems::Point> pts(40);
+    for(auto& p:pts) p={rng.unit()*100,rng.unit()*100};
+    problems::Tsp p(pts);
+    std::vector<int> a(40),b(40);ga::Genes av{a.data(),40},bv{b.data(),40};
+    for(int t=0;t<20;++t) {
+        p.initialize(av,rng,t);p.initialize(bv,rng,t+1);
+        p.prepare_distance(ga::readonly(av));
+        CHECK(p.distance_prepared(ga::readonly(bv))==p.distance(ga::readonly(av),ga::readonly(bv)));
+        b=a;std::reverse(b.begin()+1,b.end());
+        p.prepare_distance(ga::readonly(av));
+        CHECK(p.distance_prepared(ga::readonly(bv))==0);
+    }
 }
 static void engine_tests() {
     ga::Random rng(77);
@@ -80,13 +94,16 @@ static void engine_tests() {
             if(kind==2) points[i]={double(i%3),double(i%4)};
             if(kind==3) points[i]={rng.unit()*50,rng.unit()*50};
         }
-        problems::Tsp p(points);ga::Config config;config.stagnation=30;
-        ga::Engine<problems::Tsp> e(p,31,config);ga::Budget b(120000);e.run(b);
-        CHECK(p.valid(e.best()));CHECK(e.best_score()==p.evaluate(e.best()));CHECK(b.work==120000);
-        for(std::size_t i=0;i<e.population_size();++i) {CHECK(p.valid(e.member(i)));CHECK(e.member_score(i)==p.evaluate(e.member(i)));CHECK(e.best_score()<=e.member_score(i));}
-        problems::Tsp p2(points);ga::Engine<problems::Tsp> e2(p2,31,config);ga::Budget b2(120000);e2.run(b2);
-        CHECK(std::equal(e.best().begin(),e.best().end(),e2.best().begin()));CHECK(e.best_score()==e2.best_score());CHECK(e.stats.children==e2.stats.children);
-        if(n<=9) CHECK(std::abs(e.best_score()-exact(p))<1e-8);
+        for(bool crowding : {false, true}) {
+            problems::Tsp p(points);ga::Config config;config.stagnation=30;config.crowding=crowding;config.diversity=!crowding;
+            ga::Engine<problems::Tsp> e(p,31,config);ga::Budget b(120000);e.run(b);
+            CHECK(p.valid(e.best()));CHECK(e.best_score()==p.evaluate(e.best()));CHECK(b.work==120000);
+            for(std::size_t i=0;i<e.population_size();++i) {CHECK(p.valid(e.member(i)));CHECK(e.member_score(i)==p.evaluate(e.member(i)));CHECK(e.best_score()<=e.member_score(i));}
+            problems::Tsp p2(points);ga::Engine<problems::Tsp> e2(p2,31,config);ga::Budget b2(120000);e2.run(b2);
+            CHECK(std::equal(e.best().begin(),e.best().end(),e2.best().begin()));CHECK(e.best_score()==e2.best_score());CHECK(e.stats.children==e2.stats.children);
+            if(n<=9) CHECK(std::abs(e.best_score()-exact(p))<1e-8);
+        }
+        problems::Tsp p(points);
         ga::Engine<problems::Tsp> expired(p,2);ga::Budget time(ga::Budget::Clock::now(),0);expired.run(time);CHECK(p.valid(expired.best()));CHECK(time.work==0);
     }
     // Deadline reached during a large local search must return a complete permutation.

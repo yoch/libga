@@ -1,0 +1,95 @@
+{
+  "machine": "arm64",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+  "v2": [
+    {
+      "operation": "evaluate-300",
+      "repetitions": 1000000,
+      "seconds": 0.12887,
+      "per_second": 7759760.0,
+      "allocations": 0
+    },
+    {
+      "operation": "two-opt-delta",
+      "repetitions": 3000000,
+      "seconds": 0.00624192,
+      "per_second": 480622000.0,
+      "allocations": 0
+    },
+    {
+      "operation": "ox-300",
+      "repetitions": 30000,
+      "seconds": 0.0295782,
+      "per_second": 1014260.0,
+      "allocations": 0
+    },
+    {
+      "operation": "eax-300-with-repair",
+      "repetitions": 1000,
+      "seconds": 0.155513,
+      "per_second": 6430.31,
+      "allocations": 0
+    },
+    {
+      "operation": "local-search-300",
+      "repetitions": 100,
+      "seconds": 0.154085,
+      "per_second": 648.994,
+      "allocations": 0
+    }
+  ],
+  "v3": [
+    {
+      "operation": "evaluate-300",
+      "repetitions": 1000000,
+      "seconds": 0.127994,
+      "per_second": 7812870.0,
+      "allocations": 0
+    },
+    {
+      "operation": "two-opt-delta",
+      "repetitions": 3000000,
+      "seconds": 0.00522775,
+      "per_second": 573861000.0,
+      "allocations": 0
+    },
+    {
+      "operation": "ox-300",
+      "repetitions": 30000,
+      "seconds": 0.0197088,
+      "per_second": 1522160.0,
+      "allocations": 0
+    },
+    {
+      "operation": "eax-300-with-repair",
+      "repetitions": 1000,
+      "seconds": 0.0137044,
+      "per_second": 72969.2,
+      "allocations": 0
+    },
+    {
+      "operation": "local-search-300",
+      "repetitions": 100,
+      "seconds": 0.0871157,
+      "per_second": 1147.9,
+      "allocations": 0
+    }
+  ],
+  "assignment_v2": {
+    "work": 500000,
+    "seed": 291,
+    "score": 217.0,
+    "min_seconds": 0.2439623750105966,
+    "median_seconds": 0.24524716701125726,
+    "runs": 5
+  },
+  "assignment_v3": {
+    "work": 500000,
+    "seed": 291,
+    "score": 217.0,
+    "min_seconds": 0.06342312501510605,
+    "median_seconds": 0.06561933399643749,
+    "runs": 5
+  }
+}

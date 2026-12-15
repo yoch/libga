@@ -1,0 +1,42 @@
+{
+  "pairs": 24,
+  "instances": 8,
+  "seeds_per_instance": 3,
+  "mean_gain_percent": 0.04954982511488395,
+  "bootstrap95": [
+    0.008876827639354065,
+    0.09796774867465025
+  ],
+  "wins": 9,
+  "ties": 15,
+  "losses": 0,
+  "zero_variance_instances_v2": 3,
+  "zero_variance_instances_v3": 8,
+  "max_wall_v3": 4.806163166998886,
+  "over_five": 0,
+  "zero_hot_allocations": true,
+  "per_instance": {
+    "final-0-uniform-200": 0.14202924222966504,
+    "final-1-uniform-300": 0.07878847217532477,
+    "final-2-clustered-200": 0.0,
+    "final-3-clustered-300": 0.005651525981905288,
+    "final-4-annulus-150": 0.0,
+    "final-5-annulus-300": 0.02531896116846714,
+    "final-6-grid-250": 0.14461039936370934,
+    "final-7-line-300": 0.0
+  },
+  "tsplib_025s": {
+    "v2_exact": 29,
+    "v3_exact": 60,
+    "total": 60,
+    "v2_mean_gap": 0.11551842765064269,
+    "v3_mean_gap": 0.0
+  },
+  "tsplib_100s": {
+    "v2_exact": 50,
+    "v3_exact": 60,
+    "total": 60,
+    "v2_mean_gap": 0.04070435513625403,
+    "v3_mean_gap": 0.0
+  }
+}

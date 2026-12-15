@@ -1,0 +1,26 @@
+{
+  "signature": {
+    "binaries": {
+      "v2": "5d3d9aa2a2174963983a1e1d813c171c92a1545682dc9125cd73eb65d63a91bc",
+      "v3": "250dc945cfa167f5d63dc28a03465c0057f85ca301a19a07d1ec36f21a5fc351"
+    },
+    "inputs": {
+      "final-0-uniform-200": "d0136bd49bbd15b94835dac0d54f8c71727f8813b53608c57b746fc156c9a69b",
+      "final-1-uniform-300": "0e5d99b2583b8806c6cfc02b070ef85604f7cc0f40cf4135e65b32c133b07e08",
+      "final-2-clustered-200": "b34068616f7886c24fe4f3f3ca2566d209c7dba4d3f70c24e0311d42d44f9029",
+      "final-3-clustered-300": "6d92c27391bf343cf46c90cfa4a109f00b8ecf952372fde259990e9c85d5cb78",
+      "final-4-annulus-150": "f105106bd07b8f2f62af39216fc7fb9ad727d2643970ba2ca643c11e86acfc9e",
+      "final-5-annulus-300": "ac908ca33c88cee7cf94c45596018b8c379665697f32c1cd7e328ca2e810f860",
+      "final-6-grid-250": "f3a09ca28d41a0121e77601e8f9af395a11fa1d8bdeca83423148f0065b86120",
+      "final-7-line-300": "cbbb7c46e35531f910aa0cf4832db50d7e9c5446a1aa6e44f19a8b25b1d9c12c"
+    },
+    "seconds": 4.8,
+    "seed_base": 1801,
+    "seeds": 3,
+    "part": 1,
+    "parts": 2
+  },
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "cpu_affinity": null
+}

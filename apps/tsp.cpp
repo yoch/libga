@@ -22,7 +22,7 @@ int main(int argc,char** argv) {
     std::ios::sync_with_stdio(false);std::cin.tie(nullptr);
     try {
         double seconds=4.8;std::uint64_t seed=1,work=0;bool fixed=false,integer=false;[[maybe_unused]] bool json=false;
-        std::string mode="ga";ga::Config config;config.renewal=false;config.tournament=4;problems::TspConfig tsp_config;
+        std::string mode="ga";ga::Config config;config.population=56;config.crowding=true;config.diversity=false;config.renewal=true;config.stagnation=450;config.tournament=2;problems::TspConfig tsp_config;
 #ifndef GA_CODINGAME
         for(int i=1;i<argc;++i) {
             std::string key=argv[i];auto value=[&]() {if(++i==argc) throw std::invalid_argument("missing option value");return std::string(argv[i]);};
@@ -39,8 +39,15 @@ int main(int argc,char** argv) {
             else if(key=="--no-diversity") config.diversity=false;
             else if(key=="--no-renewal") config.renewal=false;
             else if(key=="--renewal") config.renewal=true;
-            else if(key=="--diversity") config.diversity=true;
+            else if(key=="--diversity") { config.diversity=true; config.crowding=false; }
+            else if(key=="--crowding") { config.crowding=true; config.diversity=false; }
+            else if(key=="--no-crowding") config.crowding=false;
             else if(key=="--three-opt") tsp_config.three_opt=std::stoi(value());
+            else if(key=="--lk-depth") tsp_config.lk_depth=std::stoi(value());
+            else if(key=="--no-nonseq") tsp_config.nonseq_four_opt=false;
+            else if(key=="--no-inc-dlb") tsp_config.incremental_dlb=false;
+            else if(key=="--no-alpha") tsp_config.alpha_candidates=false;
+            else if(key=="--alpha") tsp_config.alpha_candidates=true;
             else if(key=="--no-relocation") tsp_config.relocation=false;
             else if(key=="--integer") integer=true;
             else if(key=="--json") json=true;
@@ -49,7 +56,7 @@ int main(int argc,char** argv) {
 #else
         (void)argc;(void)argv;
 #endif
-        if(config.tournament<1 || config.tournament>10000 || tsp_config.three_opt<0 || tsp_config.three_opt>300 || !std::isfinite(seconds) || seconds<0 || seconds>3600 || config.population<2 || config.population>10000 ||
+        if(config.tournament<1 || config.tournament>10000 || tsp_config.three_opt<0 || tsp_config.three_opt>300 || tsp_config.lk_depth<0 || tsp_config.lk_depth>5 || !std::isfinite(seconds) || seconds<0 || seconds>3600 || config.population<2 || config.population>10000 ||
            !std::isfinite(tsp_config.mutation) || tsp_config.mutation<0 || tsp_config.mutation>1) throw std::invalid_argument("invalid configuration");
         int n;if(!(std::cin>>n) || n<1 || n>300) throw std::invalid_argument("expected 1..300 cities");
         std::vector<problems::Point> points(n);
@@ -99,6 +106,7 @@ int main(int argc,char** argv) {
                 <<",\"renewals\":"<<stats.renewals<<",\"improvements\":"<<stats.improvements
                 <<",\"opt_attempts\":"<<problem.stats.opt_attempts<<",\"opt_moves\":"<<problem.stats.opt_moves
                 <<",\"three_attempts\":"<<problem.stats.three_attempts<<",\"three_moves\":"<<problem.stats.three_moves
+                <<",\"lk_moves\":"<<problem.stats.lk_moves<<",\"nonseq_moves\":"<<problem.stats.nonseq_moves
                 <<",\"eax_cycles\":"<<problem.stats.eax_cycles<<",\"repairs\":"<<problem.stats.repairs
                 <<",\"repair_aborts\":"<<problem.stats.repair_aborts<<",\"allocations_total\":"<<allocation_count
                 <<",\"loop_allocations\":"<<loop_allocations<<"}\n";
