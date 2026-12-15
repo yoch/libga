@@ -42,7 +42,7 @@ standalone = json.loads((ROOT / 'standalone.json').read_text())
 san = (ROOT / 'sanitizers.txt').read_text()
 assert '100% tests passed' in san
 
-def summarize_tsplib(path):
+def summarize_tsplib(path, expected_seconds):
     trows = [json.loads(x) for x in path.read_text().splitlines()]
     assert len(trows) == 120
     insts = []
@@ -55,6 +55,9 @@ def summarize_tsplib(path):
     for name, n, opt in insts:
         r2 = [r for r in trows if r['instance'] == name and r['variant'] == 'v2']
         r3 = [r for r in trows if r['instance'] == name and r['variant'] == 'v3']
+        assert len(r2) == 5 and len(r3) == 5
+        assert len({r['seed'] for r in r2}) == 5 and len({r['seed'] for r in r3}) == 5
+        assert all(abs(r['seconds'] - expected_seconds) < 1e-9 and r['loop_allocations'] == 0 and r['length'] >= opt for r in r2 + r3)
         per.append(dict(
             instance=name, n=n, optimum=opt,
             v2_mean=statistics.mean(r['length'] for r in r2),
@@ -74,8 +77,8 @@ def summarize_tsplib(path):
         total_runs=sum(x['runs'] for x in per),
     )
 
-tsp_025 = summarize_tsplib(ROOT / 'results/tsplib-0.25s.jsonl')
-tsp_100 = summarize_tsplib(ROOT / 'results/tsplib-1.0s.jsonl')
+tsp_025 = summarize_tsplib(ROOT / 'results/tsplib-0.25s.jsonl', 0.25)
+tsp_100 = summarize_tsplib(ROOT / 'results/tsplib-1.0s.jsonl', 1.0)
 
 summary = dict(
     pairs=24, instances=8, seeds_per_instance=3,
@@ -103,6 +106,7 @@ a3 = ops['assignment_v3']
 text = [
     '# Optimisation V3 : moteur génétique, candidats Held-Karp, Lin-Kernighan et crowding', '',
     'La référence est la V2 (commit `d23b902` de `libga`, issu du commit `da2e4d2` de `yoch/archives-simulations-optimisation`).', '',
+    'Retour de l’utilisateur sur CodinGame (27 tests) : **203 006 pour la V2 → 201 404 pour la V3** (soit **1 602 points gagnés**, **98,6 %** de l’écart au meilleur score connu **201 382**, ne laissant plus que **22 points / 0,0109 %** d’écart ; provenance : `benchmarks/v3/codingame-feedback.json`). Ces scores en ligne sont rapportés par l’utilisateur ; les mesures indépendantes ci-dessous sont locales.', '',
     f'Sur le corpus final apparié (8 instances de 150 à 300 villes, 3 graines, 4,8 s par essai), la V3 produit des circuits **{statistics.mean(gains):.3f} % plus courts en moyenne** que la V2 sur 24 paires : **{wins} gains, {ties} égalités et {losses} régressions** (intervalle bootstrap hiérarchique descriptif à 95 % : **[{ci[0]:.3f} ; {ci[1]:.3f}] %**). La V3 atteint la **même longueur exacte sur les 3 graines pour {zero_var_v3}/8 instances** (contre {zero_var_v2}/8 pour la V2). Le temps extérieur maximal de la V3 est **{summary["max_wall_v3"]:.4f} s** (0 dépassement de 5 s), avec **zéro allocation dans la boucle chaude** sur les 48 essais.', '',
     f'Sur **12 instances officielles TSPLIB** (`EUC_2D`, 150 à 299 villes, 5 graines = 60 essais indépendants) :', '',
     f'- À **0,25 s** : V3 atteint l’optimum exact publié sur **{tsp_025["v3_exact_total"]}/{tsp_025["total_runs"]} essais (écart moyen {tsp_025["v3_mean_gap"]:.4f} %)**, contre **{tsp_025["v2_exact_total"]}/{tsp_025["total_runs"]} (écart moyen {tsp_025["v2_mean_gap"]:.4f} %)** pour la V2.',
@@ -111,19 +115,19 @@ text = [
     '### Moteur générique (`include/ga/core.hpp`)', '',
     '- **SplitMix64 sans division** : tirage borné sans biais par méthode de Lemire (`__uint128_t` quand disponible, repli portable sinon).',
     '- **Suppression du double `evaluate()`** dans `polish()` pour les problèmes sans hook `improve()` (problèmes purement génétiques tels que `Assignment` et `RealProblem`).',
-    '- **Distances et diversité optimisées** : calcul unique des distances lors du contrôle de doublons (cache `child_dist_`), rang de diversité en O(P) au lieu de `std::find` O(P²), boucle triangulaire d’initialisation, et hook facultatif `prepare_distance()` / `distance_prepared()` détecté à la compilation.',
-    '- **Horloge monotone allégée** : vérification de `steady_clock::now()` tous les 1024 ticks au lieu de 64 (précision de l’ordre de quelques microsecondes, ~16× moins d’appels système).',
-    '- **Crowding déterministe (`config.crowding`)** : appariement mélangé façon Nagata–Kobayashi où l’enfant remplace son parent `a` s’il l’améliore, préservant naturellement la diversité des lignées sans matrice O(P²).',
-    '- **Correction du renouvellement (`renewal`)** : les `count_/4` pires emplacements distincts sont renouvelés sans s’écraser mutuellement, tout en protégeant toujours le meilleur membre.', '',
+    '- **Égalité rapide et diversité optimisée** : hook facultatif stateless `same(a, b)` détecté à la compilation (`O(1)` moyen pour les tours TSP normalisés), calcul unique des distances dans `insert()`, rang de diversité en O(P), bornes `infinity` sans plafond à 2, et aucune allocation de matrice `distances_` lorsque `!diversity || crowding`.',
+    '- **Horloge monotone allégée** : vérification de `steady_clock::now()` tous les 1024 ticks au lieu de 64 (et validation stricte du paramètre `seconds`).',
+    '- **Crowding déterministe (`config.crowding`)** : appariement mélangé façon Nagata–Kobayashi où l’enfant remplace son parent `a` s’il l’améliore, préservant naturellement la diversité des lignées.',
+    '- **Correction du renouvellement (`renewal`) et de la reprise d’initialisation** : les `count_/4` pires emplacements distincts sont renouvelés sans s’écraser mutuellement, et `initialize()` reprend proprement si un premier appel a été interrompu.', '',
     '### Solveur TSP (`include/problems/tsp.hpp`)', '',
-    '- **Candidats α-nearness de Held-Karp (Helsgaun)** : ascension de sous-gradient sur 1-tree sparse puis calcul exact de α(i, j) par BFS sur le MST. Les arêtes critiques (notamment inter-clusters) sont garanties présentes dans `near_` (trié par distance croissante pour le pruning) et dans `alpha_near_` (top 8 triés par α croissant).',
-    '- **2-opt, Or-opt(1..3) et 3-opt accélérés** : listes `{city, dist}` résidentes en L1, arrêt anticipé exact (`break`) sur distance triée, inversion du segment le plus court (`flip_arc`), `TourAdj` en L1 pour 3-opt/LK, et don’t-look bits locaux + incrémentaux après EAX/kick (`incremental_dlb`).',
-    '- **Lin-Kernighan séquentiel (4-opt et 5-opt) + 4-opt non-séquentiel** : noyau général `try_apply_kopt` O(k) vérifiant la connexité hamiltonienne avant toute écriture, exploration séquentielle à gain strict sur `alpha_near_` (budget borné par sommet), complétée par un double-bridge améliorant non-séquentiel (`nonseq_four_opt`).',
-    '- **EAX amélioré et réparation O(n·k)** : fusion par plus petite composante sur voisins proches avec relabeling small-to-large (~12× plus rapide), décomposition complète des cycles AB, tournoi de delta sur 2 cycles (EAX-1AB) + EAX-Rand, et repli automatique par kick si un seul cycle AB trivial existe.',
-    '- **Perturbation double-bridge corrigée** : tirage stars-and-bars O(1) véritablement uniforme sur le cercle, combiné à des kicks localisés et à une marche aléatoire sur `alpha_near_`.',
-    '- **Profil TSP V3 par défaut** : `population = 56`, `crowding = true`, `renewal = true`, `stagnation = 450`, `neighbours = 24`, `three_opt = 20`, `lk_depth = 5`, `nonseq_four_opt = true`, `alpha_candidates = true`, `mutation = 0.30`.', '',
+    '- **Candidats α-nearness de Held-Karp (Helsgaun)** : ascension de sous-gradient exacte sur 1-tree puis calcul exact de α(i, j) par BFS sur le MST (comparateur strictement faible après seuillage du bruit numérique).',
+    '- **2-opt et Or-opt(1..3) accélérés** : listes `{city, dist}` en L1, arrêt anticipé exact (`break`) sur distance triée, inversion du segment le plus court (`flip_arc`), bitmask `dont_` unique, et don’t-look bits incrémentaux après EAX/kick (`incremental_dlb`, avec passes complètes périodiques et remise à zéro à chaque run).',
+    '- **Lin-Kernighan séquentiel unifié (`sequential_kopt`, profondeur 4 par défaut) + 4-opt non-séquentiel** : noyau général `try_apply_kopt` O(k) vérifiant la connexité hamiltonienne avant toute écriture, filtrage des arêtes déjà présentes dans le tour à chaque étape, `TourAdj` résident en L1, et double-bridge améliorant non-séquentiel (`nonseq_four_opt`).',
+    '- **EAX amélioré et réparation O(n·k)** : fusion par plus petite composante sur voisins proches avec relabeling small-to-large (~10× plus rapide), décomposition complète des cycles AB, tournoi de delta sur 2 cycles (EAX-1AB) + EAX-Rand.',
+    '- **Perturbation double-bridge uniforme** : tirage stars-and-bars exact (algorithme de Floyd, O(1)) combiné à des kicks localisés.',
+    '- **Profil TSP V3 par défaut** : `population = 56`, `crowding = true`, `renewal = true`, `stagnation = 450`, `neighbours = 24`, `relocation = true`, `three_opt = 0` (couvert par la passe unifiée LK), `lk_depth = 4`, `nonseq_four_opt = true`, `alpha_candidates = true`, `mutation = 0.30`.', '',
     '## Performances bas niveau et moteur pur', '',
-    f'Compilateur : `{ops["compiler"]}` sur `{ops["platform"]}`.', '',
+    f'Compilateur : `{ops["compiler"]}` sur `{ops["platform"]}`. Les deux versions (V2 et V3) sont compilées avec le même `benchmarks/operations.cpp` corrigé (tours aléatoires fixes identiques, indépendants de `initialize()`).', '',
     '| Opération | V2 | V3 | Accélération | Allocations boucle |',
     '|---|---:|---:|---:|---:|',
 ]
@@ -137,7 +141,7 @@ text.append(f'| `assignment` pb2 (500k work, médiane / 5) | {a2["median_seconds
 
 text += [
     '',
-    'Note : `local-search-300` en V3 inclut 2-opt, Or-opt(1..3), 3-opt (largeur 20), LK 4-opt/5-opt et 4-opt non-séquentiel (contre 2-opt, Or-opt 1 et 3-opt largeur 8 en V2), tout en restant plus rapide.', '',
+    'Note : `local-search-300` en V3 inclut 2-opt, Or-opt(1..3), LK séquentiel 3/4-opt et 4-opt non-séquentiel (contre 2-opt, Or-opt 1 et 3-opt largeur 8 en V2), sur exactement le même tour aléatoire de 300 villes.', '',
     '## Mesures finales appariées V2 vs V3 (4,8 s)', '',
     'Corpus gelé `benchmarks/v2/data/final-*`, graines 1801, 1802 et 1803 (48 essais indépendants).', '',
     '| Instance | V2 moyenne | V3 moyenne | Écart-type V3 | Gain moyen apparié (%) |',

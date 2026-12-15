@@ -1,0 +1,12 @@
+{
+  "source": "Retour utilisateur",
+  "date": "2026-12-15",
+  "v1_score": 203182,
+  "v2_score": 203006,
+  "v3_score": 201404,
+  "best_known_score": 201382,
+  "reported_submission_count": 27,
+  "optimality_proven": false,
+  "independently_verified": false,
+  "note": "Score V3 mesuré avant le refactoring/durcissement de la PR de code review."
+}

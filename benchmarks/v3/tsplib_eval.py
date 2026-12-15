@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Evaluate V2 vs V3 on 12 official TSPLIB EUC_2D instances (150..299 cities) with published optima."""
-import argparse, gzip, hashlib, json, math, random, subprocess, time
+import argparse, gzip, hashlib, json, math, platform, random, subprocess, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -23,14 +23,17 @@ INSTANCES = [
     ('pr299', 48191, DATA_V3 / 'pr299.tsp.gz'),
 ]
 
-def load_tsplib(gz_path):
+def load_tsplib(gz_path, expected_sha=None):
     raw_gz = gz_path.read_bytes()
+    sha = hashlib.sha256(raw_gz).hexdigest()
+    if expected_sha is not None:
+        assert sha == expected_sha, f'SHA mismatch for {gz_path}'
     text = gzip.decompress(raw_gz).decode()
     assert 'EUC_2D' in text
     rows = text.split('NODE_COORD_SECTION')[1].split('EOF')[0].strip().splitlines()
     points = [tuple(map(float, line.split()[1:3])) for line in rows if line.strip()]
-    inp = f'{len(points)}\n' + ''.join(f'{x:.12g} {y:.12g}\n' for x, y in points)
-    return points, inp, hashlib.sha256(raw_gz).hexdigest()
+    inp = f'{len(points)}\n' + ''.join(f'{x:.17g} {y:.17g}\n' for x, y in points)
+    return points, inp, sha
 
 def main():
     p = argparse.ArgumentParser()
@@ -43,22 +46,28 @@ def main():
     args = p.parse_args()
 
     binaries = {'v2': args.baseline.resolve(), 'v3': args.candidate.resolve()}
+    manifest_path = ROOT / 'tsplib-manifest.json'
+    expected = {r['name']: r['gz_sha256'] for r in json.loads(manifest_path.read_text())} if manifest_path.exists() else {}
     loaded = []
-    manifest = []
     for name, opt, gz in INSTANCES:
-        pts, inp, sha = load_tsplib(gz)
-        loaded.append((name, opt, pts, inp))
-        manifest.append(dict(name=name, n=len(pts), optimum=opt, gz_sha256=sha,
-                             url=f'https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/{name}.tsp.gz'))
-    (ROOT / 'tsplib-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        pts, inp, sha = load_tsplib(gz, expected.get(name))
+        loaded.append((name, opt, pts, inp, sha))
 
     jobs = [(name, opt, pts, inp, seed, var)
-            for name, opt, pts, inp in loaded
+            for name, opt, pts, inp, _ in loaded
             for seed in range(args.seed_base, args.seed_base + args.seeds)
             for var in ('v2', 'v3')]
     random.Random(8421).shuffle(jobs)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    meta = dict(
+        binaries={v: hashlib.sha256(b.read_bytes()).hexdigest() for v, b in binaries.items()},
+        inputs={name: sha for name, _, _, _, sha in loaded},
+        seconds=args.seconds, seeds=args.seeds, seed_base=args.seed_base,
+        platform=platform.platform(), machine=platform.machine(),
+    )
+    args.output.with_suffix('.meta.json').write_text(json.dumps(meta, indent=2) + '\n')
+
     with args.output.open('w', buffering=1) as out:
         for name, opt, pts, inp, seed, var in jobs:
             cmd = [str(binaries[var]), '--integer', '--seed', str(seed), '--seconds', str(args.seconds), '--json']

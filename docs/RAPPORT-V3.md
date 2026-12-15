@@ -2,11 +2,13 @@
 
 La référence est la V2 (commit `d23b902` de `libga`, issu du commit `da2e4d2` de `yoch/archives-simulations-optimisation`).
 
-Sur le corpus final apparié (8 instances de 150 à 300 villes, 3 graines, 4,8 s par essai), la V3 produit des circuits **0.050 % plus courts en moyenne** que la V2 sur 24 paires : **9 gains, 15 égalités et 0 régressions** (intervalle bootstrap hiérarchique descriptif à 95 % : **[0.009 ; 0.098] %**). La V3 atteint la **même longueur exacte sur les 3 graines pour 8/8 instances** (contre 3/8 pour la V2). Le temps extérieur maximal de la V3 est **4.8062 s** (0 dépassement de 5 s), avec **zéro allocation dans la boucle chaude** sur les 48 essais.
+Retour de l’utilisateur sur CodinGame (27 tests) : **203 006 pour la V2 → 201 404 pour la V3** (soit **1 602 points gagnés**, **98,6 %** de l’écart au meilleur score connu **201 382**, ne laissant plus que **22 points / 0,0109 %** d’écart ; provenance : `benchmarks/v3/codingame-feedback.json`). Ces scores en ligne sont rapportés par l’utilisateur ; les mesures indépendantes ci-dessous sont locales.
+
+Sur le corpus final apparié (8 instances de 150 à 300 villes, 3 graines, 4,8 s par essai), la V3 produit des circuits **0.050 % plus courts en moyenne** que la V2 sur 24 paires : **9 gains, 15 égalités et 0 régressions** (intervalle bootstrap hiérarchique descriptif à 95 % : **[0.009 ; 0.098] %**). La V3 atteint la **même longueur exacte sur les 3 graines pour 8/8 instances** (contre 3/8 pour la V2). Le temps extérieur maximal de la V3 est **4.8095 s** (0 dépassement de 5 s), avec **zéro allocation dans la boucle chaude** sur les 48 essais.
 
 Sur **12 instances officielles TSPLIB** (`EUC_2D`, 150 à 299 villes, 5 graines = 60 essais indépendants) :
 
-- À **0,25 s** : V3 atteint l’optimum exact publié sur **60/60 essais (écart moyen 0.0000 %)**, contre **29/60 (écart moyen 0.1155 %)** pour la V2.
+- À **0,25 s** : V3 atteint l’optimum exact publié sur **60/60 essais (écart moyen 0.0000 %)**, contre **29/60 (écart moyen 0.1106 %)** pour la V2.
 - À **1,0 s** : V3 atteint l’optimum exact publié sur **60/60 essais (écart moyen 0.0000 %)**, contre **50/60 (écart moyen 0.0407 %)** pour la V2.
 
 ## Changements retenus
@@ -15,34 +17,34 @@ Sur **12 instances officielles TSPLIB** (`EUC_2D`, 150 à 299 villes, 5 graines 
 
 - **SplitMix64 sans division** : tirage borné sans biais par méthode de Lemire (`__uint128_t` quand disponible, repli portable sinon).
 - **Suppression du double `evaluate()`** dans `polish()` pour les problèmes sans hook `improve()` (problèmes purement génétiques tels que `Assignment` et `RealProblem`).
-- **Distances et diversité optimisées** : calcul unique des distances lors du contrôle de doublons (cache `child_dist_`), rang de diversité en O(P) au lieu de `std::find` O(P²), boucle triangulaire d’initialisation, et hook facultatif `prepare_distance()` / `distance_prepared()` détecté à la compilation.
-- **Horloge monotone allégée** : vérification de `steady_clock::now()` tous les 1024 ticks au lieu de 64 (précision de l’ordre de quelques microsecondes, ~16× moins d’appels système).
-- **Crowding déterministe (`config.crowding`)** : appariement mélangé façon Nagata–Kobayashi où l’enfant remplace son parent `a` s’il l’améliore, préservant naturellement la diversité des lignées sans matrice O(P²).
-- **Correction du renouvellement (`renewal`)** : les `count_/4` pires emplacements distincts sont renouvelés sans s’écraser mutuellement, tout en protégeant toujours le meilleur membre.
+- **Égalité rapide et diversité optimisée** : hook facultatif stateless `same(a, b)` détecté à la compilation (`O(1)` moyen pour les tours TSP normalisés), calcul unique des distances dans `insert()`, rang de diversité en O(P), bornes `infinity` sans plafond à 2, et aucune allocation de matrice `distances_` lorsque `!diversity || crowding`.
+- **Horloge monotone allégée** : vérification de `steady_clock::now()` tous les 1024 ticks au lieu de 64 (et validation stricte du paramètre `seconds`).
+- **Crowding déterministe (`config.crowding`)** : appariement mélangé façon Nagata–Kobayashi où l’enfant remplace son parent `a` s’il l’améliore, préservant naturellement la diversité des lignées.
+- **Correction du renouvellement (`renewal`) et de la reprise d’initialisation** : les `count_/4` pires emplacements distincts sont renouvelés sans s’écraser mutuellement, et `initialize()` reprend proprement si un premier appel a été interrompu.
 
 ### Solveur TSP (`include/problems/tsp.hpp`)
 
-- **Candidats α-nearness de Held-Karp (Helsgaun)** : ascension de sous-gradient sur 1-tree sparse puis calcul exact de α(i, j) par BFS sur le MST. Les arêtes critiques (notamment inter-clusters) sont garanties présentes dans `near_` (trié par distance croissante pour le pruning) et dans `alpha_near_` (top 8 triés par α croissant).
-- **2-opt, Or-opt(1..3) et 3-opt accélérés** : listes `{city, dist}` résidentes en L1, arrêt anticipé exact (`break`) sur distance triée, inversion du segment le plus court (`flip_arc`), `TourAdj` en L1 pour 3-opt/LK, et don’t-look bits locaux + incrémentaux après EAX/kick (`incremental_dlb`).
-- **Lin-Kernighan séquentiel (4-opt et 5-opt) + 4-opt non-séquentiel** : noyau général `try_apply_kopt` O(k) vérifiant la connexité hamiltonienne avant toute écriture, exploration séquentielle à gain strict sur `alpha_near_` (budget borné par sommet), complétée par un double-bridge améliorant non-séquentiel (`nonseq_four_opt`).
-- **EAX amélioré et réparation O(n·k)** : fusion par plus petite composante sur voisins proches avec relabeling small-to-large (~12× plus rapide), décomposition complète des cycles AB, tournoi de delta sur 2 cycles (EAX-1AB) + EAX-Rand, et repli automatique par kick si un seul cycle AB trivial existe.
-- **Perturbation double-bridge corrigée** : tirage stars-and-bars O(1) véritablement uniforme sur le cercle, combiné à des kicks localisés et à une marche aléatoire sur `alpha_near_`.
-- **Profil TSP V3 par défaut** : `population = 56`, `crowding = true`, `renewal = true`, `stagnation = 450`, `neighbours = 24`, `three_opt = 20`, `lk_depth = 5`, `nonseq_four_opt = true`, `alpha_candidates = true`, `mutation = 0.30`.
+- **Candidats α-nearness de Held-Karp (Helsgaun)** : ascension de sous-gradient exacte sur 1-tree puis calcul exact de α(i, j) par BFS sur le MST (comparateur strictement faible après seuillage du bruit numérique).
+- **2-opt et Or-opt(1..3) accélérés** : listes `{city, dist}` en L1, arrêt anticipé exact (`break`) sur distance triée, inversion du segment le plus court (`flip_arc`), bitmask `dont_` unique, et don’t-look bits incrémentaux après EAX/kick (`incremental_dlb`, avec passes complètes périodiques et remise à zéro à chaque run).
+- **Lin-Kernighan séquentiel unifié (`sequential_kopt`, profondeur 4 par défaut) + 4-opt non-séquentiel** : noyau général `try_apply_kopt` O(k) vérifiant la connexité hamiltonienne avant toute écriture, filtrage des arêtes déjà présentes dans le tour à chaque étape, `TourAdj` résident en L1, et double-bridge améliorant non-séquentiel (`nonseq_four_opt`).
+- **EAX amélioré et réparation O(n·k)** : fusion par plus petite composante sur voisins proches avec relabeling small-to-large (~10× plus rapide), décomposition complète des cycles AB, tournoi de delta sur 2 cycles (EAX-1AB) + EAX-Rand.
+- **Perturbation double-bridge uniforme** : tirage stars-and-bars exact (algorithme de Floyd, O(1)) combiné à des kicks localisés.
+- **Profil TSP V3 par défaut** : `population = 56`, `crowding = true`, `renewal = true`, `stagnation = 450`, `neighbours = 24`, `relocation = true`, `three_opt = 0` (couvert par la passe unifiée LK), `lk_depth = 4`, `nonseq_four_opt = true`, `alpha_candidates = true`, `mutation = 0.30`.
 
 ## Performances bas niveau et moteur pur
 
-Compilateur : `Apple clang version 21.0.0 (clang-2100.4.1.1)` sur `macOS-27.2.1-arm64-arm-64bit-Mach-O`.
+Compilateur : `Apple clang version 21.0.0 (clang-2100.4.1.1)` sur `macOS-27.2.1-arm64-arm-64bit-Mach-O`. Les deux versions (V2 et V3) sont compilées avec le même `benchmarks/operations.cpp` corrigé (tours aléatoires fixes identiques, indépendants de `initialize()`).
 
 | Opération | V2 | V3 | Accélération | Allocations boucle |
 |---|---:|---:|---:|---:|
-| `evaluate-300` | 7,759,760 ops/s | 7,812,870 ops/s | **1.01×** | 0 |
-| `two-opt-delta` | 480,622,000 ops/s | 573,861,000 ops/s | **1.19×** | 0 |
-| `ox-300` | 1,014,260 ops/s | 1,522,160 ops/s | **1.50×** | 0 |
-| `eax-300-with-repair` | 6,430 ops/s | 72,969 ops/s | **11.35×** | 0 |
-| `local-search-300` | 649 ops/s | 1,148 ops/s | **1.77×** | 0 |
-| `assignment` pb2 (500k work, médiane / 5) | 0.2452 s | 0.0656 s | **3.74×** | 0 |
+| `evaluate-300` | 7,846,960 ops/s | 7,510,660 ops/s | **0.96×** | 0 |
+| `two-opt-delta` | 309,927,000 ops/s | 585,128,000 ops/s | **1.89×** | 0 |
+| `ox-300` | 892,354 ops/s | 1,538,270 ops/s | **1.72×** | 0 |
+| `eax-300-with-repair` | 6,503 ops/s | 58,117 ops/s | **8.94×** | 0 |
+| `local-search-300` | 658 ops/s | 3,053 ops/s | **4.64×** | 0 |
+| `assignment` pb2 (500k work, médiane / 5) | 0.2424 s | 0.0630 s | **3.85×** | 0 |
 
-Note : `local-search-300` en V3 inclut 2-opt, Or-opt(1..3), 3-opt (largeur 20), LK 4-opt/5-opt et 4-opt non-séquentiel (contre 2-opt, Or-opt 1 et 3-opt largeur 8 en V2), tout en restant plus rapide.
+Note : `local-search-300` en V3 inclut 2-opt, Or-opt(1..3), LK séquentiel 3/4-opt et 4-opt non-séquentiel (contre 2-opt, Or-opt 1 et 3-opt largeur 8 en V2), sur exactement le même tour aléatoire de 300 villes.
 
 ## Mesures finales appariées V2 vs V3 (4,8 s)
 
@@ -74,19 +76,19 @@ Distances `EUC_2D` arrondies (`--integer`), 5 graines (4101–4105) par instance
 | kroB200 | 200 | 29437 | 0.0088 % (1/5) | **0.0000 % (5/5)** | 0.0000 % (5/5) | **0.0000 % (5/5)** |
 | tsp225 | 225 | 3916 | 0.0766 % (4/5) | **0.0000 % (5/5)** | 0.0000 % (5/5) | **0.0000 % (5/5)** |
 | ts225 | 225 | 126643 | 0.0000 % (5/5) | **0.0000 % (5/5)** | 0.0000 % (5/5) | **0.0000 % (5/5)** |
-| pr226 | 226 | 80369 | 0.0891 % (2/5) | **0.0000 % (5/5)** | 0.0000 % (5/5) | **0.0000 % (5/5)** |
+| pr226 | 226 | 80369 | 0.0306 % (2/5) | **0.0000 % (5/5)** | 0.0000 % (5/5) | **0.0000 % (5/5)** |
 | gil262 | 262 | 2378 | 0.2860 % (0/5) | **0.0000 % (5/5)** | 0.0336 % (3/5) | **0.0000 % (5/5)** |
 | pr264 | 264 | 49135 | 0.0000 % (5/5) | **0.0000 % (5/5)** | 0.0000 % (5/5) | **0.0000 % (5/5)** |
 | a280 | 280 | 2579 | 0.3024 % (3/5) | **0.0000 % (5/5)** | 0.2171 % (4/5) | **0.0000 % (5/5)** |
 | pr299 | 299 | 48191 | 0.0780 % (1/5) | **0.0000 % (5/5)** | 0.0212 % (4/5) | **0.0000 % (5/5)** |
-| **Total / moyenne** | 150–299 | — | 0.1155 % (29/60) | **0.0000 % (60/60)** | 0.0407 % (50/60) | **0.0000 % (60/60)** |
+| **Total / moyenne** | 150–299 | — | 0.1106 % (29/60) | **0.0000 % (60/60)** | 0.0407 % (50/60) | **0.0000 % (60/60)** |
 
 ## Validation et fichiers
 
 - Tests C++ (`tests/test.cpp`) : propriétés EAX/OX/réparations, 3-opt (4 types), LK 4-opt/5-opt, 4-opt non-séquentiel, `prepare_distance`, moteur avec diversité et crowding, optimums exacts sur petites tailles, cas dégénérés, interruptions et affectation.
 - AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`) : `benchmarks/v3/sanitizers.txt` (100 % passés).
-- Reproductibilité stricte sur 10 processus neufs (`--seed 611 --work 10000000` sur `final-uniform-300.txt`) : même parcours et mêmes compteurs non temporels, longueur **13139.953** (contre 13454.354 en V2), SHA-256 `00f6e866817d104cb4f8127a82b424c70d2d1bc3f70b3749a4b65d6b520d9165`, 0 allocation dans la boucle.
-- Export autonome CodinGame : [travelling_salesman_v3.cpp](../codingame/travelling_salesman_v3.cpp) (**70,018 octets**, sous la limite CodinGame de 100 Ko), compilé avec `-std=c++17 -O3 -Wall -Wextra -Wpedantic` sans aucun diagnostic ; vérifié sur 300 villes (`benchmarks/v3/standalone.json`, longueur 130239.822 en 4.8032 s).
+- Reproductibilité stricte sur 10 processus neufs (`--seed 611 --work 10000000` sur `final-uniform-300.txt`) : même parcours et mêmes compteurs non temporels, longueur **13144.489** (contre 13454.354 en V2), SHA-256 `ac2a7054f381ee575d2289ebe1b6a8bf566995fd759ed845317a4ef66c6746bf`, 0 allocation dans la boucle.
+- Export autonome CodinGame : [travelling_salesman_v3.cpp](../codingame/travelling_salesman_v3.cpp) (**76,972 octets**, sous la limite CodinGame de 100 Ko), compilé avec `-std=c++17 -O3 -Wall -Wextra -Wpedantic` sans aucun diagnostic ; vérifié sur 300 villes (`benchmarks/v3/standalone.json`, longueur 130239.822 en 4.8033 s).
 - Versions précédentes conservées : [travelling_salesman_v2.cpp](../codingame/travelling_salesman_v2.cpp) et [travelling_salesman_v1.cpp](../codingame/versions/travelling_salesman_v1.cpp).
 
 ## Reproduire

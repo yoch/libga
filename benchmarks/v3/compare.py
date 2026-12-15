@@ -19,7 +19,7 @@ def main():
     args = p.parse_args()
     assert 0 <= args.part < args.parts and args.seeds > 0
     binaries = {'v2': args.baseline.resolve(), 'v3': args.candidate.resolve()}
-    instances = [r for r in json.loads((V2_DIR/'manifest.json').read_text()) if r['split'] == args.split]
+    instances = [r for r in json.loads((V2_DIR / 'manifest.json').read_text()) if r['split'] == args.split]
     jobs = [(r, seed, v) for i, r in enumerate(instances)
             for seed in range(args.seed_base, args.seed_base + args.seeds)
             if (i * args.seeds + seed - args.seed_base) % args.parts == args.part
@@ -36,27 +36,31 @@ def main():
         assert not args.output.exists()
         meta.write_text(json.dumps(dict(signature=signature, platform=platform.platform(),
                                         machine=platform.machine(),
-                                        cpu_affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None), indent=2)+'\n')
+                                        cpu_affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None), indent=2) + '\n')
     done = {(r['instance'], r['seed'], r['variant']) for r in map(json.loads, args.output.read_text().splitlines())} if args.output.exists() else set()
     with args.output.open('a', buffering=1) as out:
         for instance, seed, variant in jobs:
             name = instance['name']
             if (name, seed, variant) in done: continue
-            raw = (V2_DIR/'data'/instance['file']).read_bytes()
+            raw = (V2_DIR / 'data' / instance['file']).read_bytes()
             assert hashlib.sha256(raw).hexdigest() == instance['sha256']
-            points = [tuple(map(float, r.split())) for r in raw.decode().splitlines()[1:]]
+            lines = [r for r in raw.decode().splitlines() if r.strip()]
+            points = [tuple(map(float, r.split())) for r in lines[1:]]
+            integer = bool(instance.get('integer', False))
             command = [str(binaries[variant]), '--seed', str(seed), '--seconds', str(args.seconds), '--json']
+            if integer: command.append('--integer')
             start = time.perf_counter()
-            result = subprocess.run(command, input=raw, capture_output=True, timeout=args.seconds+3, check=True)
-            wall = time.perf_counter()-start
+            result = subprocess.run(command, input=raw, capture_output=True, timeout=args.seconds + 3, check=True)
+            wall = time.perf_counter() - start
             route = list(map(int, result.stdout.split()))
-            assert len(route) == len(points)+1 and route[0] == route[-1] == 0
+            assert len(route) == len(points) + 1 and route[0] == route[-1] == 0
             assert sorted(route[:-1]) == list(range(len(points)))
-            length = sum(math.dist(points[i], points[j]) for i, j in zip(route, route[1:]))
+            length = sum((math.floor(math.dist(points[i], points[j]) + 0.5) if integer else math.dist(points[i], points[j]))
+                         for i, j in zip(route, route[1:]))
             stats = json.loads(result.stderr)
-            assert abs(length-stats['length']) <= 1e-7*max(1, length) and stats['loop_allocations'] == 0
+            assert abs(length - stats['length']) <= 1e-7 * max(1, length) and stats['loop_allocations'] == 0
             row = dict(instance=name, seed=seed, variant=variant, wall=wall, tour=route, **stats)
-            out.write(json.dumps(row)+'\n')
+            out.write(json.dumps(row) + '\n')
             print(f'{name}: {variant}, seed {seed}, length {length:.6f}, {wall:.4f}s', flush=True)
 
 if __name__ == '__main__': main()

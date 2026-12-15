@@ -1,0 +1,25 @@
+{
+  "binaries": {
+    "v2": "5d3d9aa2a2174963983a1e1d813c171c92a1545682dc9125cd73eb65d63a91bc",
+    "v3": "b0b53e3db858a61545f707c3e8eab99ac9ccb5c4f1d7d405c8d0aa57f5ed92d1"
+  },
+  "inputs": {
+    "ch150": "30bba012d1b16715c24f9e383bced81143871e2caf7f2b49a09da4ee844762cf",
+    "rat195": "905bd3e614fa6a50d81eda23edf2d6bb4fa3b6ce1c8bcc2fbb13123e62674e22",
+    "d198": "0b8fe46f2760d70e500c034aba2d1b984dab6b10b6520ea148a29961be871ebd",
+    "kroA200": "41444a31791178c5658e2bdacd7615be6f8a82da16026222b30af4991de92df0",
+    "kroB200": "de6cab0d45a7058fad2a1cec86c598c475c3adb0f922dc20e8d42923209c7a70",
+    "tsp225": "67bb7df0c7dd991604214b11ca9e991c0f7776eee2d5862edacf7b6151b3f3d0",
+    "ts225": "09f774d6e5dfbb0f8474790b3dc04c191783572b14b27e79ae27b9acbdb35291",
+    "pr226": "4d313a3558f6d4710a7a7055f029c5155f54c62f316f91c99c51eb46ab6e78c3",
+    "gil262": "5e59c60ddc686fc9636b0c45b3267050445eeb1445cfcaf3648b5cd75aa2753c",
+    "pr264": "e0c630fd6e8d37db1839b9cf73ebc2b97eed72178288e04ed4d55d476f0b894f",
+    "a280": "99eea36bd6536a5c8c674534f9055cab2cf401fee6f9cebdd94e6b1eb9ebcbce",
+    "pr299": "0c86a77b9fbb6a4674c4bd5afbf317548db855d52a24468be72b44edb97a8ea3"
+  },
+  "seconds": 0.25,
+  "seeds": 5,
+  "seed_base": 4101,
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64"
+}
