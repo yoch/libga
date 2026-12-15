@@ -406,12 +406,14 @@ else if constexpr (detail::HasValidPlain<Problem>::value) return static_cast<boo
 else { (void)x; return true; }
 }
 void call_variation(ConstGenes a, Score const& fa, ConstGenes b, Score const& fb, Genes out, Budget& budget) {
-(void)fa; (void)fb;
 if constexpr (detail::HasRecombineWs<Problem>::value) {
+(void)fa; (void)fb;
 cp().recombine(a, b, out, workspace_, rng_, budget);
 } else if constexpr (detail::HasRecombinePlain<Problem>::value) {
+(void)fa; (void)fb;
 pp().recombine(a, b, out, rng_, budget);
 } else {
+(void)fa; (void)fb;
 if constexpr (detail::HasCrossWs<Problem>::value) cp().crossover(a, b, out, workspace_, rng_, budget);
 else pp().crossover(a, b, out, rng_, budget);
 if constexpr (detail::HasMutateWs<Problem>::value) cp().mutate(out, workspace_, rng_);

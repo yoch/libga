@@ -1,5 +1,5 @@
 {
-  "provenance_headers_digest": "6a47953f58c9070d27706cb4baa8e0501bbb5cf747b2dea1281e1ff434c95dd1",
+  "provenance_headers_digest": "c52c53f3640f8b1381771b589aa793b09c63482d5c3a810dc66d777fa414edec",
   "v4_tsp_sha256": "5e435f4dfbcf577cc1b8acb9e768431fbf0396b3f9c1dce726bda96a2c78b213",
   "final_48s": {
     "pairs": 24,
@@ -20,8 +20,8 @@
     "pairs": 24,
     "mean_gain_percent": 0.09667618167980609,
     "bootstrap95": [
-      0.03491845484839412,
-      0.16711741517899856
+      0.03576512972611976,
+      0.16554519428258196
     ],
     "wins": 14,
     "ties": 9,

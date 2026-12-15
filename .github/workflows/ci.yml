@@ -77,13 +77,26 @@ jobs:
         run: cmake --build build -j4
 
       - name: Run CTest (correctness, audit, multitu)
-        run: ctest --test-dir build --output-on-failure
+        env:
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+          TSAN_OPTIONS: "halt_on_error=1"
+        run: |
+          if [ "${{ matrix.sanitize }}" = "ON" ] && [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            export ASAN_OPTIONS="halt_on_error=1:detect_leaks=1"
+          elif [ "${{ matrix.sanitize }}" = "ON" ]; then
+            export ASAN_OPTIONS="halt_on_error=1"
+          fi
+          ctest --test-dir build --output-on-failure --verbose
 
       - name: CodinGame export, standalone compile, validate.py & report integrity
         if: matrix.run_validate
         run: |
           python3 tools/export_codingame.py --output build/travelling_salesman.cpp
           cmp -s build/travelling_salesman.cpp codingame/travelling_salesman.cpp
+          cmp -s codingame/travelling_salesman.cpp codingame/travelling_salesman_v4.cpp
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o build/standalone_tsp
           python3 tests/validate.py --build build --standalone build/standalone_tsp --output build/validation.json
+          python3 benchmarks/v4/report.py --check > /dev/null
+          python3 -O benchmarks/v4/report.py --check > /dev/null
+          python3 tests/test_report_integrity.py
           python3 -O tests/test_report_integrity.py

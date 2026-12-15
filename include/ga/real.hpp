@@ -3,12 +3,36 @@
 
 namespace ga::real {
 
+// Continuous box-bounds contract:
+// All operators and LShade support arbitrary finite bounds lo <= hi (including degenerate lo == hi,
+// ultra-narrow intervals, same-sign bounds near DBL_MAX, and opposite-sign [-1e308, +1e308] where hi - lo
+// or lo + hi overflows double) using overflow-safe C++17 midpoint and interpolation arithmetic.
+// Every produced coordinate is guaranteed finite and within [lo, hi].
+
+inline double safe_midpoint(double a, double b) noexcept {
+    if (a > b) std::swap(a, b);
+    const double diff = b - a;
+    if (std::isfinite(diff)) return a + 0.5 * diff;
+    return 0.5 * a + 0.5 * b;
+}
+
 inline double clamp_box(double x, double lo, double hi) noexcept {
-    if (!std::isfinite(x)) return 0.5 * (lo + hi);
+    if (hi < lo) std::swap(lo, hi);
+    if (!std::isfinite(x)) return safe_midpoint(lo, hi);
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
-// Simulated Binary Crossover (Deb & Agrawal) with exact box bound handling; zero allocation.
+inline double safe_lerp(double lo, double hi, double u) noexcept {
+    if (hi < lo) std::swap(lo, hi);
+    if (lo == hi) return lo;
+    const double t = clamp_box(u, 0.0, 1.0);
+    const double span = hi - lo;
+    if (std::isfinite(span)) return clamp_box(lo + t * span, lo, hi);
+    // Opposite-sign huge bounds where hi - lo overflows DBL_MAX: lo*(1-t) and hi*t have opposite signs -> never overflows.
+    return clamp_box(lo * (1.0 - t) + hi * t, lo, hi);
+}
+
+// Simulated Binary Crossover (Deb & Agrawal) with overflow-safe exact box bound handling; zero allocation.
 inline void sbx_crossover(View<const double> a, View<const double> b, View<double> out,
                           double lo, double hi, double eta_c, Random& rng) noexcept {
     const std::size_t n = out.size;
@@ -18,52 +42,76 @@ inline void sbx_crossover(View<const double> a, View<const double> b, View<doubl
     for (std::size_t i = 0; i < n; ++i) {
         const double ax = clamp_box(a[i], lo, hi), bx = clamp_box(b[i], lo, hi);
         const double x1 = std::min(ax, bx), x2 = std::max(ax, bx);
-        if (rng.unit() > 0.5 || (x2 - x1) <= 1e-14) {
+        const double half_diff = 0.5 * x2 - 0.5 * x1;
+        if (rng.unit() > 0.5 || !(half_diff > 0.5e-14) || !std::isfinite(half_diff)) {
             out[i] = (rng.next() & 1) ? ax : bx;
             continue;
         }
-        const double diff = x2 - x1;
         const bool lower_child = (rng.next() & 1) != 0;
-        const double beta = lower_child ? (1.0 + 2.0 * (x1 - lo) / diff) : (1.0 + 2.0 * (hi - x2) / diff);
-        const double alpha = 2.0 - std::pow(beta, -(eta + 1.0));
+        const double dist_to_bound = lower_child ? (x1 - lo) : (hi - x2);
+        const double ratio = std::isfinite(dist_to_bound)
+            ? (dist_to_bound / half_diff)
+            : ((lower_child ? (0.5 * x1 - 0.5 * lo) : (0.5 * hi - 0.5 * x2)) / (0.5 * half_diff));
+        const double beta = 1.0 + std::max(0.0, ratio);
+        const double alpha = std::isfinite(beta) ? (2.0 - std::pow(beta, -(eta + 1.0))) : 2.0;
         const double u = rng.unit();
         const double bq = (u <= 1.0 / alpha) ? std::pow(u * alpha, inv) : std::pow(1.0 / (2.0 - u * alpha), inv);
-        const double c = lower_child ? 0.5 * ((x1 + x2) - bq * diff) : 0.5 * ((x1 + x2) + bq * diff);
+        const double mid = safe_midpoint(x1, x2);
+        const double step = bq * half_diff;
+        const double c = lower_child ? (mid - step) : (mid + step);
         out[i] = clamp_box(c, lo, hi);
     }
 }
 
-// Polynomial Mutation (Deb) with box bounds [lo, hi]; zero allocation.
+// Polynomial Mutation (Deb) with overflow-safe box bounds [lo, hi]; zero allocation.
 inline void polynomial_mutation(View<double> x, double lo, double hi, double prob, double eta_m, Random& rng) noexcept {
+    if (hi < lo) std::swap(lo, hi);
+    if (lo == hi) {
+        for (std::size_t i = 0; i < x.size; ++i) x[i] = lo;
+        return;
+    }
+    const double eta = (std::isfinite(eta_m) && eta_m >= 0.0) ? eta_m : 0.0;
+    const double inv = 1.0 / (eta + 1.0);
     const double span = hi - lo;
-    if (span <= 0.0) return;
-    const double inv = 1.0 / (eta_m + 1.0);
+    const bool finite_span = std::isfinite(span);
+    const double half_span = finite_span ? (0.5 * span) : (0.5 * hi - 0.5 * lo);
     for (std::size_t i = 0; i < x.size; ++i) {
-        if (rng.unit() >= prob) continue;
         const double y = clamp_box(x[i], lo, hi);
-        const double d1 = (y - lo) / span, d2 = (hi - y) / span;
+        if (rng.unit() >= prob) { x[i] = y; continue; }
+        const double d1 = finite_span ? ((y - lo) / span) : ((0.5 * y - 0.5 * lo) / half_span);
+        const double d2 = finite_span ? ((hi - y) / span) : ((0.5 * hi - 0.5 * y) / half_span);
         const double r = rng.unit();
         double deltaq;
         if (r <= 0.5) {
-            const double val = 2.0 * r + (1.0 - 2.0 * r) * std::pow(1.0 - d1, eta_m + 1.0);
+            const double val = 2.0 * r + (1.0 - 2.0 * r) * std::pow(1.0 - clamp_box(d1, 0.0, 1.0), eta + 1.0);
             deltaq = std::pow(val, inv) - 1.0;
         } else {
-            const double val = 2.0 * (1.0 - r) + 2.0 * (r - 0.5) * std::pow(1.0 - d2, eta_m + 1.0);
+            const double val = 2.0 * (1.0 - r) + 2.0 * (r - 0.5) * std::pow(1.0 - clamp_box(d2, 0.0, 1.0), eta + 1.0);
             deltaq = 1.0 - std::pow(val, inv);
         }
-        x[i] = clamp_box(y + deltaq * span, lo, hi);
+        if (finite_span) {
+            x[i] = clamp_box(y + deltaq * span, lo, hi);
+        } else {
+            const double step_half = deltaq * half_span;
+            x[i] = clamp_box((y + step_half) + step_half, lo, hi);
+        }
     }
 }
 
 // Heavy-tailed Laplace Crossover (Deep & Thakur) for multimodal continuous optimization.
 inline void laplace_crossover(View<const double> a, View<const double> b, View<double> out,
                               double lo, double hi, double scale_b, Random& rng) noexcept {
+    if (hi < lo) std::swap(lo, hi);
+    const double sb = (std::isfinite(scale_b) && scale_b >= 0.0) ? scale_b : 0.0;
     for (std::size_t i = 0; i < out.size; ++i) {
+        const double ax = clamp_box(a[i], lo, hi), bx = clamp_box(b[i], lo, hi);
         double u = rng.unit();
         if (u < 1e-15) u = 1e-15;
-        const double beta = (rng.next() & 1) ? -scale_b * std::log(u) : scale_b * std::log(u);
-        const double c = ((rng.next() & 1) ? a[i] : b[i]) + beta * std::abs(a[i] - b[i]);
-        out[i] = clamp_box(c, lo, hi);
+        const double beta = (rng.next() & 1) ? -sb * std::log(u) : sb * std::log(u);
+        const double base = (rng.next() & 1) ? ax : bx;
+        const double half_diff = std::abs(0.5 * ax - 0.5 * bx);
+        const double step_half = beta * half_diff;
+        out[i] = clamp_box((base + step_half) + step_half, lo, hi);
     }
 }
 
@@ -71,18 +119,22 @@ inline void laplace_crossover(View<const double> a, View<const double> b, View<d
 inline void pcx_crossover(View<const double> p0, View<const double> p1, View<const double> p2,
                           View<double> out, View<double> scratch, double lo, double hi,
                           double sigma_eta, double sigma_zeta, Random& rng) noexcept {
+    if (hi < lo) std::swap(lo, hi);
     const std::size_t n = out.size;
     double* d = scratch.data;
     double* e1 = scratch.data + n;
     double d_norm2 = 0.0, e1_dot_d = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
-        const double mean = (p0[i] + p1[i] + p2[i]) / 3.0;
-        d[i] = p0[i] - mean;
-        e1[i] = p1[i] - p0[i];
+        const double x0 = clamp_box(p0[i], lo, hi);
+        const double x1 = clamp_box(p1[i], lo, hi);
+        const double x2 = clamp_box(p2[i], lo, hi);
+        const double mean = x0 / 3.0 + x1 / 3.0 + x2 / 3.0;
+        d[i] = x0 - mean;
+        e1[i] = x1 - x0;
         d_norm2 += d[i] * d[i];
         e1_dot_d += e1[i] * d[i];
     }
-    if (d_norm2 <= 1e-24 || !std::isfinite(d_norm2)) {
+    if (d_norm2 <= 1e-24 || !std::isfinite(d_norm2) || !std::isfinite(e1_dot_d)) {
         sbx_crossover(p0, p1, out, lo, hi, 10.0, rng);
         return;
     }
@@ -119,8 +171,11 @@ struct LShadeConfig {
 };
 
 // Self-adaptive Differential Evolution (L-SHADE / jSO style: current-to-pbest/1/bin + archive + Lehmer memory + LPSR).
-// Zero allocations inside run(); deterministic and seamlessly resumable across chunked Budgets.
-// ContinuousProblem exposes: size(), lower(i), upper(i), evaluate(View<const double>).
+// Zero allocations inside run(); deterministic and resumable across Budgets.
+// Bit-for-bit chunk-invariance across multiple run() calls holds when an explicit LPSR horizon
+// (`cfg.lpsr_evaluations > 0`) is configured; in default adaptive mode (`lpsr_evaluations == 0`), LPSR tracks
+// the active work Budget's horizon (`budget.work / budget.limit()`).
+// ContinuousProblem exposes: size(), lower(i), upper(i), evaluate(View<const double>) with finite bounds lo <= hi.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class LShade {
     ContinuousProblem& problem_;
     LShadeConfig cfg_;
@@ -136,13 +191,38 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     std::vector<double> best_;
     double best_score_;
 
+    static constexpr std::size_t max_safe_pop_ = std::size_t(1) << 30;
+
+    static std::size_t checked_mul(std::size_t a, std::size_t b) {
+        if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a)
+            throw std::invalid_argument("LShade buffer size overflow");
+        return a * b;
+    }
+    static std::size_t safe_round_size(double x, std::size_t hi_cap) noexcept {
+        if (!std::isfinite(x) || x <= 0.0) return 0;
+        const double cap_d = double(std::min<std::size_t>(hi_cap, std::size_t(1) << 52));
+        if (x >= cap_d) return hi_cap;
+        return static_cast<std::size_t>(std::llround(x));
+    }
+    static std::size_t compute_arch_size(std::size_t pop, double rate) {
+        const double raw = rate * double(pop);
+        if (!std::isfinite(raw) || raw < 0.0 || raw > double(max_safe_pop_))
+            throw std::invalid_argument("LShade archive size overflow");
+        return safe_round_size(raw, max_safe_pop_);
+    }
+
     static std::size_t validate_max_pop(ContinuousProblem& problem, LShadeConfig const& cfg) {
         const std::size_t dim = problem.size();
+        if (!dim || dim > max_safe_pop_ / 8)
+            throw std::invalid_argument("invalid LShade dimension");
         const std::size_t mp = cfg.init_pop ? cfg.init_pop : std::max<std::size_t>(18, 8 * dim);
-        if (!dim || mp < 4 || cfg.min_pop < 4 || cfg.history_size < 1 ||
+        if (mp < 4 || mp > max_safe_pop_ || cfg.min_pop < 4 || cfg.history_size < 1 ||
             !std::isfinite(cfg.archive_rate) || cfg.archive_rate < 0.0 || cfg.archive_rate > 100.0 ||
             !std::isfinite(cfg.p_best_rate) || cfg.p_best_rate <= 0.0 || cfg.p_best_rate > 1.0)
             throw std::invalid_argument("invalid LShade configuration");
+        const std::size_t ma = compute_arch_size(mp, cfg.archive_rate);
+        (void)checked_mul(mp, dim);
+        (void)checked_mul(std::max<std::size_t>(1, ma), dim);
         for (std::size_t d = 0; d < dim; ++d) {
             const double lo = problem.lower(d), hi = problem.upper(d);
             if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi)
@@ -173,9 +253,10 @@ public:
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
         max_pop_(validate_max_pop(problem, cfg)),
         cur_pop_(max_pop_),
-        max_arch_(static_cast<std::size_t>(std::llround(cfg.archive_rate * double(max_pop_)))),
+        max_arch_(compute_arch_size(max_pop_, cfg.archive_rate)),
         cur_max_arch_(max_arch_),
-        pop_(max_pop_ * n_), next_pop_(max_pop_ * n_), archive_(std::max<std::size_t>(1, max_arch_) * n_),
+        pop_(checked_mul(max_pop_, n_)), next_pop_(checked_mul(max_pop_, n_)),
+        archive_(checked_mul(std::max<std::size_t>(1, max_arch_), n_)),
         trial_(n_), fitness_(max_pop_), next_fitness_(max_pop_),
         mem_f_(cfg.history_size, 0.5),
         mem_cr_(cfg.history_size, 0.8),
@@ -186,14 +267,14 @@ public:
 
     void run(Budget& budget) {
         const std::size_t min_p = std::min(max_pop_, std::max<std::size_t>(4, cfg_.min_pop));
-        // Resumable population initialization within box bounds.
+        // Resumable population initialization within box bounds (overflow-safe for arbitrary finite lo <= hi).
         for (std::size_t i = initialized_; i < max_pop_; ++i) {
             if (i > 0 && !budget.tick()) break;
             if (i == 0) (void)budget.tick();
             auto xi = indiv(pop_, i);
             for (std::size_t d = 0; d < n_; ++d) {
                 const double lo = problem_.lower(d), hi = problem_.upper(d);
-                xi[d] = lo + rng_.unit() * (hi - lo);
+                xi[d] = safe_lerp(lo, hi, rng_.unit());
             }
             const double sc = problem_.evaluate(readonly(xi));
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite LShade fitness");
@@ -220,7 +301,7 @@ public:
                 gen_n_succ_ = 0;
             }
             const std::size_t p_top = std::max<std::size_t>(2,
-                std::min(cur_pop_, static_cast<std::size_t>(std::llround(cfg_.p_best_rate * double(cur_pop_)))));
+                std::min(cur_pop_, safe_round_size(cfg_.p_best_rate * double(cur_pop_), cur_pop_)));
 
             for (; gen_cursor_ < cur_pop_; ++gen_cursor_) {
                 if (!budget.tick()) break;
@@ -252,10 +333,18 @@ public:
                 for (std::size_t d = 0; d < n_; ++d) {
                     if (d == j_rand || rng_.unit() < CR) {
                         const double lo = problem_.lower(d), hi = problem_.upper(d);
-                        double v = xi[d] + F * (xp[d] - xi[d]) + F * (x1[d] - x2[d]);
-                        // Midpoint-target repair (standard SHADE boundary handling)
-                        if (v < lo) v = 0.5 * (lo + xi[d]);
-                        else if (v > hi) v = 0.5 * (hi + xi[d]);
+                        double v;
+                        const double d1 = xp[d] - xi[d];
+                        const double d2 = x1[d] - x2[d];
+                        if (std::isfinite(d1) && std::isfinite(d2)) {
+                            v = xi[d] + F * d1 + F * d2;
+                        } else {
+                            const double step_half = F * (0.5 * xp[d] - 0.5 * xi[d]) + F * (0.5 * x1[d] - 0.5 * x2[d]);
+                            v = (xi[d] + step_half) + step_half;
+                        }
+                        // Overflow-safe midpoint-target repair (standard SHADE boundary handling)
+                        if (v < lo) v = safe_midpoint(lo, xi[d]);
+                        else if (v > hi) v = safe_midpoint(hi, xi[d]);
                         trial_[d] = clamp_box(v, lo, hi);
                     } else {
                         trial_[d] = xi[d];
@@ -338,7 +427,7 @@ public:
             }
             if (frac >= 0.0) {
                 const std::size_t target_pop = std::max(min_p,
-                    static_cast<std::size_t>(std::llround(double(max_pop_) - frac * double(max_pop_ - min_p))));
+                    safe_round_size(double(max_pop_) - frac * double(max_pop_ - min_p), max_pop_));
                 if (target_pop < cur_pop_) {
                     std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
                     std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
@@ -355,7 +444,7 @@ public:
                     cur_pop_ = target_pop;
                     lpsr_started_ = true;
                     const std::size_t target_arch = std::min(max_arch_,
-                        static_cast<std::size_t>(std::llround(cfg_.archive_rate * double(cur_pop_))));
+                        safe_round_size(cfg_.archive_rate * double(cur_pop_), max_arch_));
                     cur_max_arch_ = target_arch;
                     while (cur_arch_ > cur_max_arch_) {
                         const std::size_t k = rng_.index(cur_arch_);

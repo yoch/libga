@@ -245,7 +245,9 @@ template<class P> using WorkspaceRef = typename WorkspaceOf<P>::type&;
 // Compile-time detection of workspace-aware vs legacy problem hooks (zero virtual overhead).
 // Reentrancy policy:
 // - Workspace Problems (defining `struct Workspace` + `make_workspace() const`) MUST expose `const`-qualified
-//   hooks (all Has*Ws and plain fallbacks are detected & dispatched via `const P&`, preventing mutable shared state).
+//   hooks (all Has*Ws and plain fallbacks are detected & dispatched via `const P&`). Note: `const` qualification
+//   prevents accidental writes to normal members, but does not make a user Problem thread-safe if it uses
+//   unsynchronized `mutable` members or shared global state.
 // - Legacy Problems (without `struct Workspace`) are matched and dispatched via `P&` with explicit stateful semantics.
 namespace detail {
 template<class P> using PlainRef = std::conditional_t<HasWorkspace<P>::value, const P&, P&>;
@@ -480,15 +482,16 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
 #ifndef GA_CODINGAME
         if constexpr (detail::HasRecombineScoredWs<Problem>::value) {
             cp().recombine(a, fa, b, fb, out, workspace_, rng_, budget);
-            return;
-        }
+        } else
 #endif
-        (void)fa; (void)fb;
         if constexpr (detail::HasRecombineWs<Problem>::value) {
+            (void)fa; (void)fb;
             cp().recombine(a, b, out, workspace_, rng_, budget);
         } else if constexpr (detail::HasRecombinePlain<Problem>::value) {
+            (void)fa; (void)fb;
             pp().recombine(a, b, out, rng_, budget);
         } else {
+            (void)fa; (void)fb;
             if constexpr (detail::HasCrossWs<Problem>::value) cp().crossover(a, b, out, workspace_, rng_, budget);
             else pp().crossover(a, b, out, rng_, budget);
             if constexpr (detail::HasMutateWs<Problem>::value) cp().mutate(out, workspace_, rng_);

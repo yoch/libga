@@ -76,34 +76,50 @@ def verify_sanitizers(root: Path, prov: dict) -> str:
     return san
 
 
-def analyze_paired(jsonl_path: Path, prov: dict) -> dict:
+def analyze_paired(jsonl_path: Path, root: Path, prov: dict, expected_work: int) -> dict:
     meta_path = jsonl_path.with_suffix('.meta.json')
     require(meta_path.is_file(), f'missing meta file: {meta_path}')
     meta = json.loads(meta_path.read_text())
-    bins = meta.get('signature', {}).get('binaries', {})
+    sig = meta.get('signature', {})
+    bins = sig.get('binaries', {})
     require(bins.get('v3') == prov['v3_tsp_sha256'], f'{meta_path.name} v3 binary SHA mismatch')
     require(bins.get('v4') == prov['v4_tsp_sha256'], f'{meta_path.name} v4 binary SHA mismatch')
+    require(sig.get('work') == expected_work, f'{meta_path.name}: expected work={expected_work}, got {sig.get("work")}')
+    if expected_work == 0:
+        require(abs(float(sig.get('seconds', -1.0)) - 4.8) < 1e-9, f'{meta_path.name}: expected seconds=4.8')
+
+    # Verify corpus hashes strictly against benchmarks/v2/manifest.json
+    v2_manifest = [r for r in json.loads((root.parent / 'v2/manifest.json').read_text()) if r['split'] == 'final']
+    expected_inputs = {r['name']: r['sha256'] for r in v2_manifest}
+    integer_map = {r['name']: bool(r.get('integer', False)) for r in v2_manifest}
+    require(sig.get('inputs') == expected_inputs, f'{meta_path.name}: inputs SHA map mismatch vs v2/manifest.json')
+    require(isinstance(sig.get('seed_base'), int) and sig.get('seeds') == 3, f'{meta_path.name}: invalid seed grid')
+    expected_seeds = list(range(sig['seed_base'], sig['seed_base'] + sig['seeds']))
+    expected_grid = {(name, seed, var) for name in expected_inputs for seed in expected_seeds for var in ('v3', 'v4')}
 
     rows = [json.loads(x) for x in jsonl_path.read_text().splitlines() if x.strip()]
-    require(len(rows) == 48, f'{jsonl_path.name}: expected 48 rows, got {len(rows)}')
+    require(len(rows) == len(expected_grid), f'{jsonl_path.name}: expected {len(expected_grid)} rows, got {len(rows)}')
     by = {}
     for x in rows:
         key = (x['instance'], x['seed'], x['variant'])
         require(key not in by, f'{jsonl_path.name}: duplicate key {key}')
+        require(key in expected_grid, f'{jsonl_path.name}: unexpected grid key {key}')
         require(x.get('loop_allocations') == 0, f'{jsonl_path.name}: non-zero loop_allocations on {key}')
-        require(math.isfinite(x['length']) and x['length'] > 0.0, f'{jsonl_path.name}: nonfinite length on {key}')
-        require(math.isfinite(x['wall']) and x['wall'] > 0.0, f'{jsonl_path.name}: nonfinite wall on {key}')
+        require(isinstance(x.get('length'), (int, float)) and not isinstance(x['length'], bool) and math.isfinite(x['length']) and x['length'] > 0.0,
+                f'{jsonl_path.name}: nonfinite length on {key}')
+        if integer_map[x['instance']]:
+            require(isinstance(x['length'], int) or float(x['length']).is_integer(), f'{jsonl_path.name}: non-integer length on integer instance {key}')
+        require(isinstance(x.get('wall'), (int, float)) and math.isfinite(x['wall']) and x['wall'] > 0.0,
+                f'{jsonl_path.name}: nonfinite wall on {key}')
+        require(isinstance(x.get('work'), int) and x['work'] > 0, f'{jsonl_path.name}: invalid work on {key}')
+        if expected_work > 0:
+            require(x['work'] == expected_work, f'{jsonl_path.name}: work {x["work"]} != {expected_work} on {key}')
         by[key] = x
-    require(len(by) == 48, f'{jsonl_path.name}: expected 48 unique keys')
-    pairs = []
-    for (n, s, v), r in by.items():
-        if v == 'v4':
-            require((n, s, 'v3') in by, f'{jsonl_path.name}: missing v3 pair for {(n, s)}')
-            pairs.append((by[n, s, 'v3'], r))
+    require(set(by.keys()) == expected_grid, f'{jsonl_path.name}: observed keys do not match exact expected Cartesian grid')
+
+    names = sorted(expected_inputs.keys())
+    pairs = [(by[n, s, 'v3'], by[n, s, 'v4']) for n in names for s in expected_seeds]
     require(len(pairs) == 24, f'{jsonl_path.name}: expected 24 pairs')
-    names = sorted({a['instance'] for a, _ in pairs})
-    require(len(names) == 8 and all(sum(a['instance'] == n for a, _ in pairs) == 3 for n in names),
-            f'{jsonl_path.name}: expected 8 instances x 3 seeds')
 
     gains = [100.0 * (1.0 - b['length'] / a['length']) for a, b in pairs]
     grouped = {n: [g for (a, _), g in zip(pairs, gains) if a['instance'] == n] for n in names}
@@ -138,45 +154,60 @@ def summarize_tsplib(path: Path, root: Path, expected_seconds: float, prov: dict
     meta = json.loads(meta_path.read_text())
     require(meta.get('binaries', {}).get('v3') == prov['v3_tsp_sha256'], f'{meta_path.name} v3 SHA mismatch')
     require(meta.get('binaries', {}).get('v4') == prov['v4_tsp_sha256'], f'{meta_path.name} v4 SHA mismatch')
+    require(abs(float(meta.get('seconds', -1.0)) - expected_seconds) < 1e-9, f'{meta_path.name} seconds mismatch')
+    require(isinstance(meta.get('seed_base'), int) and meta.get('seeds') == 5, f'{meta_path.name} invalid seed grid')
 
-    trows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
-    require(len(trows) == 120, f'{path.name}: expected 120 rows, got {len(trows)}')
     manifest = json.loads((root.parent / 'v3/tsplib-manifest.json').read_text())
     insts = []
-    seen = set()
+    expected_inputs = {}
+    opt_map = {}
     for r in manifest:
-        if r['name'] not in seen:
+        if r['name'] not in expected_inputs:
             insts.append((r['name'], r['n'], r['optimum']))
-            seen.add(r['name'])
-            if meta.get('inputs'):
-                require(meta['inputs'].get(r['name']) == r['gz_sha256'], f'{meta_path.name} input SHA mismatch for {r["name"]}')
+            expected_inputs[r['name']] = r['gz_sha256']
+            opt_map[r['name']] = r['optimum']
+    require(meta.get('inputs') == expected_inputs, f'{meta_path.name}: missing or mismatched TSPLIB input SHA map')
 
-    seen_keys = set()
+    expected_seeds = list(range(meta['seed_base'], meta['seed_base'] + meta['seeds']))
+    expected_grid = {(name, seed, var) for name, _, _ in insts for seed in expected_seeds for var in ('v3', 'v4')}
+
+    trows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    require(len(trows) == len(expected_grid), f'{path.name}: expected {len(expected_grid)} rows, got {len(trows)}')
+
+    by = {}
     for r in trows:
         key = (r['instance'], r['seed'], r['variant'])
-        require(key not in seen_keys, f'{path.name}: duplicate key {key}')
-        seen_keys.add(key)
+        require(key not in by, f'{path.name}: duplicate key {key}')
+        require(key in expected_grid, f'{path.name}: unexpected grid key {key}')
+        opt = opt_map[r['instance']]
+        require(abs(float(r['seconds']) - expected_seconds) < 1e-9, f'{path.name}: seconds mismatch on {key}')
+        require(r.get('loop_allocations') == 0, f'{path.name}: non-zero loop_allocations on {key}')
+        require(isinstance(r.get('length'), int) and not isinstance(r['length'], bool),
+                f'{path.name}: non-integer length {r.get("length")!r} on integer TSPLIB {key}')
+        require(r['length'] >= opt, f'{path.name}: impossible length {r["length"]} < optimum {opt} on {key}')
+        require(isinstance(r.get('wall'), (int, float)) and math.isfinite(r['wall']) and r['wall'] > 0.0,
+                f'{path.name}: nonfinite wall on {key}')
+        require(isinstance(r.get('work'), int) and r['work'] > 0, f'{path.name}: invalid work on {key}')
+        require(isinstance(r.get('gap_percent'), (int, float)) and math.isfinite(r['gap_percent']),
+                f'{path.name}: nonfinite gap_percent on {key}')
+        expected_gap = 100.0 * (r['length'] / opt - 1.0)
+        require(abs(r['gap_percent'] - expected_gap) < 1e-6, f'{path.name}: tampered gap_percent for {r["instance"]}')
+        require(isinstance(r.get('exact'), bool) and r['exact'] == (r['length'] == opt),
+                f'{path.name}: tampered exact flag for {r["instance"]}')
+        by[key] = r
+    require(set(by.keys()) == expected_grid, f'{path.name}: observed keys do not match exact expected Cartesian grid')
 
     per = []
     for name, n, opt in insts:
-        r3 = [r for r in trows if r['instance'] == name and r['variant'] == 'v3']
-        r4 = [r for r in trows if r['instance'] == name and r['variant'] == 'v4']
-        require(len(r3) == 5 and len(r4) == 5, f'{path.name}: expected 5 seeds per variant for {name}')
-        require(len({r['seed'] for r in r3}) == 5 and len({r['seed'] for r in r4}) == 5, f'{path.name}: non-distinct seeds for {name}')
-        for r in r3 + r4:
-            require(abs(r['seconds'] - expected_seconds) < 1e-9, f'{path.name}: seconds mismatch for {name}')
-            require(r['loop_allocations'] == 0, f'{path.name}: non-zero loop_allocations for {name}')
-            require(r['length'] >= opt, f'{path.name}: impossible length {r["length"]} < optimum {opt} for {name}')
-            expected_gap = 100.0 * (r['length'] / opt - 1.0)
-            require(abs(r['gap_percent'] - expected_gap) < 1e-6, f'{path.name}: tampered gap_percent for {name}')
-            require(bool(r['exact']) == (int(r['length']) == opt), f'{path.name}: tampered exact flag for {name}')
+        r3 = [by[name, s, 'v3'] for s in expected_seeds]
+        r4 = [by[name, s, 'v4'] for s in expected_seeds]
         per.append(dict(
             instance=name, n=n, optimum=opt,
             v3_gap=statistics.mean(r['gap_percent'] for r in r3),
             v3_exact=sum(r['exact'] for r in r3),
             v4_gap=statistics.mean(r['gap_percent'] for r in r4),
             v4_exact=sum(r['exact'] for r in r4),
-            runs=5,
+            runs=len(expected_seeds),
         ))
     return dict(
         per_instance=per,
@@ -184,7 +215,7 @@ def summarize_tsplib(path: Path, root: Path, expected_seconds: float, prov: dict
         v4_mean_gap=statistics.mean(x['v4_gap'] for x in per),
         v3_exact_total=sum(x['v3_exact'] for x in per),
         v4_exact_total=sum(x['v4_exact'] for x in per),
-        total_runs=60,
+        total_runs=len(insts) * len(expected_seeds),
     )
 
 
@@ -197,29 +228,48 @@ def summarize_anytime_3way(path: Path, root: Path, prov: dict) -> list[dict]:
     require(bins.get('v4_r0') == prov['v4_r0_tsp_sha256'], 'anytime-3way v4_r0 SHA mismatch')
     require(bins.get('v4_r2') == prov['v4_tsp_sha256'], 'anytime-3way v4_r2 SHA mismatch')
 
-    opt_map = {r['name']: r['optimum'] for r in json.loads((root.parent / 'v3/tsplib-manifest.json').read_text())}
-    rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    manifest = json.loads((root.parent / 'v3/tsplib-manifest.json').read_text())
+    opt_map = {r['name']: r['optimum'] for r in manifest}
+    expected_inputs = {r['name']: r['gz_sha256'] for r in manifest}
+    require(meta.get('inputs') == expected_inputs, 'anytime-3way: missing or mismatched TSPLIB input SHA map')
+
     budgets = meta.get('budgets_ms', [])
-    seeds = meta.get('seeds', 0)
-    expected_n = len(opt_map) * len(budgets) * seeds * 3
-    require(len(rows) == expected_n, f'anytime-3way: expected {expected_n} rows, got {len(rows)}')
-    seen = set()
+    require(budgets == [5, 10, 20, 50, 100, 250, 500], f'anytime-3way: unexpected budgets_ms {budgets}')
+    require(isinstance(meta.get('seed_base'), int) and isinstance(meta.get('seeds'), int) and meta['seeds'] >= 3,
+            'anytime-3way: invalid seed grid')
+    expected_seeds = list(range(meta['seed_base'], meta['seed_base'] + meta['seeds']))
+    variants = ('v3', 'v4_r0', 'v4_r2')
+    expected_grid = {(name, ms, seed, var)
+                     for name in opt_map for ms in budgets for seed in expected_seeds for var in variants}
+
+    rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    require(len(rows) == len(expected_grid), f'anytime-3way: expected {len(expected_grid)} rows, got {len(rows)}')
+    by = {}
     for r in rows:
         key = (r['instance'], r['budget_ms'], r['seed'], r['variant'])
-        require(key not in seen, f'anytime-3way: duplicate key {key}')
-        seen.add(key)
+        require(key not in by, f'anytime-3way: duplicate key {key}')
+        require(key in expected_grid, f'anytime-3way: unexpected grid key {key}')
         opt = opt_map[r['instance']]
-        require(r['loop_allocations'] == 0, f'anytime-3way: non-zero allocs on {key}')
+        require(r.get('loop_allocations') == 0, f'anytime-3way: non-zero allocs on {key}')
+        require(isinstance(r.get('length'), int) and not isinstance(r['length'], bool),
+                f'anytime-3way: non-integer length {r.get("length")!r} on {key}')
         require(r['length'] >= opt, f'anytime-3way: length < opt on {key}')
+        require(isinstance(r.get('wall'), (int, float)) and math.isfinite(r['wall']) and r['wall'] > 0.0,
+                f'anytime-3way: nonfinite wall on {key}')
+        require(isinstance(r.get('work'), int) and not isinstance(r['work'], bool) and (r['work'] > 0 if r['budget_ms'] >= 50 else r['work'] >= 0),
+                f'anytime-3way: invalid work on {key}')
+        require(isinstance(r.get('gap_percent'), (int, float)) and math.isfinite(r['gap_percent']),
+                f'anytime-3way: nonfinite gap on {key}')
         require(abs(r['gap_percent'] - 100.0 * (r['length'] / opt - 1.0)) < 1e-6, f'anytime-3way: tampered gap on {key}')
-        require(bool(r['exact']) == (int(r['length']) == opt), f'anytime-3way: tampered exact on {key}')
+        require(isinstance(r.get('exact'), bool) and r['exact'] == (r['length'] == opt), f'anytime-3way: tampered exact on {key}')
+        by[key] = r
+    require(set(by.keys()) == expected_grid, 'anytime-3way: observed keys do not match exact expected Cartesian grid')
 
     curve = []
     for ms in budgets:
-        entry = {'budget_ms': ms, 'runs_per_variant': len(opt_map) * seeds}
-        for var in ('v3', 'v4_r0', 'v4_r2'):
-            sub = [r for r in rows if r['budget_ms'] == ms and r['variant'] == var]
-            require(len(sub) == len(opt_map) * seeds, f'anytime-3way missing rows for {ms}ms {var}')
+        entry = {'budget_ms': ms, 'runs_per_variant': len(opt_map) * len(expected_seeds)}
+        for var in variants:
+            sub = [by[name, ms, seed, var] for name in opt_map for seed in expected_seeds]
             entry[f'{var}_mean_gap'] = statistics.mean(r['gap_percent'] for r in sub)
             entry[f'{var}_exact'] = sum(r['exact'] for r in sub)
         curve.append(entry)
@@ -231,8 +281,11 @@ def verify_new_apps(root: Path, prov: dict) -> dict:
     require(new_apps.get('binaries', {}).get('tsp') == prov['v4_tsp_sha256'], 'new-apps.json tsp SHA != provenance')
     for lt in new_apps.get('large_tsp', []):
         require(lt.get('zero_hot_allocations') is True, f'large_tsp {lt.get("name")} non-zero allocs')
+        require(math.isfinite(lt['ga_mean']) and math.isfinite(lt['local_mean']), f'large_tsp nonfinite {lt.get("name")}')
     for cv in new_apps.get('cvrp_corpus', []):
         require(cv.get('zero_hot_allocations') is True, f'cvrp_corpus {cv.get("name")} non-zero allocs')
+        require(isinstance(cv['with_swap_star_min'], int) or float(cv['with_swap_star_min']).is_integer(),
+                f'cvrp_corpus non-integer min on {cv.get("name")}')
     require(new_apps.get('maxsat_60', {}).get('zero_hot_allocations') is True, 'maxsat_60 non-zero allocs')
     require(new_apps.get('qap_20', {}).get('zero_hot_allocations') is True, 'qap_20 non-zero allocs')
 
@@ -240,16 +293,20 @@ def verify_new_apps(root: Path, prov: dict) -> dict:
     cvrplib_dir = root / 'cvrplib'
     manifest = json.loads((cvrplib_dir / 'manifest.json').read_text())
     by_name = {x['name']: x for x in new_apps.get('cvrplib', [])}
-    require(len(by_name) == len(manifest) and len(manifest) >= 4, 'new-apps.json missing CVRPLIB entries')
+    require(set(by_name.keys()) == {item['name'] for item in manifest} and len(manifest) >= 4,
+            'new-apps.json CVRPLIB instance set mismatch')
     for item in manifest:
         name = item['name']
         require(sha256_file(cvrplib_dir / f'{name}.vrp') == item['vrp_sha256'], f'CVRPLIB .vrp SHA mismatch: {name}')
-        require(name in by_name, f'new-apps.json missing CVRPLIB {name}')
         res = by_name[name]
         require(res.get('vrp_sha256') == item['vrp_sha256'], f'new-apps.json CVRPLIB SHA mismatch: {name}')
         require(res.get('optimum') == item['optimum'], f'new-apps.json CVRPLIB optimum mismatch: {name}')
         require(res.get('zero_hot_allocations') is True, f'new-apps.json CVRPLIB non-zero allocs: {name}')
+        require(isinstance(res['with_swap_star_min'], int) and not isinstance(res['with_swap_star_min'], bool),
+                f'CVRPLIB non-integer min on {name}')
         require(res['with_swap_star_min'] >= item['optimum'], f'CVRPLIB impossible min < opt: {name}')
+        require(math.isfinite(res['mean_gap_percent']) and res['mean_gap_percent'] >= res['min_gap_percent'] - 1e-9,
+                f'CVRPLIB inconsistent mean/min gap on {name}')
         exp_min_gap = 100.0 * (res['with_swap_star_min'] / item['optimum'] - 1.0)
         require(abs(res['min_gap_percent'] - exp_min_gap) < 1e-6, f'CVRPLIB tampered min_gap_percent: {name}')
     return new_apps
@@ -260,8 +317,8 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
     prov = verify_provenance(repo, root)
     val, standalone = verify_validation_and_standalone(repo, root, prov)
     verify_sanitizers(root, prov)
-    fin_48s = analyze_paired(root / 'results/final.jsonl', prov)
-    fin_5m = analyze_paired(root / 'results/final-work-5M.jsonl', prov)
+    fin_48s = analyze_paired(root / 'results/final.jsonl', root, prov, expected_work=0)
+    fin_5m = analyze_paired(root / 'results/final-work-5M.jsonl', root, prov, expected_work=5000000)
     tsp_005 = summarize_tsplib(root / 'results/tsplib-0.05s.jsonl', root, 0.05, prov)
     tsp_025 = summarize_tsplib(root / 'results/tsplib-0.25s.jsonl', root, 0.25, prov)
     tsp_100 = summarize_tsplib(root / 'results/tsplib-1.0s.jsonl', root, 1.0, prov)
@@ -334,23 +391,28 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
         f'  - À **0,25 s** : V4 **{tsp_025["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_025["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_025["v3_exact_total"]}/60** ({tsp_025["v3_mean_gap"]:.4f} %).',
         f'  - À **1,00 s** : V4 **{tsp_100["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_100["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_100["v3_exact_total"]}/60** ({tsp_100["v3_mean_gap"]:.4f} %).',
         f'- **Passage à l’échelle jusqu’à 3 000 villes (`N = 600` et `N = 1 000`, au-delà de la limite V3 de 300 villes)** : en 1,5 s, le moteur hybride V4 surpasse la recherche locale LK multidépart de **+{new_apps["large_tsp"][0]["mean_gain_percent"]:.3f} %** (`uniform-600`), **+{new_apps["large_tsp"][1]["mean_gain_percent"]:.3f} %** (`clustered-600`) et **+{new_apps["large_tsp"][2]["mean_gain_percent"]:.3f} %** (`uniform-1000`), avec 0 allocation.', '',
-        '## Nouveautés architecturales et durcissement V4 (Rounds 1 + 2)', '',
+        '## Nouveautés architecturales, contrats publics et durcissement V4 (Rounds 1–3)', '',
         '### 1. Cœur générique et modules d’opérateurs (`include/ga/`)', '',
         '- **`include/ga/core.hpp`** :',
-        '  - **Contrat strict `const P&` sur les problèmes `Workspace`** : tous les traits `Has*Ws` et la délégation `Engine` exigent des méthodes `const` dès qu’un `struct Workspace` est déclaré (interdisant tout état mutable partagé) ; les problèmes legacy sans `Workspace` conservent leurs hooks mutables `P&`. `noexcept` conditionnel sur `better()`, flag explicite `has_best_` évitant tout problème aux bornes `INT64_MAX`/`INT64_MIN` dans `Engine` et `IslandEngine`.',
+        '  - **Contrat strict `const P&` sur les problèmes `Workspace`** : tous les traits `Has*Ws` et la délégation `Engine` exigent des méthodes `const` dès qu’un `struct Workspace` est déclaré ; les problèmes legacy sans `Workspace` conservent leurs hooks mutables `P&`. *Précision* : l’exigence `const` empêche les mutations accidentelles de membres ordinaires, mais ne garantit pas la réentrance multi-thread d’un `Problem` utilisateur qui modifierait des membres `mutable` ou un état global sans synchronisation. `noexcept` conditionnel sur `better()`, flag explicite `has_best_` évitant tout problème aux bornes `INT64_MAX`/`INT64_MIN` dans `Engine` et `IslandEngine`.',
         '  - **Budget coopératif, tranches et résilience aux exceptions** : garde contre débordement `chrono::duration` / valeurs négatives / NaN dans `Budget::slice()`, saturation d’initialisation temporaire (récupérable par renouvellement même à `count_ == 1`), et durabilité d’état en cas d’exception dans les hooks problème (`Engine` et `IslandEngine`).',
-        '  - **Hook `recombine` scoré (`HasRecombineScoredWs`) + `improve()` booléen optionnel** : élimine les réévaluations redondantes des parents et des enfants non modifiés (ex. `BrkgaProblem` passe de 47 à 14 décodages pour 4 init + 10 enfants).',
+        '  - **Dispatch `if constexpr` mutuellement exclusif pour `recombine` scoré (`HasRecombineScoredWs`) + `improve()` booléen optionnel** : permet à un `Problem` d’exposer uniquement `recombine(a, fa, b, fb, out, ws, rng, budget)` sans `crossover`/`mutate` ni `recombine` non scoré, et élimine les réévaluations redondantes (ex. `BrkgaProblem` : 14 décodages pour 4 init + 10 enfants au lieu de 47).',
         '  - **Dédoublonnage Zobrist en $O(1)$ (`HasHash`)**, injection publique vérifiée (`Engine::inject`), migration synchrone en anneau sans cascade (`IslandEngine`), bandit UCB1 actualisé (`OperatorBandit<K>`) et fitness biaisée paramétrique façon HGS.',
-        '- **`include/ga/real.hpp`** : opérateurs continus bornés sans allocation (SBX, mutation polynomiale, Laplace LX, PCX orthogonal isotrope), **L-SHADE** avec reprise de génération exacte (`gen_cursor_`) et horizon **LPSR** chunk-invariant (`lpsr_evaluations`), validation des bornes et `has_best()`, et adaptateur **BRKGA-IPR** sans décodage redondant.',
+        '- **`include/ga/real.hpp`** : opérateurs continus bornés sans allocation à arithmétique de milieu/interpolation anti-débordement (`safe_midpoint`, `safe_lerp`, valides sur tout intervalle fini `lo <= hi`, y compris dégénérés `lo == hi`, très étroits, proches de `DBL_MAX` ou `[-1e308, +1e308]`), **L-SHADE** avec reprise de génération (`gen_cursor_`), contrôle de débordement sur les tailles de buffers/archives et `has_best()` (*l’invariance bit-pour-bit au découpage des budgets s’applique avec un horizon LPSR explicite `cfg.lpsr_evaluations > 0` ; en mode adaptatif par défaut `lpsr_evaluations == 0`, la réduction suit la progression `budget.work / budget.limit()` de chaque budget actif*), et **BRKGA-IPR** sans décodage redondant (*limite heuristique* : IPR à guide unique issu du meilleur vecteur vu dans le `Workspace`, déclenché avec probabilité `ipr_rate = 0,20`, sans garantie d’optimalité globale sur décodeurs non séparables).',
         '- **`include/ga/linkage.hpp`** : **LTGA / GOMEA** (*NN-Chain UPGMA* en $O(n^2)$ avec bris d’égalité déterministe anti-cycle, validation stricte d’alphabet `[0, K)` et anti-débordement, rollback RAII sur exception et repli élite standard sur *Forced Improvement* pour les fonctions déceptives).',
-        '- **`include/ga/alloc_tracker.hpp`** : modèle *opt-in* multi-TU (`#define GA_ALLOC_TRACKER_IMPLEMENTATION` dans une seule unité de traduction), compteur atomique partagé et délégation `nothrow` conforme C++17 honorant `std::get_new_handler()`.', '',
+        '- **`include/ga/alloc_tracker.hpp`** : modèle *opt-in* multi-TU (`#define GA_ALLOC_TRACKER_IMPLEMENTATION` dans une seule unité de traduction), compteur atomique partagé et délégation `nothrow` conforme C++17 honorant `std::get_new_handler()`. *Note TSan* : sous ThreadSanitizer, les surcharges globales `operator new`/`delete` sont désactivées automatiquement pour coexister avec `libclang_rt.tsan_cxx` ; les preuves « 0 allocation » proviennent exclusivement des builds Release et ASan+UBSan.', '',
         '### 2. Solveur TSP V4 (`include/problems/tsp.hpp`)', '',
-        '- **Sémantique valeur propre (`Tsp`)**, **GPX2 $O(n)$ durci** (contrôle strict degré 2, interdiction d’auto-boucles / sous-tours / doublons de villes, ticks périodiques coopératifs), **cascade EAX Stage II (`Block2`) → GPX2** et mise à jour propre de `last_arm_work` / `last_arm_valid` lors d’une coupure de budget dans `recombine()`.',
+        '- **Sémantique valeur propre (`Tsp`)**, **GPX2 $O(n)$ durci** (contrôle strict degré 2, interdiction d’auto-boucles / sous-tours / doublons de villes, ticks périodiques coopératifs ; *limite heuristique* : fusion heuristique bornée à 6 passes $O(n)$ sur les composantes infaisables et passes fantômes degré 4 conditionnelles si la passe 1 n’a pas déjà produit d’hybride distinct — exact sur les $2^q$ combinaisons des partitions faisables trouvées, mais pas solveur exponentiel exhaustif du graphe-union $G_u$), **cascade EAX Stage II (`Block2`) → GPX2** et mise à jour propre de `last_arm_work` / `last_arm_valid` lors d’une coupure de budget dans `recombine()`.',
         f'- **Optimisations locales** : `or_opt(1..3)` chirurgical $O(|\\Delta|)$, `sequential_kopt` jusqu’à profondeur 7, `evaluate()` déroulé 4 voies (**{eval_ratio:.2f}×** plus rapide), et garde `dirty_tour_hash`.', '',
         '### 3. Trois nouvelles applications (`include/problems/` et `apps/`)', '',
         '- **`cvrp` (`include/problems/cvrp.hpp`)** : décodage exact **`Split` en $O(n)$ en arithmétique Double-Double 106 bits (Dekker)** pour `pref_d`, `dp_v` et `g_cache` (éliminant l’annulation numérique jusqu’aux ratios d’échelle $10^{14}$), croisement **SREX** + OX, recherche locale à listes doublement chaînées $O(1)$ (**SWAP\\*** Top-3 observable via `improve_observed` / `lookup_top3_excluding` + **2-opt\\*** inter-routes / fusion de routes) et phase exploratoire à **pénalité adaptative de surcapacité + réparation** façon HGS-CVRP (Vidal).',
-        '- **`maxsat` (`include/problems/maxsat.hpp`, `apps/maxsat.cpp`)** : séparation stricte et invariante à l’ordre des clauses entre mode entier exact 64 bits (`int64_t` sans débordement UB) et mode flottant compensé **Neumaier** (accès `*_int()` lève `std::logic_error` en mode flottant), **Partition Crossover (PX)** tické en $O(n + \\sum |c|)$, et recherche locale `good_list` + **BMS(32)**.',
+        '- **`maxsat` (`include/problems/maxsat.hpp`, `apps/maxsat.cpp`)** : séparation stricte et invariante à l’ordre des clauses entre **mode entier exact 64 bits** (`is_exact_int() == true`, arithmétique `int64_t` exacte sans dérive jusqu’à `INT64_MAX`, rejet par `std::overflow_error` au-delà) et **mode flottant approché** (`is_exact_int() == false`, IEEE-754 binary64 compensé **Neumaier**, où les accesseurs `*_int()` lèvent `std::logic_error`), **Partition Crossover (PX)** tické en $O(n + \\sum |c|)$, et recherche locale `good_list` + **BMS(32)**.',
         '- **`qap` (`include/problems/qap.hpp`)** : mise à jour incrémentale **Taillard $O(1)$ par paire ($O(n^2)$ par pas)** généralisée aux matrices **asymétriques et à diagonales non nulles**, recherche tabou robuste tickée et **Path Relinking**.', '',
+        '### 4. Notes de migration V3 → V4', '',
+        '- **`Tsp::stats()`** : le membre référence public `tsp.stats` (qui cassait copie/déplacement) est remplacé par les accesseurs `tsp.stats()` / `const Tsp::stats()`.',
+        '- **`MaxSat::evaluate()`** : retourne un coût lexicographique structuré `MaxSatCost` (`{hard_unsat, soft_unsat_int, soft_unsat, exact_int}` minimisé par `Engine<MaxSat, Objective::minimize>`) au lieu d’un scalaire `double` ; utiliser `satisfied_weight()` ou `satisfied_weight_int()` pour le poids satisfait.',
+        '- **`ga/alloc_tracker.hpp`** : définir `#define GA_ALLOC_TRACKER_IMPLEMENTATION` dans exactement une unité de traduction d’un exécutable pour installer les surcharges globales `operator new`/`delete` (sûr par défaut en multi-TU).',
+        '- **Problèmes avec `Workspace`** : dès qu’un problème déclare `struct Workspace`, ses crochets doivent être qualifiés `const` (les problèmes legacy sans `Workspace` restent inchangés).', '',
         '## Courbe anytime 3 versions : V3.1 (`3dd7cca`) vs V4-R0 (`9e70d62`) vs V4-R2 (12 TSPLIB × 3 graines = 36 essais / budget)', '',
         '| Budget | V3.1 (`3dd7cca`) | V4-R0 (`9e70d62`) | V4-R2 (durcie) |',
         '|---:|---:|---:|---:|',
@@ -497,8 +559,8 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
         '',
         '## Contrôles mémoire, concurrence, intégrité et export CodinGame', '',
         '- **3 suites CTest (`tests/test.cpp`, `tests/audit_test.cpp` Rounds 1+2, `tests/multitu_a.cpp`+`multitu_b.cpp`)** : **MAX-SAT** (séparation de domaine invariante à l’ordre, rejet propre des débordements `int64_t` sans UB, Neumaier haute dynamique, PX BFS tické), **Cœur** (`has_best_` à `INT64_MAX`/`INT64_MIN`, rejet compile-time de tout hook `Workspace` non-`const`, récupération sur saturation d’initialisation, garde `Budget::slice()`, durabilité sur exceptions `Engine` & `IslandEngine`), **TSP** (oracle combinatoire graphe-union $G_u$ sur 300 paires, fuzzing métamorphique rotations/inversions/réétiquetages, ticks GPX2, garde `last_arm_valid` sur coupure budget), **CVRP** (vérification directe du cache Top-3 et des listes chaînées de production via `improve_observed`, test de mutation validé, `Split` Double-Double 106 bits à ratio $10^{14}$), **LinkageTree/GOMEA** (repli élite FI déceptif, alphabet $K \\ge 2$, validation bornes, rollback sur exception), **L-SHADE** (LPSR bit-pour-bit invariant au découpage de budgets), **BRKGA-IPR** (0 décodage redondant), **QAP** (oracle matrice complète Taillard $O(1)$ asymétrique + diagonales non nulles), **Multi-TU & `alloc_tracker`** (édition de liens 2 TU, `std::get_new_handler()` sur `nothrow`).',
-        '- **Sanitizers** : AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`) et ThreadSanitizer (`-fsanitize=thread`) — 3/3 suites CTest passées (0 fuite, 0 UB, 0 data race), journal horodaté par `headers_digest` dans `benchmarks/v4/sanitizers.txt`.',
-        '- **Intégrité du rapport & CI** : `python3 -O benchmarks/v4/report.py --check` et suite de mutations `tests/test_report_integrity.py` (7 falsifications rejetées par `ValueError`) + workflow GitHub Actions `.github/workflows/ci.yml`.',
+        '- **Sanitizers (mode fail-fast)** : AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`, `-fno-sanitize-recover=undefined`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`) et ThreadSanitizer (`-fsanitize=thread`, `TSAN_OPTIONS=halt_on_error=1`) — 3/3 suites CTest passées (0 fuite, 0 UB, 0 data race), journal horodaté par `headers_digest` dans `benchmarks/v4/sanitizers.txt`. Note : les preuves de 0 allocation chaude proviennent des builds Release et ASan+UBSan (non de TSan, où les opérateurs globaux de `alloc_tracker.hpp` sont désactivés pour compatibilité avec la runtime statique TSan).',
+        '- **Intégrité du rapport & CI** : `python3 -O benchmarks/v4/report.py --check` (vérification de la grille cartésienne exacte instances × graines × variantes, hashes de corpus et types entiers) et suite de mutations `tests/test_report_integrity.py` (13 falsifications rejetées par `ValueError`) + workflow GitHub Actions `.github/workflows/ci.yml`.',
         f'- **Export autonome CodinGame** : [codingame/travelling_salesman.cpp](../codingame/travelling_salesman.cpp) et copie figée [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**{standalone["source_bytes"]:,} octets**, soit {100000 - standalone["source_bytes"]:,} octets de marge sous la limite CodinGame de 100 000 octets ; compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic ; longueur **{standalone["length"]:.3f}** sur `final-1-uniform-300` en **{standalone["wall"]:.4f} s**).', '',
         '## Reproduire la campagne V4', '',
         '```sh',

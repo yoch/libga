@@ -2041,6 +2041,190 @@ static int audit_r2_untouched() {
     return 0;
 }
 
+// ============================================================================
+// SECTION 10 (FINAL STABILIZATION): SCORED-ONLY RECOMBINE & EXTREME BOUNDS
+// ============================================================================
+namespace {
+// Minimal Problem exposing EXCLUSIVELY: Workspace + const initialize + const evaluate + scored const recombine.
+// Intentionally exposes NO unscored recombine, NO crossover, and NO mutate (FINAL-01).
+struct ScoredRecombineOnlyProblem {
+    struct Workspace {
+        mutable std::uint64_t scored_calls = 0;
+        mutable bool scores_matched = true;
+    };
+    Workspace make_workspace() const { return {}; }
+    std::size_t size() const noexcept { return 4; }
+    void initialize(ga::Genes x, Workspace&, ga::Random& rng, std::size_t) const {
+        for (int& g : x) g = int(rng.index(10));
+    }
+    double evaluate(ga::ConstGenes x, Workspace&) const noexcept {
+        double s = 0.0;
+        for (int g : x) s += double(g * g);
+        return s;
+    }
+    void recombine(ga::ConstGenes a, double fa, ga::ConstGenes b, double fb,
+                   ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget&) const noexcept {
+        ++ws.scored_calls;
+        double ea = 0.0, eb = 0.0;
+        for (int g : a) ea += double(g * g);
+        for (int g : b) eb += double(g * g);
+        if (fa != ea || fb != eb) ws.scores_matched = false;
+        const auto elite = (fa <= fb) ? a : b;
+        const auto other = (fa <= fb) ? b : a;
+        for (std::size_t i = 0; i < out.size; ++i) {
+            out[i] = (rng.unit() < 0.7) ? elite[i] : other[i];
+        }
+        if (rng.unit() < 0.25) out[rng.index(out.size)] = int(rng.index(10));
+    }
+};
+static_assert(ga::detail::HasRecombineScoredWs<ScoredRecombineOnlyProblem>::value, "must detect scored recombine");
+static_assert(!ga::detail::HasRecombineWs<ScoredRecombineOnlyProblem>::value, "must not have unscored ws recombine");
+static_assert(!ga::detail::HasRecombinePlain<ScoredRecombineOnlyProblem>::value, "must not have plain recombine");
+} // namespace
+
+static int audit_final() {
+    ga::Random rng(202612);
+
+    // FINAL-01: Engine & IslandEngine compile and run with a Problem exposing ONLY scored recombine(a, fa, b, fb, ...)
+    {
+        const ScoredRecombineOnlyProblem prob;
+        ga::Config cfg; cfg.population = 8; cfg.diversity = false;
+        ga::Engine<const ScoredRecombineOnlyProblem> eng(prob, 17, cfg);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(200);
+        eng.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(eng.has_best() && eng.workspace().scored_calls > 50 && eng.workspace().scores_matched);
+
+        ga::IslandConfig ic; ic.islands = 3; ic.migration_work = 25; ic.base = cfg;
+        ga::IslandEngine<const ScoredRecombineOnlyProblem> ie(prob, 19, ic);
+        const auto a1 = ga::alloc::current();
+        ga::Budget bi(240);
+        ie.run(bi);
+        CHECK(ga::alloc::current() == a1);
+        CHECK(ie.has_best());
+        for (std::size_t m = 0; m < 3; ++m) {
+            CHECK(ie.island(m).workspace().scored_calls > 0 && ie.island(m).workspace().scores_matched);
+        }
+    }
+
+    // FINAL-02: Extreme continuous bounds robustness ([-1e308, 1e308], [1.5e308, 1.7e308], degenerate, ultra-narrow)
+    {
+        struct BoxSpec { double lo, hi; };
+        const BoxSpec specs[] = {
+            {-1e308, 1e308},                         // Opposite signs: hi - lo overflows double
+            {1.5e308, 1.7e308},                      // Same sign near DBL_MAX: lo + hi overflows double
+            {-1.7e308, -1.5e308},                    // Negative near -DBL_MAX: lo + hi overflows -inf
+            {42.0, 42.0},                            // Degenerate lo == hi
+            {1.0, 1.0 + 1e-15},                      // Ultra-narrow near machine epsilon
+            {-1e-300, 1e-300},                       // Tiny sub-range
+            {0.0, std::numeric_limits<double>::max()} // Exact DBL_MAX upper bound
+        };
+
+        // 1. Direct operator verification: clamp_box, safe_midpoint, safe_lerp, SBX, poly mutation, Laplace, PCX
+        for (const auto& sp : specs) {
+            const double mid = ga::real::safe_midpoint(sp.lo, sp.hi);
+            CHECK(std::isfinite(mid) && mid >= sp.lo && mid <= sp.hi);
+            for (double bad : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()}) {
+                const double cl = ga::real::clamp_box(bad, sp.lo, sp.hi);
+                CHECK(std::isfinite(cl) && cl >= sp.lo && cl <= sp.hi);
+            }
+            std::vector<double> p0(6), p1(6), p2(6), out(6), scratch(12);
+            for (std::size_t i = 0; i < 6; ++i) {
+                p0[i] = ga::real::safe_lerp(sp.lo, sp.hi, rng.unit());
+                p1[i] = ga::real::safe_lerp(sp.lo, sp.hi, rng.unit());
+                p2[i] = ga::real::safe_lerp(sp.lo, sp.hi, rng.unit());
+                CHECK(std::isfinite(p0[i]) && p0[i] >= sp.lo && p0[i] <= sp.hi);
+            }
+            auto check_vec = [&](std::vector<double> const& v) {
+                for (double c : v) if (!std::isfinite(c) || c < sp.lo || c > sp.hi) return false;
+                return true;
+            };
+            ga::real::sbx_crossover({p0.data(), 6}, {p1.data(), 6}, {out.data(), 6}, sp.lo, sp.hi, 10.0, rng);
+            CHECK(check_vec(out));
+            ga::real::polynomial_mutation({out.data(), 6}, sp.lo, sp.hi, 1.0, 20.0, rng);
+            CHECK(check_vec(out));
+            ga::real::laplace_crossover({p0.data(), 6}, {p1.data(), 6}, {out.data(), 6}, sp.lo, sp.hi, 0.5, rng);
+            CHECK(check_vec(out));
+            ga::real::pcx_crossover({p0.data(), 6}, {p1.data(), 6}, {p2.data(), 6}, {out.data(), 6}, {scratch.data(), 12},
+                                    sp.lo, sp.hi, 0.1, 0.1, rng);
+            CHECK(check_vec(out));
+        }
+
+        // 2. LShade with strict coordinate-verifying evaluator across mixed extreme bounds (constant & varying objective)
+        struct ExtremeBoundsProblem {
+            std::vector<double> lo, hi;
+            mutable bool all_valid = true;
+            mutable std::uint64_t calls = 0;
+            bool constant_obj = false;
+            std::size_t size() const noexcept { return lo.size(); }
+            double lower(std::size_t d) const noexcept { return lo[d]; }
+            double upper(std::size_t d) const noexcept { return hi[d]; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                ++calls;
+                for (std::size_t d = 0; d < lo.size(); ++d) {
+                    if (!std::isfinite(x[d]) || x[d] < lo[d] || x[d] > hi[d]) all_valid = false;
+                }
+                if (constant_obj) return 1.0;
+                // Scale-free distance to midpoint (guaranteed finite even at 1e308)
+                double score = 0.0;
+                for (std::size_t d = 0; d < lo.size(); ++d) {
+                    const double m = ga::real::safe_midpoint(lo[d], hi[d]);
+                    const double half_s = 0.5 * hi[d] - 0.5 * lo[d];
+                    if (half_s > 0.0) {
+                        const double rel = (0.5 * x[d] - 0.5 * m) / half_s;
+                        score += rel * rel;
+                    }
+                }
+                return score;
+            }
+        };
+
+        for (bool const_obj : {true, false}) {
+            ExtremeBoundsProblem ep;
+            ep.lo = {-1e308, 1.5e308, -1.7e308, 42.0, 1.0, -1e-300, 0.0};
+            ep.hi = { 1e308, 1.7e308, -1.5e308, 42.0, 1.0 + 1e-15, 1e-300, std::numeric_limits<double>::max()};
+            ep.constant_obj = const_obj;
+            ga::real::LShadeConfig lc;
+            lc.init_pop = 16; lc.min_pop = 4; lc.lpsr_evaluations = 120;
+            ga::real::LShade<ExtremeBoundsProblem> ls(ep, 42 + int(const_obj), lc);
+            const auto a0 = ga::alloc::current();
+            ga::Budget bl(120);
+            ls.run(bl);
+            CHECK(ga::alloc::current() == a0);
+            CHECK(ep.calls == 120 && ep.all_valid && ls.has_best());
+            for (std::size_t d = 0; d < ep.size(); ++d) {
+                const double bd = ls.best()[d];
+                CHECK(std::isfinite(bd) && bd >= ep.lo[d] && bd <= ep.hi[d]);
+            }
+        }
+
+        // 3. LShade buffer dimension & archive size overflow rejection
+        struct HugeDimProb {
+            std::size_t dim;
+            std::size_t size() const noexcept { return dim; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate(ga::View<const double>) const noexcept { return 0.0; }
+        };
+        bool threw_dim = false, threw_pop = false;
+        try {
+            HugeDimProb hp{std::numeric_limits<std::size_t>::max() / 2};
+            ga::real::LShade<HugeDimProb> bad(hp, 1);
+        } catch (std::invalid_argument const&) { threw_dim = true; }
+        try {
+            HugeDimProb hp{4};
+            ga::real::LShadeConfig lc; lc.init_pop = std::size_t(1) << 40;
+            ga::real::LShade<HugeDimProb> bad(hp, 1, lc);
+        } catch (std::invalid_argument const&) { threw_pop = true; }
+        CHECK(threw_dim && threw_pop);
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -2051,6 +2235,7 @@ int main() {
     if (audit_r2_tsp() != 0) return 1;
     if (audit_r2_cvrp() != 0) return 1;
     if (audit_r2_untouched() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2).\n";
+    if (audit_final() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final).\n";
     return 0;
 }
