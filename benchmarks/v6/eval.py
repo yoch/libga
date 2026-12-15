@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""Reproducible V5+V6 benchmark campaign with independent verification and zero-allocation checks."""
-import argparse, hashlib, json, math, platform, random, statistics, subprocess, time
+"""Reproducible V5+V6 benchmark campaign with independent verification, raw per-run provenance, and zero-allocation checks."""
+import argparse, hashlib, json, math, os, platform, random, statistics, subprocess, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[1]
 DATA = REPO / 'benchmarks/data'
+
+CORPUS_FILES = (
+    'benchmarks/data/pfsp-50x10.txt',
+    'benchmarks/data/pfsp-100x10.txt',
+    'benchmarks/data/vrptw-solomon50.txt',
+    'benchmarks/data/vrptw-solomon100.txt',
+    'benchmarks/data/gcp-120-k10.col',
+    'benchmarks/data/gcp-dsjc140-k18.col',
+    'benchmarks/data/ranking-bm25f-50q.txt',
+    'benchmarks/v2/data/final-1-uniform-300.txt',
+)
 
 
 def sha256_file(p: Path) -> str:
@@ -107,14 +118,18 @@ def main():
     cg_bin = args.standalone.resolve()
     comp = subprocess.run(['c++', '--version'], capture_output=True, text=True, check=True).stdout.splitlines()[0]
 
+    binaries_map = {
+        name: sha256_file(b / name)
+        for name in ('tsp', 'pfsp', 'vrptw', 'gcp', 'ranking', 'surrogate')
+    }
+    corpus_map = {rel: sha256_file(REPO / rel) for rel in CORPUS_FILES}
+
     results = {
         'platform': platform.platform(),
         'machine': platform.machine(),
         'compiler': comp,
-        'binaries': {
-            name: sha256_file(b / name)
-            for name in ('tsp', 'pfsp', 'vrptw', 'gcp', 'ranking', 'surrogate')
-        },
+        'binaries': binaries_map,
+        'corpus_sha256': corpus_map,
     }
 
     # 1. Sparse TSP (N=2500 & N=4000, strictly above DENSE_LIMIT=2000): GA vs Multi-start Local Search
@@ -123,7 +138,7 @@ def main():
         rng = random.Random(gseed)
         pts = [(round(rng.uniform(0, 10000)), round(rng.uniform(0, 10000))) for _ in range(n)]
         raw = f'{n}\n' + ''.join(f'{x} {y}\n' for x, y in pts)
-        ga_l, loc_l, gpx_s = [], [], []
+        ga_l, loc_l, gpx_s, runs = [], [], [], []
         for seed in [701, 702, 703]:
             res_s = {}
             for mode in (['ga', 'local'] if (seed & 1) else ['local', 'ga']):
@@ -136,15 +151,22 @@ def main():
                     raise ValueError(f'Sparse TSP check failed on N={n}: {st}')
                 verify_tsp(r.stdout, pts, st['length'])
                 res_s[mode] = st
-            ga_l.append(res_s['ga']['length'])
-            loc_l.append(res_s['local']['length'])
-            gpx_s.append(res_s['ga'].get('gpx_success', 0))
+            gl = res_s['ga']['length']
+            ll = res_s['local']['length']
+            gs = res_s['ga'].get('gpx_success', 0)
+            gain = 100.0 * (1.0 - gl / ll)
+            ga_l.append(gl); loc_l.append(ll); gpx_s.append(gs)
+            runs.append({
+                'seed': seed, 'ga_length': gl, 'local_length': ll,
+                'gain_percent': gain, 'gpx_success': gs, 'sparse': True, 'loop_allocations': 0,
+            })
         sparse_tsp.append({
             'name': f'sparse-uniform-{n}', 'n': n, 'seconds': sec, 'seeds': 3,
             'local_mean': statistics.mean(loc_l), 'ga_mean': statistics.mean(ga_l),
-            'mean_gain_percent': statistics.mean(100.0 * (1.0 - g / l) for g, l in zip(ga_l, loc_l)),
+            'mean_gain_percent': statistics.mean(r['gain_percent'] for r in runs),
             'mean_gpx_success': statistics.mean(gpx_s),
             'sparse': True, 'zero_hot_allocations': True,
+            'runs': runs,
         })
     results['sparse_tsp'] = sparse_tsp
 
@@ -155,7 +177,7 @@ def main():
         toks = list(map(int, raw.split()))
         n_j, m_m = toks[0], toks[1]
         proc = [toks[2 + i * m_m:2 + (i + 1) * m_m] for i in range(n_j)]
-        c_full, c_nols = [], []
+        c_full, c_nols, runs = [], [], []
         for seed in range(201, 206):
             r1 = subprocess.run([str(b / 'pfsp'), '--seed', str(seed), '--seconds', str(sec), '--json'],
                                 input=raw, capture_output=True, text=True, check=True)
@@ -164,14 +186,20 @@ def main():
             s1, s2 = json.loads(r1.stderr), json.loads(r2.stderr)
             if s1['loop_allocations'] != 0 or s2['loop_allocations'] != 0:
                 raise ValueError('PFSP non-zero allocs')
-            c_full.append(verify_pfsp(r1.stdout, n_j, m_m, proc, s1['makespan']))
-            c_nols.append(verify_pfsp(r2.stdout, n_j, m_m, proc, s2['makespan']))
+            cf = verify_pfsp(r1.stdout, n_j, m_m, proc, s1['makespan'])
+            cn = verify_pfsp(r2.stdout, n_j, m_m, proc, s2['makespan'])
+            c_full.append(cf); c_nols.append(cn)
+            runs.append({
+                'seed': seed, 'full_makespan': cf, 'no_ls_makespan': cn,
+                'gain_percent': 100.0 * (1.0 - cf / cn), 'loop_allocations': 0,
+            })
         pfsp_res.append({
             'name': fname.replace('.txt', ''), 'jobs': n_j, 'machines': m_m, 'seconds': sec, 'seeds': 5,
             'full_mean': statistics.mean(c_full), 'full_min': min(c_full),
             'no_ls_mean': statistics.mean(c_nols),
-            'mean_gain_percent': statistics.mean(100.0 * (1.0 - a / n) for a, n in zip(c_full, c_nols)),
+            'mean_gain_percent': statistics.mean(r['gain_percent'] for r in runs),
             'zero_hot_allocations': True,
+            'runs': runs,
         })
     results['pfsp'] = pfsp_res
 
@@ -183,7 +211,7 @@ def main():
         n_c, cap = int(lines[0][0]), int(lines[0][1])
         dep = (float(lines[1][0]), float(lines[1][1]), 0, float(lines[1][2]), float(lines[1][3]), float(lines[1][4]))
         nodes = [dep] + [(float(l[0]), float(l[1]), int(l[2]), float(l[3]), float(l[4]), float(l[5])) for l in lines[2:]]
-        d_full, d_nols, r_full, feas_cnt = [], [], [], 0
+        d_full, d_nols, r_full, runs, feas_cnt = [], [], [], [], 0
         for seed in range(301, 306):
             r1 = subprocess.run([str(b / 'vrptw'), '--seed', str(seed), '--seconds', str(sec), '--json'],
                                 input=raw, capture_output=True, text=True, check=True)
@@ -194,16 +222,23 @@ def main():
                 raise ValueError('VRPTW non-zero allocs')
             dist1, tw1 = verify_vrptw(r1.stdout, nodes, cap, s1['distance'], s1['time_warp'])
             dist2, tw2 = verify_vrptw(r2.stdout, nodes, cap, s2['distance'], s2['time_warp'])
-            d_full.append(dist1); d_nols.append(dist2); r_full.append(s1['routes'])
-            if tw1 <= 1e-9:
+            feas = (tw1 <= 1e-9 and s1.get('capacity_excess', 0) == 0 and s1.get('feasible') is True)
+            if feas:
                 feas_cnt += 1
+            d_full.append(dist1); d_nols.append(dist2); r_full.append(s1['routes'])
+            runs.append({
+                'seed': seed, 'full_dist': dist1, 'full_routes': s1['routes'], 'full_tw': tw1,
+                'feasible': feas, 'no_ls_dist': dist2, 'no_ls_tw': tw2,
+                'gain_percent': 100.0 * (1.0 - dist1 / dist2), 'loop_allocations': 0,
+            })
         vrptw_res.append({
             'name': fname.replace('.txt', ''), 'customers': n_c, 'capacity': cap, 'seconds': sec, 'seeds': 5,
             'full_mean_dist': statistics.mean(d_full), 'full_min_dist': min(d_full),
             'full_mean_routes': statistics.mean(r_full), 'feasible_runs': feas_cnt,
             'no_ls_mean_dist': statistics.mean(d_nols),
-            'mean_gain_percent': statistics.mean(100.0 * (1.0 - a / n) for a, n in zip(d_full, d_nols)),
+            'mean_gain_percent': statistics.mean(r['gain_percent'] for r in runs),
             'zero_hot_allocations': True,
+            'runs': runs,
         })
     results['vrptw'] = vrptw_res
 
@@ -221,18 +256,23 @@ def main():
                 V = int(toks[2]); K = int(toks[4])
             elif toks[0] == 'e':
                 u, v = int(toks[1]) - 1, int(toks[2]) - 1
-                if u != v:
-                    edges.append((min(u, v), max(u, v)))
+                if u == v:
+                    raise ValueError('self-loop in GCP corpus')
+                edges.append((min(u, v), max(u, v)))
         edges = sorted(set(edges))
-        c_hea, c_uni, c_tabu = [], [], []
+        c_hea, c_uni, c_tabu, runs = [], [], [], []
         for seed in range(401, 406):
-            for extra, bucket in [([], c_hea), (['--uniform-crossover'], c_uni), (['--mode', 'tabu'], c_tabu)]:
+            row = {'seed': seed, 'loop_allocations': 0}
+            for extra, bucket, key in [([], c_hea, 'hea_conflicts'), (['--uniform-crossover'], c_uni, 'uniform_conflicts'), (['--mode', 'tabu'], c_tabu, 'tabu_conflicts')]:
                 r = subprocess.run([str(b / 'gcp'), '--seed', str(seed), '--seconds', str(sec), '--json'] + extra,
                                    input=raw, capture_output=True, text=True, check=True)
                 st = json.loads(r.stderr)
                 if st['loop_allocations'] != 0:
                     raise ValueError('GCP non-zero allocs')
-                bucket.append(verify_gcp(r.stdout, V, K, edges, st['conflicts']))
+                c_val = verify_gcp(r.stdout, V, K, edges, st['conflicts'])
+                bucket.append(c_val)
+                row[key] = c_val
+            runs.append(row)
         gcp_res.append({
             'name': fname.replace('.col', ''), 'vertices': V, 'edges': len(edges), 'colors': K,
             'seconds': sec, 'seeds': 5,
@@ -240,24 +280,30 @@ def main():
             'uniform_mean_conflicts': statistics.mean(c_uni), 'uniform_zero_runs': sum(x == 0 for x in c_uni),
             'tabu_mean_conflicts': statistics.mean(c_tabu), 'tabu_zero_runs': sum(x == 0 for x in c_tabu),
             'zero_hot_allocations': True,
+            'runs': runs,
         })
     results['gcp'] = gcp_res
 
-    # 5. Ranking Calibration (ranking-bm25f-50q.txt, 200 real evals x 5 seeds across all 6 solvers)
+    # 5. Ranking Calibration (ranking-bm25f-50q.txt, exact 200 real evals x 5 seeds across all 6 solvers)
     rk_raw = (DATA / 'ranking-bm25f-50q.txt').read_text()
     rk_solvers = {}
     for sol in ('lshade', 'sepcma', 'brkga', 'bo', 'sa-lshade', 'sa-sepcma'):
-        vals, sqs = [], []
+        vals, sqs, runs = [], [], []
         for seed in range(501, 506):
             r = subprocess.run([str(b / 'ranking'), '--solver', sol, '--work', '200', '--seed', str(seed), '--json'],
                                input=rk_raw, capture_output=True, text=True, check=True)
             st = json.loads(r.stderr)
-            if st['loop_allocations'] != 0:
-                raise ValueError(f'Ranking {sol} non-zero allocs')
+            if st['loop_allocations'] != 0 or st['evaluations'] != 200:
+                raise ValueError(f'Ranking {sol} failed strict 200-eval/zero-alloc check: {st}')
             vals.append(st['ndcg']); sqs.append(st.get('surrogate_queries', 0))
+            runs.append({
+                'seed': seed, 'ndcg': st['ndcg'], 'evaluations': st['evaluations'],
+                'surrogate_queries': st.get('surrogate_queries', 0), 'loop_allocations': 0,
+            })
         rk_solvers[sol] = {
             'mean_ndcg': statistics.mean(vals), 'max_ndcg': max(vals),
             'mean_surrogate_queries': statistics.mean(sqs), 'zero_hot_allocations': True,
+            'runs': runs,
         }
     results['ranking_200evals'] = {'work': 200, 'seeds': 5, 'solvers': rk_solvers}
 
@@ -266,7 +312,7 @@ def main():
     for bench in ('hartmann6', 'oscillator8', 'ackley10', 'rosenbrock10'):
         surr_bench[bench] = {}
         for sol in ('bo', 'sa-lshade', 'sa-sepcma', 'lshade', 'sepcma'):
-            vals, sqs = [], []
+            vals, sqs, runs = [], [], []
             for seed in range(601, 606):
                 r = subprocess.run([str(b / 'surrogate'), '--benchmark', bench, '--solver', sol,
                                     '--work', '150', '--seed', str(seed), '--json'],
@@ -275,9 +321,14 @@ def main():
                 if st['loop_allocations'] != 0 or st['evaluations'] != 150:
                     raise ValueError(f'Surrogate {bench}/{sol} failed check: {st}')
                 vals.append(st['best_score']); sqs.append(st.get('surrogate_queries', 0))
+                runs.append({
+                    'seed': seed, 'best_score': st['best_score'], 'evaluations': st['evaluations'],
+                    'surrogate_queries': st.get('surrogate_queries', 0), 'loop_allocations': 0,
+                })
             surr_bench[bench][sol] = {
                 'mean': statistics.mean(vals), 'median': statistics.median(vals), 'min': min(vals),
                 'mean_surrogate_queries': statistics.mean(sqs), 'zero_hot_allocations': True,
+                'runs': runs,
             }
     results['surrogate_150evals'] = {'work': 150, 'seeds': 5, 'benchmarks': surr_bench}
 
@@ -291,8 +342,9 @@ def main():
     t0 = time.perf_counter()
     res_cg = subprocess.run([str(cg_bin)], input=raw_f1, capture_output=True, check=True)
     wall_cg = time.perf_counter() - t0
-    cg_len = verify_tsp(res_cg.stdout.decode(), f1_pts, math.dist(f1_pts[0], f1_pts[1]) * 0 + sum(
-        math.dist(f1_pts[i], f1_pts[j]) for i, j in zip(list(map(int, res_cg.stdout.split())), list(map(int, res_cg.stdout.split()))[1:])))
+    cg_route = list(map(int, res_cg.stdout.split()))
+    cg_len = verify_tsp(res_cg.stdout.decode(), f1_pts, sum(
+        math.dist(f1_pts[i], f1_pts[j]) for i, j in zip(cg_route, cg_route[1:])))
     src_bytes = cg_src.read_bytes()
     standalone = {
         'source_file': 'codingame/travelling_salesman_v5.cpp',
@@ -307,7 +359,7 @@ def main():
     }
     (ROOT / 'standalone.json').write_text(json.dumps(standalone, indent=2) + '\n')
 
-    # Provenance & structured sanitizers.txt
+    # Provenance & structured fail-fast sanitizers.txt
     headers = sorted((REPO / 'include').rglob('*.hpp'))
     headers_sha = {str(h.relative_to(REPO)): sha256_file(h) for h in headers}
     headers_digest = hashlib.sha256(json.dumps(headers_sha, sort_keys=True).encode()).hexdigest()
@@ -315,17 +367,23 @@ def main():
         'platform': platform.platform(),
         'machine': platform.machine(),
         'compiler': comp,
-        'tsp_sha256': sha256_file(b / 'tsp'),
+        'tsp_sha256': binaries_map['tsp'],
+        'binaries_sha256': dict(binaries_map),
+        'corpus_sha256': dict(corpus_map),
         'standalone_sha256': sha256_file(cg_bin),
         'headers_digest': headers_digest,
         'headers_sha256': headers_sha,
     }
     (ROOT / 'provenance.json').write_text(json.dumps(prov, indent=2) + '\n')
 
-    san_out = subprocess.run(['ctest', '--test-dir', str(args.build_san), '--output-on-failure'],
-                             capture_output=True, text=True, check=True).stdout
-    tsan_out = subprocess.run(['ctest', '--test-dir', str(args.build_tsan), '--output-on-failure'],
-                              capture_output=True, text=True, check=True).stdout
+    san_env = dict(os.environ, ASAN_OPTIONS='halt_on_error=1', UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
+    tsan_env = dict(os.environ, TSAN_OPTIONS='halt_on_error=1')
+    san_out = subprocess.run(['ctest', '--test-dir', str(args.build_san), '--output-on-failure', '--verbose'],
+                             capture_output=True, text=True, env=san_env, check=True).stdout
+    tsan_out = subprocess.run(['ctest', '--test-dir', str(args.build_tsan), '--output-on-failure', '--verbose'],
+                              capture_output=True, text=True, env=tsan_env, check=True).stdout
+    san_out = san_out.replace(str(args.build_san.resolve()), 'build-san')
+    tsan_out = tsan_out.replace(str(args.build_tsan.resolve()), 'build-tsan')
     san_txt = (
         f'headers_digest: {headers_digest}\n'
         f'tsp_sha256: {prov["tsp_sha256"]}\n'

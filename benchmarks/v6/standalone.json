@@ -3,9 +3,9 @@
   "source_bytes": 99397,
   "under_100kb_limit": true,
   "source_sha256": "fae3ff31a1d8f4253ab21f39a5037a3d46ab518f4c6bcf72915accf8aee02f5a",
-  "binary_sha256": "2bb2cd4b92452cb2796bd9031c81b441d5ff91ee49af84ae27caf747ba1aad19",
+  "binary_sha256": "d24a94cd16039bf4a53fd54c56a4611b5a219a8d94e10a929f6ebef99fb44069",
   "instance": "final-1-uniform-300",
-  "wall": 4.999633542000083,
+  "wall": 4.802659500011941,
   "length": 130239.82218807984,
   "stderr_empty": true
 }

@@ -18,17 +18,18 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify_provenance(repo: Path, root: Path) -> dict:
+def verify_provenance(repo: Path, root: Path, frozen: bool = False) -> dict:
     prov_path = root / 'provenance.json'
     require(prov_path.is_file(), f'missing provenance file: {prov_path}')
     prov = json.loads(prov_path.read_text())
     for key in ('v3_tsp_sha256', 'v4_r0_tsp_sha256', 'v4_tsp_sha256', 'v4_standalone_sha256', 'headers_digest', 'headers_sha256'):
         require(key in prov and bool(prov[key]), f'provenance missing key: {key}')
 
-    disk_headers = sorted((repo / 'include').rglob('*.hpp'))
-    disk_map = {str(h.relative_to(repo)): sha256_file(h) for h in disk_headers}
-    require(disk_map == prov['headers_sha256'], 'header SHA-256 mismatch between include/ on disk and provenance.json')
-    expected_digest = hashlib.sha256(json.dumps(disk_map, sort_keys=True).encode()).hexdigest()
+    if not frozen:
+        disk_headers = sorted((repo / 'include').rglob('*.hpp'))
+        disk_map = {str(h.relative_to(repo)): sha256_file(h) for h in disk_headers}
+        require(disk_map == prov['headers_sha256'], 'header SHA-256 mismatch between include/ on disk and provenance.json')
+    expected_digest = hashlib.sha256(json.dumps(prov['headers_sha256'], sort_keys=True).encode()).hexdigest()
     require(prov['headers_digest'] == expected_digest, 'provenance headers_digest mismatch')
     return prov
 
@@ -313,9 +314,9 @@ def verify_new_apps(root: Path, prov: dict) -> dict:
     return new_apps
 
 
-def run_report(repo: Path, check_only: bool = False) -> dict:
+def run_report(repo: Path, check_only: bool = False, frozen: bool = False) -> dict:
     root = repo / 'benchmarks/v4'
-    prov = verify_provenance(repo, root)
+    prov = verify_provenance(repo, root, frozen=frozen)
     val, standalone = verify_validation_and_standalone(repo, root, prov)
     verify_sanitizers(root, prov)
     fin_48s = analyze_paired(root / 'results/final.jsonl', root, prov, expected_work=0)
@@ -583,8 +584,9 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
     p.add_argument('--check', action='store_true', help='Verify integrity without rewriting docs/summary')
+    p.add_argument('--frozen', action='store_true', help='Verify frozen V4 historical snapshot without requiring include/ on disk to equal V4 headers')
     args = p.parse_args()
-    summary = run_report(args.repo.resolve(), check_only=args.check)
+    summary = run_report(args.repo.resolve(), check_only=args.check, frozen=args.frozen)
     print(json.dumps(summary, indent=2))
 
 

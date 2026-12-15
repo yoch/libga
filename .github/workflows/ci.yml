@@ -31,6 +31,15 @@ jobs:
             cxx_flags: "-Werror"
             linker_flags: ""
             run_validate: false
+          - name: Linux Clang Debug (-Werror)
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            build_type: Debug
+            sanitize: "OFF"
+            cxx_flags: "-Werror"
+            linker_flags: ""
+            run_validate: false
           - name: Linux Clang ASan+UBSan
             os: ubuntu-latest
             cc: clang
@@ -98,5 +107,7 @@ jobs:
           python3 tests/validate.py --build build --standalone build/standalone_tsp --output build/validation.json
           python3 benchmarks/v6/report.py --check > /dev/null
           python3 -O benchmarks/v6/report.py --check > /dev/null
+          python3 benchmarks/v4/report.py --frozen --check > /dev/null
+          python3 -O benchmarks/v4/report.py --frozen --check > /dev/null
           python3 tests/test_report_integrity.py
           python3 -O tests/test_report_integrity.py
