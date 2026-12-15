@@ -185,11 +185,12 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
     // Check uniqueness against all slots != skip; populate child_dist_ when tracking diversity.
     bool is_duplicate(ConstGenes x, std::size_t skip) {
         for (std::size_t i = 0; i < count_; ++i) {
+            if (i == skip) continue;
             if (track_diversity_) {
                 const double d = distance(x, readonly(individual(i)));
-                if (i != skip && d == 0) { ++stats.duplicates; return true; }
+                if (d == 0) { ++stats.duplicates; return true; }
                 child_dist_[i] = d;
-            } else if (i != skip && same_genome(x, readonly(individual(i)))) {
+            } else if (same_genome(x, readonly(individual(i)))) {
                 ++stats.duplicates; return true;
             }
         }

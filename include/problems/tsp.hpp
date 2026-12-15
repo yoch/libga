@@ -276,7 +276,8 @@ class Tsp {
                          const Neighbor* cands, int stride, const int widths[4],
                          int max_depth, bool sorted_dist, unsigned char dlb_bit,
                          int max_nodes_per_root, bool count_three) {
-        if (max_depth < 3 || n_ < 2 * max_depth || stride <= 0) return false;
+        if (max_depth < 3 || max_depth > 5 || n_ < 2 * max_depth || stride <= 0) return false;
+        assert(max_depth <= 5);
         if (!tadj_valid_) sync_tadj(ga::readonly(x));
         bool any_moved = false;
         int t[10];
@@ -297,7 +298,7 @@ class Tsp {
                     const double d_add = nbs[q].dist;
                     if (d_add >= g_prev - 1e-10) { if (sorted_dist) break; continue; }
                     if (depth >= 2) {
-                        if (!budget.tick()) return;
+                        if (!budget.tick()) { node_budget = 0; return; }
                         --node_budget;
                     }
                     const int t_odd = nbs[q].city;
@@ -353,8 +354,8 @@ class Tsp {
         return sequential_kopt(x, cost, budget, near_.data(), k_, widths, 3, true, BIT_3OPT, 1000000, true);
     }
     bool lk_search(ga::Genes x, double& cost, ga::Budget& budget) {
-        const int depth = std::min(config_.lk_depth, n_ / 2);
-        if (depth < 4 || ka_ <= 0) return false;
+        const int depth = std::min({config_.lk_depth, 5, n_ / 2});
+        if (depth < 3 || ka_ <= 0) return false;
         const int widths[4] = {8, 6, 5, 4};
         return sequential_kopt(x, cost, budget, alpha_near_.data(), ka_, widths, depth, false, BIT_LK, 384, false);
     }
@@ -689,7 +690,8 @@ public:
         comp_head_(n_), comp_tail_(n_), comp_next_(n_), comp_size_(n_), dont_(n_), seed_dirty_(n_),
         adjacency_(n_), incidence_(n_), eu_(2 * n_), ev_(2 * n_), colour_(2 * n_), paired_u_(2 * n_), paired_v_(2 * n_),
         cycle_(2 * n_), edge_used_(2 * n_), cycle_starts_(n_ + 1), cycle_deltas_(n_) {
-        if (n_ < 1 || config.neighbours < 1) throw std::invalid_argument("positive TSP size/neighbours required");
+        if (n_ < 1 || config.neighbours < 1 || config.lk_depth < 0 || config.lk_depth > 5)
+            throw std::invalid_argument("positive TSP size/neighbours and lk_depth in 0..5 required");
         for (auto const& pt : points)
             if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) throw std::invalid_argument("non-finite TSP coordinates");
         for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
@@ -817,7 +819,7 @@ public:
             if (changed) continue;
             if (config_.relocation && !budget.stopped()) changed = or_opt(x, cost, budget);
             if (!changed && config_.three_opt > 0 && !budget.stopped()) changed = three_opt(x, cost, budget);
-            if (!changed && config_.lk_depth >= 4 && !budget.stopped()) changed = lk_search(x, cost, budget);
+            if (!changed && config_.lk_depth >= 3 && !budget.stopped()) changed = lk_search(x, cost, budget);
             if (!changed && config_.nonseq_four_opt && !budget.stopped()) changed = nonseq_four_opt(x, cost, budget);
         }
     }

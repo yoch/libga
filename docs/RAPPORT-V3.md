@@ -2,7 +2,7 @@
 
 La référence est la V2 (commit `d23b902` de `libga`, issu du commit `da2e4d2` de `yoch/archives-simulations-optimisation`).
 
-Retour de l’utilisateur sur CodinGame (27 tests) : **203 006 pour la V2 → 201 404 pour la V3** (soit **1 602 points gagnés**, **98,6 %** de l’écart au meilleur score connu **201 382**, ne laissant plus que **22 points / 0,0109 %** d’écart ; provenance : `benchmarks/v3/codingame-feedback.json`). Ces scores en ligne sont rapportés par l’utilisateur ; les mesures indépendantes ci-dessous sont locales.
+Retour de l’utilisateur sur CodinGame (27 tests, budget 5 s à horloge) : **203 006 pour la V2 → 201 404 pour la V3 pré-revue (`three_opt=20, lk_depth=5`) → 201 387 puis 201 382 pour la V3.1** (sur deux relances successives), égalant le meilleur score connu du classement (**201 382**, **1 624 points gagnés** face à la V2 ; provenance : `benchmarks/v3/codingame-feedback.json`). Ces scores en ligne sont rapportés par l’utilisateur ; les mesures indépendantes ci-dessous sont locales.
 
 Sur le corpus final apparié (8 instances de 150 à 300 villes, 3 graines, 4,8 s par essai), la V3 produit des circuits **0.050 % plus courts en moyenne** que la V2 sur 24 paires : **9 gains, 15 égalités et 0 régressions** (intervalle bootstrap hiérarchique descriptif à 95 % : **[0.009 ; 0.098] %**). La V3 atteint la **même longueur exacte sur les 3 graines pour 8/8 instances** (contre 3/8 pour la V2). Le temps extérieur maximal de la V3 est **4.8095 s** (0 dépassement de 5 s), avec **zéro allocation dans la boucle chaude** sur les 48 essais.
 
@@ -85,10 +85,10 @@ Distances `EUC_2D` arrondies (`--integer`), 5 graines (4101–4105) par instance
 
 ## Validation et fichiers
 
-- Tests C++ (`tests/test.cpp`) : propriétés EAX/OX/réparations, 3-opt (4 types), LK 4-opt/5-opt, 4-opt non-séquentiel, `prepare_distance`, moteur avec diversité et crowding, optimums exacts sur petites tailles, cas dégénérés, interruptions et affectation.
+- Tests C++ (`tests/test.cpp`) : propriétés EAX/OX/réparations, 3-opt (4 types), LK 3/4/5-opt, 4-opt non-séquentiel, `same()`, moteur avec diversité et crowding (y compris reprise d’initialisation et distances > 2), optimums exacts sur petites tailles, cas dégénérés/extrêmes, interruptions et affectation.
 - AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`) : `benchmarks/v3/sanitizers.txt` (100 % passés).
 - Reproductibilité stricte sur 10 processus neufs (`--seed 611 --work 10000000` sur `final-uniform-300.txt`) : même parcours et mêmes compteurs non temporels, longueur **13144.489** (contre 13454.354 en V2), SHA-256 `ac2a7054f381ee575d2289ebe1b6a8bf566995fd759ed845317a4ef66c6746bf`, 0 allocation dans la boucle.
-- Export autonome CodinGame : [travelling_salesman_v3.cpp](../codingame/travelling_salesman_v3.cpp) (**76,972 octets**, sous la limite CodinGame de 100 Ko), compilé avec `-std=c++17 -O3 -Wall -Wextra -Wpedantic` sans aucun diagnostic ; vérifié sur 300 villes (`benchmarks/v3/standalone.json`, longueur 130239.822 en 4.8033 s).
+- Export autonome CodinGame généré par `tools/export_codingame.py` : [travelling_salesman.cpp](../codingame/travelling_salesman.cpp) (copie figée V3.1 : [travelling_salesman_v3.cpp](../codingame/travelling_salesman_v3.cpp), **77,316 octets**, sous la limite CodinGame de 100 Ko), compilé avec `-std=c++17 -O3 -Wall -Wextra -Wpedantic` sans aucun diagnostic ; vérifié sur 300 villes (`benchmarks/v3/standalone.json`, longueur 130239.822 en 4.8039 s).
 - Versions précédentes conservées : [travelling_salesman_v2.cpp](../codingame/travelling_salesman_v2.cpp) et [travelling_salesman_v1.cpp](../codingame/versions/travelling_salesman_v1.cpp).
 
 ## Reproduire

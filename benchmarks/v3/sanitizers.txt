@@ -1,7 +1,7 @@
 Test project build-sanitize
     Start 1: correctness
-1/1 Test #1: correctness ......................   Passed   11.10 sec
+1/1 Test #1: correctness ......................   Passed   14.83 sec
 
 100% tests passed out of 1
 
-Total Test time (real) =  11.10 sec
+Total Test time (real) =  14.83 sec

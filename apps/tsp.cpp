@@ -39,8 +39,11 @@ int main(int argc, char** argv) {
         problems::TspConfig tsp_config;
 #ifndef GA_CODINGAME
         auto parse_u64 = [](std::string const& s) {
-            if (s.empty() || s[0] == '-') throw std::invalid_argument("expected unsigned integer: " + s);
-            return std::stoull(s);
+            if (s.empty() || s[0] < '0' || s[0] > '9') throw std::invalid_argument("expected unsigned integer: " + s);
+            std::size_t pos = 0;
+            const auto v = std::stoull(s, &pos);
+            if (pos != s.size()) throw std::invalid_argument("expected unsigned integer: " + s);
+            return v;
         };
         for (int i = 1; i < argc; ++i) {
             std::string key = argv[i];

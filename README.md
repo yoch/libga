@@ -2,7 +2,7 @@
 
 Bibliothèque C++17 header-only d'algorithmes génétiques / mémétiques sans dépendance externe, mono-thread, à gènes contigus, zéro allocation dans la boucle chaude et opérateurs sélectionnés à la compilation.
 
-Elle est livrée avec deux applications (voyageur de commerce hybride EAX + Held-Karp α-nearness + Lin-Kernighan 2/3/4/5-opt + 4-opt non-séquentiel + crowding, et problème d'affectation), un export autonome prêt pour CodinGame et les campagnes de benchmarks reproductibles : voir [docs/RAPPORT-V3.md](docs/RAPPORT-V3.md) (V3 : optimisations moteur, Held-Karp, LK-5 et crowding — **60/60 optimums exacts** sur 12 instances TSPLIB en 0,25 s), [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) (V2) et [docs/RAPPORT.md](docs/RAPPORT.md) (V1).
+Elle est livrée avec deux applications (voyageur de commerce hybride EAX + Held-Karp α-nearness + Lin-Kernighan 3/4-opt (5-opt configurable) + 4-opt non-séquentiel + crowding, et problème d'affectation), un export autonome prêt pour CodinGame et les campagnes de benchmarks reproductibles : voir [docs/RAPPORT-V3.md](docs/RAPPORT-V3.md) (V3 : optimisations moteur, Held-Karp, LK et crowding — **60/60 optimums exacts** sur 12 instances TSPLIB en 0,25 s, score CodinGame **201 382** rapporté), [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) (V2) et [docs/RAPPORT.md](docs/RAPPORT.md) (V1).
 
 ## Structure du dépôt
 
@@ -60,7 +60,7 @@ Le flux SplitMix64 est unique et explicitement initialisé. Une graine et un bud
 
 ## Export autonome CodinGame
 
-La version actuelle prête à soumettre est [codingame/travelling_salesman_v3.cpp](codingame/travelling_salesman_v3.cpp) (~77 Ko non minifié, sous la limite CodinGame de 100 Ko). Les [V2](codingame/travelling_salesman_v2.cpp) et [V1](codingame/versions/travelling_salesman_v1.cpp) restent conservées.
+La version courante générée par `tools/export_codingame.py` est [codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp) (copie figée V3.1 : [codingame/travelling_salesman_v3.cpp](codingame/travelling_salesman_v3.cpp), ~77 Ko non minifié, sous la limite CodinGame de 100 Ko). Les [V2](codingame/travelling_salesman_v2.cpp) et [V1](codingame/versions/travelling_salesman_v1.cpp) restent conservées.
 
 ```sh
 python3 tools/export_codingame.py

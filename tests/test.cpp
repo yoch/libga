@@ -83,16 +83,21 @@ static void three_opt_tests() {
         std::rotate(b.begin(),b.begin()+7,b.end());
         CHECK(p.same(ga::readonly(av),ga::readonly(bv)));
     }
-    // Validate input guards: negative neighbours, non-finite coordinates, overflowing distances, invalid budget.
+    // Validate input guards: negative neighbours, out-of-range lk_depth, non-finite/overflowing coordinates, invalid budget.
     auto throws_invalid=[](auto fn){ try { fn(); return false; } catch(std::invalid_argument const&) { return true; } };
     problems::TspConfig bad_cfg; bad_cfg.neighbours=-1;
     CHECK(throws_invalid([&]{ problems::Tsp bad(pts,false,bad_cfg); }));
+    problems::TspConfig bad_lk; bad_lk.lk_depth=6;
+    CHECK(throws_invalid([&]{ problems::Tsp bad(pts,false,bad_lk); }));
     std::vector<problems::Point> nan_pts={{0,0},{std::numeric_limits<double>::quiet_NaN(),1}};
     CHECK(throws_invalid([&]{ problems::Tsp bad(nan_pts); }));
+    std::vector<problems::Point> ovf_pts={{-1e308,0},{1e308,0}};
+    CHECK(throws_invalid([&]{ problems::Tsp bad(ovf_pts); }));
+    // Finite distances whose 1-tree sum overflows to +inf must remain safe (no UB/crash).
     std::vector<problems::Point> huge_pts(30);
-    for(int i=0;i<30;++i) huge_pts[i]={double(i)*1e307, double(i%3)*1e307};
-    // Must either reject overflowing distances or stay finite and safe (no UB/crash).
-    try { problems::Tsp huge(huge_pts); } catch(std::invalid_argument const&) {}
+    for(int i=0;i<30;++i) huge_pts[i]={(i%2 ? 1e307 : -1e307), double(i%3)*1e306};
+    problems::Tsp huge(huge_pts);
+    CHECK(huge.size()==30);
     CHECK(throws_invalid([&]{ ga::Budget bad(ga::Budget::Clock::now(),-1.0); }));
     CHECK(throws_invalid([&]{ ga::Budget bad(ga::Budget::Clock::now(),std::numeric_limits<double>::infinity()); }));
 }
@@ -125,16 +130,19 @@ static void engine_tests() {
             CHECK(std::equal(e.best().begin(),e.best().end(),e2.best().begin()));CHECK(e.best_score()==e2.best_score());CHECK(e.stats.children==e2.stats.children);
             if(n<=9) CHECK(std::abs(e.best_score()-exact(p))<1e-8);
         }
-        // Interrupted initialize() followed by a fresh run() must resume population initialization.
-        problems::Tsp p(points);
-        ga::Config cfg; cfg.population=8; cfg.crowding=true; cfg.diversity=true;
-        ga::Engine<problems::Tsp> resumed(p,2,cfg);
-        ga::Budget expired_b(ga::Budget::Clock::now(),0);
-        resumed.run(expired_b);
-        CHECK(p.valid(resumed.best()));CHECK(expired_b.work==0);CHECK(resumed.population_size()==1);
-        ga::Budget fresh(500000);
-        resumed.run(fresh);
-        CHECK(resumed.population_size()==8);CHECK(p.valid(resumed.best()));
+        // Interrupted initialize() followed by a fresh run() must resume population initialization
+        // in both crowding and diversity modes.
+        for(bool crowding : {false, true}) {
+            problems::Tsp p(points);
+            ga::Config cfg; cfg.population=8; cfg.crowding=crowding; cfg.diversity=!crowding;
+            ga::Engine<problems::Tsp> resumed(p,2,cfg);
+            ga::Budget expired_b(ga::Budget::Clock::now(),0);
+            resumed.run(expired_b);
+            CHECK(p.valid(resumed.best()));CHECK(expired_b.work==0);CHECK(resumed.population_size()==1);
+            ga::Budget fresh(500000);
+            resumed.run(fresh);
+            CHECK(resumed.population_size()==8);CHECK(p.valid(resumed.best()));
+        }
     }
     // Problem with unbounded distances (> 2.0) and stagnation==0 validation.
     WideDistanceProblem wp;
