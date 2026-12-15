@@ -2,7 +2,7 @@
 
 Bibliothèque C++17 header-only d'algorithmes génétiques / mémétiques sans dépendance externe, mono-thread, à gènes contigus, zéro allocation dans la boucle chaude et opérateurs sélectionnés à la compilation.
 
-Elle est livrée avec deux applications (voyageur de commerce hybride EAX + Held-Karp α-nearness + Lin-Kernighan 2/3/4/5-opt + 4-opt non-séquentiel + crowding, et problème d'affectation), un export autonome prêt pour CodinGame et les campagnes de benchmarks reproductibles : voir [docs/RAPPORT-V3.md](docs/RAPPORT-V3.md) (V3 : optimisations moteur, Held-Karp, LK-5 et crowding — **60/60 optimums exacts** sur 12 instances TSPLIB en 0,25 s), [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) (V2) et [docs/RAPPORT.md](docs/RAPPORT.md) (V1).
+Elle est livrée avec deux applications (voyageur de commerce hybride EAX + Held-Karp α-nearness + Lin-Kernighan 3/4-opt (5-opt configurable) + 4-opt non-séquentiel + crowding, et problème d'affectation), un export autonome prêt pour CodinGame et les campagnes de benchmarks reproductibles : voir [docs/RAPPORT-V3.md](docs/RAPPORT-V3.md) (V3 : optimisations moteur, Held-Karp, LK et crowding — **60/60 optimums exacts** sur 12 instances TSPLIB en 0,25 s, score CodinGame **201 382** rapporté), [docs/RAPPORT-V2.md](docs/RAPPORT-V2.md) (V2) et [docs/RAPPORT.md](docs/RAPPORT.md) (V1).
 
 ## Structure du dépôt
 
@@ -32,7 +32,7 @@ ctest --test-dir build --output-on-failure
 
 **Budget et arrêt** : arrêt par défaut à 4,8 secondes depuis l'entrée dans `main`, saisie et préparation comprises (`--seconds` change ce délai). L'horloge est monotone. La marge de 0,2 seconde vise le budget CodinGame de 5 secondes ; elle ne protège pas contre une suspension prolongée par le système. `--work` ignore l'horloge et arrête après un nombre exact de tentatives internes. Une unité de travail est une tentative de recherche locale/réparation, une arête parcourue par EAX ou un pas du moteur : les nombres ne représentent pas des FLOP et ne sont pas interchangeables entre algorithmes.
 
-**Options CLI de `tsp`** : `--json` écrit les mesures sur `stderr`. Options de comparaison : `--mode historical|local|ga`, `--crossover ox|eax|none`, `--population` (56 par défaut), `--neighbours` (24), `--mutation` (0,30), `--stagnation` (450), `--three-opt` (20 par défaut, 0 pour désactiver), `--lk-depth` (5 par défaut, 0..5), `--no-nonseq`, `--no-alpha`, `--alpha`, `--no-inc-dlb`, `--tournament`, `--crowding` (actif par défaut), `--no-crowding`, `--diversity`, `--no-diversity`, `--renewal` (actif par défaut), `--no-renewal`, `--no-relocation`.
+**Options CLI de `tsp`** : `--json` écrit les mesures sur `stderr`. Options de comparaison : `--mode historical|local|ga`, `--crossover ox|eax|none`, `--population` (56 par défaut), `--neighbours` (24), `--mutation` (0,30), `--stagnation` (450), `--three-opt` (0 par défaut, couvert par la passe LK), `--lk-depth` (4 par défaut, 0..5), `--no-nonseq`, `--no-alpha`, `--alpha`, `--no-inc-dlb`, `--tournament`, `--crowding` (actif par défaut), `--no-crowding`, `--diversity`, `--no-diversity`, `--renewal` (actif par défaut), `--no-renewal`, `--no-relocation`.
 
 ## Réutiliser le cœur
 
@@ -50,7 +50,7 @@ engine.run(budget);
 auto solution = engine.best(); // vue valable pendant la durée de vie du moteur
 ```
 
-`improve(genome, score, rng, budget)`, `distance(a_const, b_const)` et `prepare_distance(query_const)` / `distance_prepared(other_const)` sont facultatifs, détectés à la compilation. Sans recherche locale, l'algorithme reste purement génétique ; sans distance spécifique, il emploie la fraction de gènes différents. Une distance nulle signifie deux solutions équivalentes (pour les tours TSP, l'équivalence ignore sens et rotation, et la distance compte les arêtes non communes).
+`improve(genome, score, rng, budget)`, `distance(a_const, b_const)` et `same(a_const, b_const)` sont facultatifs, détectés à la compilation. Sans recherche locale, l'algorithme reste purement génétique ; sans distance spécifique, il emploie la fraction de gènes différents. Une distance nulle (ou `same() == true`) signifie deux solutions équivalentes (pour les tours TSP, l'équivalence ignore sens et rotation, et `same()` conclut en $O(1)$ en moyenne sur les tours normalisés).
 
 Le moteur supporte la sélection par tournoi (`config.tournament`, deux candidats par défaut) avec remplacement par qualité/proximité (`config.diversity`) ou par crowding déterministe (`config.crowding`, où chaque enfant remplace son parent s'il l'améliore). Il conserve une élite indépendante, élimine les doublons et renouvelle le pire quart d'emplacements distincts après stagnation (`config.renewal`). Les espaces du moteur et les espaces temporaires des deux problèmes fournis sont alloués avant les boucles ; aucun descendant ne provoque d'allocation.
 
@@ -60,7 +60,7 @@ Le flux SplitMix64 est unique et explicitement initialisé. Une graine et un bud
 
 ## Export autonome CodinGame
 
-La version actuelle prête à soumettre est [codingame/travelling_salesman_v3.cpp](codingame/travelling_salesman_v3.cpp) (~70 Ko, sous la limite CodinGame de 100 Ko). Les [V2](codingame/travelling_salesman_v2.cpp) et [V1](codingame/versions/travelling_salesman_v1.cpp) restent conservées.
+La version courante générée par `tools/export_codingame.py` est [codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp) (copie figée V3.1 : [codingame/travelling_salesman_v3.cpp](codingame/travelling_salesman_v3.cpp), ~77 Ko non minifié, sous la limite CodinGame de 100 Ko). Les [V2](codingame/travelling_salesman_v2.cpp) et [V1](codingame/versions/travelling_salesman_v1.cpp) restent conservées.
 
 ```sh
 python3 tools/export_codingame.py

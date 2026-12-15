@@ -2,40 +2,41 @@
   "machine": "arm64",
   "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
   "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+  "fair_fixed_random_tours": true,
   "v2": [
     {
       "operation": "evaluate-300",
       "repetitions": 1000000,
-      "seconds": 0.12887,
-      "per_second": 7759760.0,
+      "seconds": 0.127438,
+      "per_second": 7846960.0,
       "allocations": 0
     },
     {
       "operation": "two-opt-delta",
       "repetitions": 3000000,
-      "seconds": 0.00624192,
-      "per_second": 480622000.0,
+      "seconds": 0.00967971,
+      "per_second": 309927000.0,
       "allocations": 0
     },
     {
       "operation": "ox-300",
       "repetitions": 30000,
-      "seconds": 0.0295782,
-      "per_second": 1014260.0,
+      "seconds": 0.033619,
+      "per_second": 892354,
       "allocations": 0
     },
     {
       "operation": "eax-300-with-repair",
       "repetitions": 1000,
-      "seconds": 0.155513,
-      "per_second": 6430.31,
+      "seconds": 0.153764,
+      "per_second": 6503.46,
       "allocations": 0
     },
     {
       "operation": "local-search-300",
       "repetitions": 100,
-      "seconds": 0.154085,
-      "per_second": 648.994,
+      "seconds": 0.152016,
+      "per_second": 657.823,
       "allocations": 0
     }
   ],
@@ -43,36 +44,36 @@
     {
       "operation": "evaluate-300",
       "repetitions": 1000000,
-      "seconds": 0.127994,
-      "per_second": 7812870.0,
+      "seconds": 0.133144,
+      "per_second": 7510660.0,
       "allocations": 0
     },
     {
       "operation": "two-opt-delta",
       "repetitions": 3000000,
-      "seconds": 0.00522775,
-      "per_second": 573861000.0,
+      "seconds": 0.00512708,
+      "per_second": 585128000.0,
       "allocations": 0
     },
     {
       "operation": "ox-300",
       "repetitions": 30000,
-      "seconds": 0.0197088,
-      "per_second": 1522160.0,
+      "seconds": 0.0195024,
+      "per_second": 1538270.0,
       "allocations": 0
     },
     {
       "operation": "eax-300-with-repair",
       "repetitions": 1000,
-      "seconds": 0.0137044,
-      "per_second": 72969.2,
+      "seconds": 0.0172066,
+      "per_second": 58117.3,
       "allocations": 0
     },
     {
       "operation": "local-search-300",
       "repetitions": 100,
-      "seconds": 0.0871157,
-      "per_second": 1147.9,
+      "seconds": 0.0327531,
+      "per_second": 3053.14,
       "allocations": 0
     }
   ],
@@ -80,16 +81,16 @@
     "work": 500000,
     "seed": 291,
     "score": 217.0,
-    "min_seconds": 0.2439623750105966,
-    "median_seconds": 0.24524716701125726,
+    "min_seconds": 0.24207508299150504,
+    "median_seconds": 0.24236691600526683,
     "runs": 5
   },
   "assignment_v3": {
     "work": 500000,
     "seed": 291,
     "score": 217.0,
-    "min_seconds": 0.06342312501510605,
-    "median_seconds": 0.06561933399643749,
+    "min_seconds": 0.06264200000441633,
+    "median_seconds": 0.0629822910123039,
     "runs": 5
   }
 }

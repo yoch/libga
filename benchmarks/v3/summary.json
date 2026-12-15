@@ -12,7 +12,7 @@
   "losses": 0,
   "zero_variance_instances_v2": 3,
   "zero_variance_instances_v3": 8,
-  "max_wall_v3": 4.806163166998886,
+  "max_wall_v3": 4.809524915996008,
   "over_five": 0,
   "zero_hot_allocations": true,
   "per_instance": {
@@ -29,7 +29,7 @@
     "v2_exact": 29,
     "v3_exact": 60,
     "total": 60,
-    "v2_mean_gap": 0.11551842765064269,
+    "v2_mean_gap": 0.11064507266717039,
     "v3_mean_gap": 0.0
   },
   "tsplib_100s": {

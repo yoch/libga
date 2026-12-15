@@ -1,0 +1,13 @@
+{
+  "source": "Retour utilisateur",
+  "date": "2026-12-15",
+  "v1_score": 203182,
+  "v2_score": 203006,
+  "v3_pre_review_score": 201404,
+  "v3_1_scores": [201387, 201382],
+  "best_known_score": 201382,
+  "reported_submission_count": 27,
+  "optimality_proven": false,
+  "independently_verified": false,
+  "note": "V3 pré-review (three_opt=20, lk_depth=5) : 201404. V3.1 après revue/simplification (three_opt=0, lk_depth=4, fix arêtes parallèles) : 201387 puis 201382 sur une seconde relance à horloge (égale le meilleur score connu du classement)."
+}

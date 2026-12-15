@@ -70,20 +70,46 @@ static void three_opt_tests() {
         for(int i=0;i<4;++i) types[i]+=p.stats.three_types[i];
     }
     CHECK(moves>0);CHECK(lk_moves>0);CHECK(ns_moves>0);for(auto count:types) CHECK(count>0);
-    // Verify prepared distance matches exact distance across random, rotated and reversed tours.
+    // Verify fast undirected tour equality `same()` matches `distance()==0` on random, rotated, and reversed tours.
     std::vector<problems::Point> pts(40);
     for(auto& p:pts) p={rng.unit()*100,rng.unit()*100};
-    problems::Tsp p(pts);
+    problems::Tsp p(pts,true);
     std::vector<int> a(40),b(40);ga::Genes av{a.data(),40},bv{b.data(),40};
     for(int t=0;t<20;++t) {
         p.initialize(av,rng,t);p.initialize(bv,rng,t+1);
-        p.prepare_distance(ga::readonly(av));
-        CHECK(p.distance_prepared(ga::readonly(bv))==p.distance(ga::readonly(av),ga::readonly(bv)));
+        CHECK(p.same(ga::readonly(av),ga::readonly(bv))==(p.distance(ga::readonly(av),ga::readonly(bv))==0));
         b=a;std::reverse(b.begin()+1,b.end());
-        p.prepare_distance(ga::readonly(av));
-        CHECK(p.distance_prepared(ga::readonly(bv))==0);
+        CHECK(p.same(ga::readonly(av),ga::readonly(bv)));
+        std::rotate(b.begin(),b.begin()+7,b.end());
+        CHECK(p.same(ga::readonly(av),ga::readonly(bv)));
     }
+    // Validate input guards: negative neighbours, out-of-range lk_depth, non-finite/overflowing coordinates, invalid budget.
+    auto throws_invalid=[](auto fn){ try { fn(); return false; } catch(std::invalid_argument const&) { return true; } };
+    problems::TspConfig bad_cfg; bad_cfg.neighbours=-1;
+    CHECK(throws_invalid([&]{ problems::Tsp bad(pts,false,bad_cfg); }));
+    problems::TspConfig bad_lk; bad_lk.lk_depth=6;
+    CHECK(throws_invalid([&]{ problems::Tsp bad(pts,false,bad_lk); }));
+    std::vector<problems::Point> nan_pts={{0,0},{std::numeric_limits<double>::quiet_NaN(),1}};
+    CHECK(throws_invalid([&]{ problems::Tsp bad(nan_pts); }));
+    std::vector<problems::Point> ovf_pts={{-1e308,0},{1e308,0}};
+    CHECK(throws_invalid([&]{ problems::Tsp bad(ovf_pts); }));
+    // Finite distances whose 1-tree sum overflows to +inf must remain safe (no UB/crash).
+    std::vector<problems::Point> huge_pts(30);
+    for(int i=0;i<30;++i) huge_pts[i]={(i%2 ? 1e307 : -1e307), double(i%3)*1e306};
+    problems::Tsp huge(huge_pts);
+    CHECK(huge.size()==30);
+    CHECK(throws_invalid([&]{ ga::Budget bad(ga::Budget::Clock::now(),-1.0); }));
+    CHECK(throws_invalid([&]{ ga::Budget bad(ga::Budget::Clock::now(),std::numeric_limits<double>::infinity()); }));
 }
+struct WideDistanceProblem {
+    using Gene=double;
+    std::size_t size() const {return 2;}
+    void initialize(ga::View<double> x,ga::Random& rng,std::size_t) {x[0]=rng.unit()*100;x[1]=rng.unit()*100;}
+    double evaluate(ga::View<const double> x) const {return x[0]*x[0]+x[1]*x[1];}
+    void crossover(ga::View<const double> a,ga::View<const double> b,ga::View<double> out,ga::Random&,ga::Budget&) {out[0]=(a[0]+b[0])*0.5;out[1]=(a[1]+b[1])*0.5;}
+    void mutate(ga::View<double> x,ga::Random& rng) {x[rng.index(2)]*=0.95;}
+    double distance(ga::View<const double> a,ga::View<const double> b) const {return std::hypot(a[0]-b[0],a[1]-b[1]);}
+};
 static void engine_tests() {
     ga::Random rng(77);
     for(int kind=0;kind<4;++kind) for(int n:{1,2,3,8,9,35}) {
@@ -99,13 +125,33 @@ static void engine_tests() {
             ga::Engine<problems::Tsp> e(p,31,config);ga::Budget b(120000);e.run(b);
             CHECK(p.valid(e.best()));CHECK(e.best_score()==p.evaluate(e.best()));CHECK(b.work==120000);
             for(std::size_t i=0;i<e.population_size();++i) {CHECK(p.valid(e.member(i)));CHECK(e.member_score(i)==p.evaluate(e.member(i)));CHECK(e.best_score()<=e.member_score(i));}
-            problems::Tsp p2(points);ga::Engine<problems::Tsp> e2(p2,31,config);ga::Budget b2(120000);e2.run(b2);
+            // Reusing the SAME Tsp instance must remain deterministic.
+            ga::Engine<problems::Tsp> e2(p,31,config);ga::Budget b2(120000);e2.run(b2);
             CHECK(std::equal(e.best().begin(),e.best().end(),e2.best().begin()));CHECK(e.best_score()==e2.best_score());CHECK(e.stats.children==e2.stats.children);
             if(n<=9) CHECK(std::abs(e.best_score()-exact(p))<1e-8);
         }
-        problems::Tsp p(points);
-        ga::Engine<problems::Tsp> expired(p,2);ga::Budget time(ga::Budget::Clock::now(),0);expired.run(time);CHECK(p.valid(expired.best()));CHECK(time.work==0);
+        // Interrupted initialize() followed by a fresh run() must resume population initialization
+        // in both crowding and diversity modes.
+        for(bool crowding : {false, true}) {
+            problems::Tsp p(points);
+            ga::Config cfg; cfg.population=8; cfg.crowding=crowding; cfg.diversity=!crowding;
+            ga::Engine<problems::Tsp> resumed(p,2,cfg);
+            ga::Budget expired_b(ga::Budget::Clock::now(),0);
+            resumed.run(expired_b);
+            CHECK(p.valid(resumed.best()));CHECK(expired_b.work==0);CHECK(resumed.population_size()==1);
+            ga::Budget fresh(500000);
+            resumed.run(fresh);
+            CHECK(resumed.population_size()==8);CHECK(p.valid(resumed.best()));
+        }
     }
+    // Problem with unbounded distances (> 2.0) and stagnation==0 validation.
+    WideDistanceProblem wp;
+    ga::Config bad_stag; bad_stag.renewal=true; bad_stag.stagnation=0;
+    bool caught=false; try { ga::Engine<WideDistanceProblem> bad(wp,1,bad_stag); } catch(std::invalid_argument const&) { caught=true; }
+    CHECK(caught);
+    ga::Config wcfg; wcfg.population=12; wcfg.diversity=true; wcfg.crowding=false;
+    ga::Engine<WideDistanceProblem> we(wp,7,wcfg); ga::Budget wb(5000); we.run(wb);
+    CHECK(we.best_score()<10.0);
     // Deadline reached during a large local search must return a complete permutation.
     std::vector<problems::Point> points(300);for(auto& p:points) p={rng.unit()*1000,rng.unit()*1000};
     problems::Tsp p(points);std::vector<int> x(300);ga::Genes v{x.data(),x.size()};p.initialize(v,rng,3);
