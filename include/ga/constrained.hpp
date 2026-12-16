@@ -400,15 +400,20 @@ struct ConstrainedBayesOptConfig {
     double max_trust_radius = 0.80;
     std::size_t refit_interval = 1;
     bool refit_on_improvement = true;
+    bool use_bilog_constraints = true;  // true => scale-invariant bilog_standardized; false => plain standardized (ablation)
 };
 
 // Constrained Trust-Region Bayesian Optimizer (SCBO / Gardner-style Constrained EI with Rank-Warped Objective GP
-// + K independent Standardized Constraint GPs).
-// - Strictly models P(g_k(x) <= 0) via underflow-safe log_prob_leq() so joint log-PoF guides search even far
-//   outside the feasible region.
-// - When feasible solutions exist, EI is anchored strictly to the best FEASIBLE incumbent via expected_improvement_for_raw().
+// + K independent Standardized/Bilog Constraint GPs).
+// - Models joint feasibility via sum_k log_prob_leq_k(x, 0) under the standard independent-constraint-posterior
+//   assumption (B04). Individual constraint GPs use scale-invariant bilog_standardized by default (preserving
+//   log_prob_leq under positive constraint rescaling), while Deb incumbent ranking during infeasible phases
+//   compares canonical raw violation sums (B03).
+// - Constant-plateau escape (A06): when !has_feasible_ and any constraint GP observes a flat infeasible plateau
+//   (is_constant_snapshot() && log_prob_leq(0) < 0), switches candidate generation to global space-filling +
+//   maximum latent GP uncertainty exploration (argmax sum_k sd_k(x)) until a non-constant signal or feasible point is found.
 // - Zero hot-loop allocations; full-phase interruptible GP fits; evaluation_tick() immediately before evaluation;
-//   evaluation-level anti-starvation fallback; NaN pre-fill partial-output rejection.
+//   intermediate multi-constraint screening checkpoints for K >= 8 (B07); NaN pre-fill partial-output rejection.
 template<class ConstrainedProblem, Objective Direction = Objective::minimize> class ConstrainedBayesOpt {
     ConstrainedProblem& problem_;
     ConstrainedBayesOptConfig cfg_;
@@ -417,6 +422,7 @@ template<class ConstrainedProblem, Objective Direction = Objective::minimize> cl
     surrogate::RankGpModel gp_obj_;
     std::vector<surrogate::RankGpModel> gp_cons_;
     std::vector<double> cand_, win_cand_, best_, g_buf_, best_g_;
+    std::vector<std::uint8_t> plateau_cons_;
     std::vector<std::size_t> lhs_perm_;
     std::vector<double> lhs_grid_;
     FeasibleMetrics best_m_{};
@@ -476,15 +482,18 @@ public:
             throw std::invalid_argument("ConstrainedBayesOpt invalid configuration (requires n>=1, 1<=K<=64)");
         surrogate::detail::validate_box_bounds(problem_, n_);
         gp_cons_.reserve(k_cons_);
+        const auto c_tr = cfg.use_bilog_constraints
+            ? surrogate::TargetTransform::bilog_standardized
+            : surrogate::TargetTransform::standardized;
         for (std::size_t k = 0; k < k_cons_; ++k) {
-            gp_cons_.emplace_back(n_, surrogate::SurrogateConfig{
-                cfg.max_archive, surrogate::TargetTransform::bilog_standardized, 1.0, 1e-5, true});
+            gp_cons_.emplace_back(n_, surrogate::SurrogateConfig{cfg.max_archive, c_tr, 1.0, 1e-5, true});
         }
         cand_.assign(n_, 0.0);
         win_cand_.assign(n_, 0.0);
         best_.assign(n_, 0.0);
         g_buf_.assign(k_cons_, 0.0);
         best_g_.assign(k_cons_, 0.0);
+        plateau_cons_.assign(k_cons_, 0);
         lhs_perm_.assign(init_n_, 0);
         lhs_grid_.assign(surrogate::detail::checked_mul(init_n_, n_), 0.0);
     }
@@ -572,8 +581,22 @@ public:
 
             const bool use_gp = !bypass_surr && gp_obj_.ready() && all_cons_ready();
             const std::size_t n_cand = bypass_surr ? 1 : cfg_.candidates_per_step;
-            const std::size_t screen_mask = (gp_obj_.fitted_size() >= 256) ? 0 : ((gp_obj_.fitted_size() >= 96) ? 3 : 15);
+            const std::size_t screen_mask = (gp_obj_.fitted_size() >= 256 || k_cons_ >= 16)
+                ? 0 : ((gp_obj_.fitted_size() >= 96 || k_cons_ >= 8) ? 3 : 15);
             const double target_w = has_feasible_ ? gp_obj_.warped_target_of(orient(best_m_.obj)) : 0.0;
+
+            // Detect flat infeasible plateau (A06): any constraint GP snapshot is constant at a strictly infeasible level
+            bool infeasible_plateau = false;
+            std::fill(plateau_cons_.begin(), plateau_cons_.end(), 0);
+            if (use_gp && !has_feasible_) {
+                for (std::size_t k = 0; k < k_cons_; ++k) {
+                    if (gp_cons_[k].is_constant_snapshot() &&
+                        gp_cons_[k].log_prob_leq({best_.data(), n_}, 0.0) < 0.0) {
+                        plateau_cons_[k] = 1;
+                        infeasible_plateau = true;
+                    }
+                }
+            }
 
             bool have_win = false;
             double best_primary = -std::numeric_limits<double>::infinity();
@@ -586,8 +609,8 @@ public:
                     ++abandoned_steps;
                     return;
                 }
-                const bool fine_tr = has_best_ && (c < n_cand / 4);
-                const bool local_tr = has_best_ && (c < (n_cand * 3) / 4);
+                const bool fine_tr = !infeasible_plateau && has_best_ && (c < n_cand / 4);
+                const bool local_tr = !infeasible_plateau && has_best_ && (c < (n_cand * 3) / 4);
                 if (local_tr) {
                     const double rad = fine_tr ? (0.15 * tr_radius_) : tr_radius_;
                     std::size_t changed = 0;
@@ -621,8 +644,36 @@ public:
                     continue;
                 }
 
+                if (infeasible_plateau) {
+                    // Pure space-filling uncertainty exploration (argmax sum_k sd_k(x) over saturated infeasible constraint GPs)
+                    double sum_sd = 0.0;
+                    for (std::size_t k = 0; k < k_cons_; ++k) {
+                        if (k_cons_ >= 8 && (k & 7) == 7 && budget.deadline_expired()) {
+                            fallback_next_step_ = true;
+                            ++abandoned_steps;
+                            return;
+                        }
+                        if (!plateau_cons_[k]) continue;
+                        double mu_tmp = 0.0, sd_tmp = 0.0;
+                        gp_cons_[k].predict({cand_.data(), n_}, mu_tmp, sd_tmp);
+                        ++surrogate_queries;
+                        if (std::isfinite(sd_tmp)) sum_sd += sd_tmp;
+                    }
+                    if (!have_win || (std::isfinite(sum_sd) && sum_sd > best_primary)) {
+                        have_win = true;
+                        best_primary = sum_sd;
+                        copy(View<const double>{cand_.data(), n_}, View<double>{win_cand_.data(), n_});
+                    }
+                    continue;
+                }
+
                 double log_pof = 0.0;
                 for (std::size_t k = 0; k < k_cons_; ++k) {
+                    if (k_cons_ >= 8 && (k & 7) == 7 && budget.deadline_expired()) {
+                        fallback_next_step_ = true;
+                        ++abandoned_steps;
+                        return;
+                    }
                     log_pof += gp_cons_[k].log_prob_leq({cand_.data(), n_}, 0.0);
                     ++surrogate_queries;
                 }

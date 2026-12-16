@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V7 qualification verifier & English Markdown report generator (Constrained, Parallel q-Batch BO, SA-MOEA/D)."""
+"""V7 qualification verifier & English Markdown report generator (Round 1 hardened)."""
 import argparse
 import hashlib
 import json
@@ -14,20 +14,28 @@ V7_DIR = REPO / 'benchmarks/v7'
 V7_MANIFEST = {
     'compile_flags': '-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -pthread',
     'constrained_benchmarks': ['spring', 'vessel', 'beam', 'g08'],
-    'constrained_solvers': ['cbo', 'clshade', 'lshade-pen'],
+    'constrained_solvers': ['cbo', 'cbo-nobilog', 'clshade', 'lshade-pen-1e2', 'lshade-pen-1e4', 'lshade-pen-1e6', 'random-feas'],
     'constrained_work': 120,
     'constrained_seeds': [701, 702, 703, 704, 705],
-    'batch_speedup_configs': [(1, 1), (2, 2), (4, 1), (4, 4), (8, 8)],
+    'batch_speedup_configs': [(1, 1), (2, 1), (2, 2), (4, 1), (4, 2), (4, 4), (8, 1), (8, 2), (8, 4), (8, 8)],
     'batch_speedup_evals': 64,
-    'batch_speedup_cost_ms': 8.0,
+    'batch_speedup_cost_ms': 6.0,
     'batch_speedup_seeds': [701, 702, 703],
     'batch_eff_benchmarks': ['hartmann6', 'oscillator8', 'ackley10', 'rosenbrock10'],
-    'batch_eff_qs': [1, 2, 4, 8],
+    'batch_eff_variants': [
+        ('q=1', 1, True),
+        ('q=2', 2, True),
+        ('q=4', 4, True),
+        ('q=4-nodiv', 4, False),
+        ('q=8', 8, True),
+    ],
     'batch_eff_evals': 120,
     'batch_eff_seeds': [701, 702, 703, 704, 705],
     'samo_benchmarks': ['zdt1', 'zdt2', 'zdt3', 'dtlz2'],
-    'samo_evals': [150, 250],
-    'samo_solvers': ['sa-moead', 'moead', 'random'],
+    'samo_schedule': [
+        (150, ['sa-moead', 'sa-moead-rand', 'sa-moead-p1', 'moead', 'random']),
+        (250, ['sa-moead', 'moead', 'random']),
+    ],
     'samo_subproblems': 24,
     'samo_seeds': [701, 702, 703, 704, 705],
     'samo_ref_points': {
@@ -36,6 +44,12 @@ V7_MANIFEST = {
         'zdt3': [1.1, 6.0],
         'dtlz2': [2.5, 2.5],
     },
+    'samo_timed_benchmarks': ['zdt1', 'dtlz2'],
+    'samo_timed_costs_us': [100, 1000, 5000],
+    'samo_timed_solvers': ['sa-moead', 'moead'],
+    'samo_timed_seeds': [701, 702, 703],
+    'samo_3obj_solvers': ['sa-moead', 'sa-moead-rand', 'moead', 'random'],
+    'samo_3obj_evals': 150,
 }
 
 
@@ -233,28 +247,37 @@ def eval_continuous_problem(bm: str, x: List[float]) -> float:
     raise ValueError(f'unknown continuous benchmark: {bm}')
 
 
-def eval_mo_problem(bm: str, x: List[float]) -> Tuple[float, float]:
+def eval_mo_problem(bm: str, x: List[float]) -> Tuple[float, ...]:
     if len(x) != 10 or any(not (-1e-12 <= v <= 1.0 + 1e-12) for v in x):
         raise ValueError(f'{bm} witness out of bounds')
     if bm == 'zdt1':
         g = 1.0 + 9.0 * sum(x[1:]) / 9.0
-        return x[0], g * (1.0 - math.sqrt(max(0.0, x[0] / g)))
+        return (x[0], g * (1.0 - math.sqrt(max(0.0, x[0] / g))))
     if bm == 'zdt2':
         g = 1.0 + 9.0 * sum(x[1:]) / 9.0
         r = x[0] / g
-        return x[0], g * (1.0 - r * r)
+        return (x[0], g * (1.0 - r * r))
     if bm == 'zdt3':
         g = 1.0 + 9.0 * sum(x[1:]) / 9.0
         r = x[0] / g
-        return x[0], g * (1.0 - math.sqrt(max(0.0, r)) - r * math.sin(10.0 * math.pi * x[0]))
+        return (x[0], g * (1.0 - math.sqrt(max(0.0, r)) - r * math.sin(10.0 * math.pi * x[0])))
     if bm == 'dtlz2':
         g = sum((v - 0.5) ** 2 for v in x[1:])
         th = 0.5 * math.pi * x[0]
-        return (1.0 + g) * math.cos(th), (1.0 + g) * math.sin(th)
+        return ((1.0 + g) * math.cos(th), (1.0 + g) * math.sin(th))
+    if bm == 'dtlz2_3obj':
+        g = sum((v - 0.5) ** 2 for v in x[2:])
+        th0 = 0.5 * math.pi * x[0]
+        th1 = 0.5 * math.pi * x[1]
+        return (
+            (1.0 + g) * math.cos(th0) * math.cos(th1),
+            (1.0 + g) * math.cos(th0) * math.sin(th1),
+            (1.0 + g) * math.sin(th0),
+        )
     raise ValueError(f'unknown MO benchmark: {bm}')
 
 
-def hv2d(pts: List[Tuple[float, float]], r0: float, r1: float) -> float:
+def hv2d(pts: List[Tuple[float, ...]], r0: float, r1: float) -> float:
     filt = [(a, b) for a, b in pts if a < r0 and b < r1]
     filt.sort()
     hv = 0.0
@@ -266,13 +289,16 @@ def hv2d(pts: List[Tuple[float, float]], r0: float, r1: float) -> float:
     return hv
 
 
-def true_pareto_front(bm: str, n: int = 200) -> List[Tuple[float, float]]:
+def true_pareto_front(bm: str, n: int = 200) -> List[Tuple[float, ...]]:
     if bm == 'zdt1':
         return [(i / (n - 1), 1.0 - math.sqrt(i / (n - 1))) for i in range(n)]
     if bm == 'zdt2':
         return [(i / (n - 1), 1.0 - (i / (n - 1)) ** 2) for i in range(n)]
     if bm == 'zdt3':
-        raw = [(i / (n * 4 - 1), 1.0 - math.sqrt(i / (n * 4 - 1)) - (i / (n * 4 - 1)) * math.sin(10.0 * math.pi * (i / (n * 4 - 1)))) for i in range(n * 4)]
+        raw = [
+            (i / (n * 4 - 1), 1.0 - math.sqrt(i / (n * 4 - 1)) - (i / (n * 4 - 1)) * math.sin(10.0 * math.pi * (i / (n * 4 - 1))))
+            for i in range(n * 4)
+        ]
         nd = []
         best_y = math.inf
         for a, b in sorted(raw):
@@ -282,19 +308,34 @@ def true_pareto_front(bm: str, n: int = 200) -> List[Tuple[float, float]]:
         return nd
     if bm == 'dtlz2':
         return [(math.cos(0.5 * math.pi * i / (n - 1)), math.sin(0.5 * math.pi * i / (n - 1))) for i in range(n)]
+    if bm == 'dtlz2_3obj':
+        # Deterministic 210-point simplex lattice projected onto the unit sphere octant f0^2 + f1^2 + f2^2 = 1
+        pts = []
+        H = 19  # (H+1)(H+2)/2 = 210 points
+        for i in range(H + 1):
+            for j in range(H + 1 - i):
+                k = H - i - j
+                w0, w1, w2 = i / H, j / H, k / H
+                norm = math.sqrt(w0 * w0 + w1 * w1 + w2 * w2)
+                pts.append((w0 / norm, w1 / norm, w2 / norm))
+        return pts
     raise ValueError(f'unknown MO benchmark: {bm}')
 
 
-def igd_plus(approx: List[Tuple[float, float]], ref: List[Tuple[float, float]]) -> float:
+def igd_plus(approx: List[Tuple[float, ...]], ref: List[Tuple[float, ...]]) -> float:
     if not approx:
         return math.inf
+    m = len(ref[0])
     total = 0.0
-    for r0, r1 in ref:
+    for r in ref:
         best_d = math.inf
-        for a0, a1 in approx:
-            d0 = max(0.0, a0 - r0)
-            d1 = max(0.0, a1 - r1)
-            d = math.hypot(d0, d1)
+        for a in approx:
+            sq = 0.0
+            for j in range(m):
+                dj = a[j] - r[j]
+                if dj > 0.0:
+                    sq += dj * dj
+            d = math.sqrt(sq)
             if d < best_d:
                 best_d = d
         total += best_d
@@ -324,6 +365,8 @@ def _check_provenance(repo: Path, res: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f'V7 compile_flags mismatch: {prov.get("compile_flags")}')
     if prov.get('compiler') not in ('clang++', 'g++', 'g++-16'):
         raise ValueError(f'unexpected V7 compiler: {prov.get("compiler")}')
+    if not isinstance(prov.get('compiler_version'), str) or len(prov['compiler_version'].strip()) < 5:
+        raise ValueError('missing/invalid V7 compiler_version')
     return prov
 
 
@@ -332,21 +375,22 @@ def _check_constrained(res: Dict[str, Any]) -> None:
     if not isinstance(rows, list):
         raise ValueError('missing V7 constrained section')
     exp_keys = [(b, s) for b in V7_MANIFEST['constrained_benchmarks'] for s in V7_MANIFEST['constrained_solvers']]
-    got_keys = [(r.get('benchmark'), r.get('solver')) for r in rows]
-    if got_keys != exp_keys:
-        raise ValueError(f'V7 constrained manifest mismatch: {got_keys}')
+    if [(r.get('benchmark'), r.get('solver')) for r in rows] != exp_keys:
+        raise ValueError('V7 constrained manifest mismatch')
     w_exp = V7_MANIFEST['constrained_work']
+    deb_solvers = ('cbo', 'cbo-nobilog', 'clshade', 'random-feas')
     for r in rows:
         if r.get('work') != w_exp:
             raise ValueError('V7 constrained work budget mismatch')
         runs = r.get('runs')
         if not isinstance(runs, list) or [x.get('seed') for x in runs] != V7_MANIFEST['constrained_seeds']:
             raise ValueError(f'V7 constrained seeds mismatch on {r["benchmark"]}/{r["solver"]}')
-        feas_scores = []
+        feas_scores, first_fs, infeas_viols = [], [], []
         for x in runs:
             if (x.get('mode') != 'constrained' or x.get('benchmark') != r['benchmark']
-                    or x.get('solver') != r['solver'] or x.get('work') != w_exp or x.get('evaluations') != w_exp):
-                raise ValueError('V7 constrained nested run identity/evals mismatch')
+                    or x.get('solver') != r['solver'] or x.get('work') != w_exp
+                    or x.get('evaluations') != w_exp or x.get('real_eval_calls') != w_exp):
+                raise ValueError('V7 constrained nested run identity/evals/real_eval_calls mismatch')
             if x.get('loop_allocations') != 0:
                 raise ValueError('V7 constrained non-zero loop allocations')
             if not (nonneg_int(x.get('feasible_evaluations')) and x['feasible_evaluations'] <= w_exp):
@@ -368,30 +412,71 @@ def _check_constrained(res: Dict[str, Any]) -> None:
             ver_feas = (ver_max <= 0.0)
             if x.get('feasible') is not ver_feas:
                 raise ValueError(f'V7 constrained dishonest feasible flag on {r["benchmark"]}/{r["solver"]}')
+            ffe = x.get('first_feasible_eval')
+            if x['feasible_evaluations'] > 0:
+                max_ffe = w_exp - x['feasible_evaluations'] + 1
+                if not (nonneg_int(ffe) and 1 <= ffe <= max_ffe):
+                    raise ValueError('V7 constrained invalid first_feasible_eval when feasible_evaluations > 0')
+                first_fs.append(ffe)
+            else:
+                if ffe is not None:
+                    raise ValueError('V7 constrained first_feasible_eval must be null when feasible_evaluations == 0')
             if ver_feas and x['feasible_evaluations'] < 1:
                 raise ValueError('V7 constrained feasible incumbent requires feasible_evaluations >= 1')
-            if r['solver'] in ('cbo', 'clshade') and (x['feasible_evaluations'] > 0) != ver_feas:
+            if r['solver'] in deb_solvers and (x['feasible_evaluations'] > 0) != ver_feas:
                 raise ValueError('V7 Deb-rule solver feasible flag inconsistent with feasible_evaluations > 0')
             if not near(float(x['sum_violation']), ver_sum, rtol=1e-6, atol=1e-8):
                 raise ValueError('V7 constrained sum_violation mismatch')
             if not near(float(x['max_violation']), ver_max, rtol=1e-6, atol=1e-8):
                 raise ValueError('V7 constrained max_violation mismatch')
+            mvs = x.get('min_violation_seen')
+            if not (finite_num(mvs) and float(mvs) >= 0.0):
+                raise ValueError('V7 constrained invalid min_violation_seen')
+            if x['feasible_evaluations'] > 0:
+                if float(mvs) > 1e-12:
+                    raise ValueError('V7 constrained min_violation_seen must be 0 when feasible_evaluations > 0')
+            else:
+                if float(mvs) <= 0.0 or float(mvs) > ver_sum * (1.0 + 1e-6) + 1e-9:
+                    raise ValueError('V7 constrained min_violation_seen inconsistent with infeasible run')
+                if r['solver'] in deb_solvers and not near(float(mvs), ver_sum, rtol=1e-6, atol=1e-8):
+                    raise ValueError('V7 Deb-rule min_violation_seen inconsistent with best sum_violation')
+            sq = x.get('surrogate_queries')
+            if not nonneg_int(sq):
+                raise ValueError('V7 constrained invalid surrogate_queries')
+            if r['solver'] in ('cbo', 'cbo-nobilog'):
+                if sq <= 0:
+                    raise ValueError('V7 constrained CBO solver must report surrogate_queries > 0')
+            else:
+                if sq != 0:
+                    raise ValueError('V7 constrained non-surrogate solver must report surrogate_queries == 0')
             if not (finite_num(x.get('wall_ms')) and float(x['wall_ms']) > 0.0):
                 raise ValueError('V7 constrained invalid wall_ms')
             if ver_feas:
                 feas_scores.append(float(x['best_score']))
+            else:
+                infeas_viols.append(ver_sum)
         if r.get('feasible_runs') != len(feas_scores):
             raise ValueError('V7 constrained feasible_runs aggregate mismatch')
         if feas_scores:
-            if not near(float(r['feasible_mean_score']), statistics.mean(feas_scores)):
-                raise ValueError('V7 constrained feasible_mean_score mismatch')
-            if not near(float(r['feasible_median_score']), statistics.median(feas_scores)):
-                raise ValueError('V7 constrained feasible_median_score mismatch')
-            if not near(float(r['feasible_best_score']), min(feas_scores)):
-                raise ValueError('V7 constrained feasible_best_score mismatch')
+            if (not near(float(r['feasible_mean_score']), statistics.mean(feas_scores))
+                    or not near(float(r['feasible_median_score']), statistics.median(feas_scores))
+                    or not near(float(r['feasible_best_score']), min(feas_scores))):
+                raise ValueError('V7 constrained feasible score aggregates mismatch')
         else:
             if r.get('feasible_mean_score') is not None or r.get('feasible_median_score') is not None or r.get('feasible_best_score') is not None:
                 raise ValueError('V7 constrained expected null aggregates when feasible_runs == 0')
+        if first_fs:
+            if not near(float(r['mean_first_feasible_eval']), statistics.mean(first_fs)):
+                raise ValueError('V7 constrained mean_first_feasible_eval mismatch')
+        else:
+            if r.get('mean_first_feasible_eval') is not None:
+                raise ValueError('V7 constrained expected null mean_first_feasible_eval')
+        if infeas_viols:
+            if not near(float(r['infeasible_min_violation']), min(infeas_viols), rtol=1e-6, atol=1e-8):
+                raise ValueError('V7 constrained infeasible_min_violation mismatch')
+        else:
+            if r.get('infeasible_min_violation') is not None:
+                raise ValueError('V7 constrained expected null infeasible_min_violation when all feasible')
         if not near(float(r['mean_feasible_evals']), statistics.mean(float(x['feasible_evaluations']) for x in runs)):
             raise ValueError('V7 constrained mean_feasible_evals mismatch')
         if not near(float(r['mean_wall_ms']), statistics.mean(float(x['wall_ms']) for x in runs)):
@@ -402,9 +487,8 @@ def _check_batch(res: Dict[str, Any]) -> None:
     srows = res.get('batch_speedup')
     if not isinstance(srows, list):
         raise ValueError('missing V7 batch_speedup')
-    got_cfgs = [(r.get('q'), r.get('threads')) for r in srows]
-    if got_cfgs != V7_MANIFEST['batch_speedup_configs']:
-        raise ValueError(f'V7 batch_speedup configs mismatch: {got_cfgs}')
+    if [(r.get('q'), r.get('threads')) for r in srows] != V7_MANIFEST['batch_speedup_configs']:
+        raise ValueError('V7 batch_speedup configs mismatch')
     by_cfg = {}
     for r in srows:
         if r.get('evals') != V7_MANIFEST['batch_speedup_evals'] or not near(float(r.get('cost_ms', -1)), V7_MANIFEST['batch_speedup_cost_ms']):
@@ -412,14 +496,16 @@ def _check_batch(res: Dict[str, Any]) -> None:
         runs = r.get('runs')
         if not isinstance(runs, list) or [x.get('seed') for x in runs] != V7_MANIFEST['batch_speedup_seeds']:
             raise ValueError('V7 batch_speedup seeds mismatch')
-        walls = []
-        scores = []
+        walls, scores = [], []
         min_phys_ms = math.ceil(r['evals'] / min(r['q'], r['threads'])) * float(r['cost_ms']) * 0.90
         for x in runs:
             if (x.get('mode') != 'batch-speedup' or x.get('q') != r['q'] or x.get('threads') != r['threads']
                     or x.get('evals') != r['evals'] or not near(float(x.get('cost_ms', -1)), float(r['cost_ms']))
-                    or x.get('evaluations') != r['evals']):
-                raise ValueError('V7 batch_speedup nested run mismatch')
+                    or x.get('evaluations') != r['evals'] or x.get('real_eval_calls') != r['evals']
+                    or x.get('eval_attempts') != r['evals']):
+                raise ValueError('V7 batch_speedup nested run identity/counter mismatch')
+            if not (nonneg_int(x.get('eval_set_fp')) and x['eval_set_fp'] < (1 << 64)):
+                raise ValueError('V7 batch_speedup invalid eval_set_fp')
             if r['threads'] == 1 and x.get('loop_allocations') != 0:
                 raise ValueError('V7 batch_speedup single-thread non-zero loop allocations')
             bx = x.get('best_x')
@@ -441,31 +527,46 @@ def _check_batch(res: Dict[str, Any]) -> None:
 
     q1_med = float(by_cfg[(1, 1)]['median_wall_ms'])
     for r in srows:
+        q_base = float(by_cfg[(r['q'], 1)]['median_wall_ms'])
+        sp_same = q_base / float(r['median_wall_ms'])
+        if not near(float(r['speedup_same_q']), sp_same):
+            raise ValueError('V7 batch_speedup speedup_same_q mismatch')
+        if not near(float(r['parallel_efficiency']), sp_same / float(r['threads'])):
+            raise ValueError('V7 batch_speedup parallel_efficiency mismatch')
         if not near(float(r['speedup_vs_q1']), q1_med / float(r['median_wall_ms'])):
             raise ValueError('V7 batch_speedup speedup_vs_q1 mismatch')
 
-    # Strict bit-exact thread parity verification between (q=4, t=1) and (q=4, t=4)
+    # Strict bit-exact thread parity + evaluated-point multiset eval_set_fp for EVERY constant q > 1 & threads > 1
+    exp_parity = [(q, t, s) for (q, t) in V7_MANIFEST['batch_speedup_configs'] if t > 1 for s in V7_MANIFEST['batch_speedup_seeds']]
     parity = res.get('batch_thread_parity')
-    if not isinstance(parity, list) or len(parity) != len(V7_MANIFEST['batch_speedup_seeds']):
-        raise ValueError('missing/invalid V7 batch_thread_parity')
-    for p_row, r1, r4 in zip(parity, by_cfg[(4, 1)]['runs'], by_cfg[(4, 4)]['runs']):
-        exact = (
-            r1['seed'] == r4['seed'] == p_row.get('seed')
-            and r1['best_score'] == r4['best_score']
-            and r1['best_x'] == r4['best_x']
-            and r1['evaluations'] == r4['evaluations']
-            and r1['batches_completed'] == r4['batches_completed']
-            and r1['surrogate_queries'] == r4['surrogate_queries']
-        )
-        if not exact or p_row.get('bit_exact_t1_vs_t4') is not True:
-            raise ValueError(f'V7 batch thread parity violated on seed {r1["seed"]}')
+    if not isinstance(parity, list) or [(p.get('q'), p.get('threads'), p.get('seed')) for p in parity] != exp_parity:
+        raise ValueError('missing/invalid V7 batch_thread_parity manifest')
+    idx = 0
+    for q, t in V7_MANIFEST['batch_speedup_configs']:
+        if t == 1:
+            continue
+        for r1, rt in zip(by_cfg[(q, 1)]['runs'], by_cfg[(q, t)]['runs']):
+            p_row = parity[idx]
+            idx += 1
+            exact = (
+                r1['seed'] == rt['seed'] == p_row.get('seed')
+                and r1['best_score'] == rt['best_score']
+                and r1['best_x'] == rt['best_x']
+                and r1['evaluations'] == rt['evaluations']
+                and r1['real_eval_calls'] == rt['real_eval_calls']
+                and r1['batches_completed'] == rt['batches_completed']
+                and r1['surrogate_queries'] == rt['surrogate_queries']
+                and r1['eval_set_fp'] == rt['eval_set_fp']
+            )
+            if not exact or p_row.get('bit_exact_vs_t1') is not True:
+                raise ValueError(f'V7 batch thread parity violated for q={q} t={t} seed={r1["seed"]}')
 
-    # Section 2b: Batch sample efficiency
+    # Section 2b: Batch sample efficiency + A05 diversity ablation
     erows = res.get('batch_efficiency')
     if not isinstance(erows, list):
         raise ValueError('missing V7 batch_efficiency')
-    exp_ek = [(b, q) for b in V7_MANIFEST['batch_eff_benchmarks'] for q in V7_MANIFEST['batch_eff_qs']]
-    if [(r.get('benchmark'), r.get('q')) for r in erows] != exp_ek:
+    exp_ek = [(b, v[0], v[1], v[2]) for b in V7_MANIFEST['batch_eff_benchmarks'] for v in V7_MANIFEST['batch_eff_variants']]
+    if [(r.get('benchmark'), r.get('variant'), r.get('q'), r.get('diversity_penalization')) for r in erows] != exp_ek:
         raise ValueError('V7 batch_efficiency manifest mismatch')
     for r in erows:
         if r.get('evals') != V7_MANIFEST['batch_eff_evals']:
@@ -473,11 +574,12 @@ def _check_batch(res: Dict[str, Any]) -> None:
         runs = r.get('runs')
         if not isinstance(runs, list) or [x.get('seed') for x in runs] != V7_MANIFEST['batch_eff_seeds']:
             raise ValueError('V7 batch_efficiency seeds mismatch')
-        scores = []
-        walls = []
+        scores, walls = [], []
         for x in runs:
             if (x.get('mode') != 'batch-eff' or x.get('benchmark') != r['benchmark']
-                    or x.get('q') != r['q'] or x.get('evals') != r['evals'] or x.get('evaluations') != r['evals']):
+                    or x.get('q') != r['q'] or x.get('diversity_penalization') is not r['diversity_penalization']
+                    or x.get('evals') != r['evals'] or x.get('evaluations') != r['evals']
+                    or x.get('real_eval_calls') != r['evals'] or x.get('eval_attempts') != r['evals']):
                 raise ValueError('V7 batch_efficiency nested run mismatch')
             if x.get('loop_allocations') != 0:
                 raise ValueError('V7 batch_efficiency non-zero loop allocations')
@@ -488,7 +590,7 @@ def _check_batch(res: Dict[str, Any]) -> None:
                 raise ValueError('V7 batch_efficiency invalid best_x')
             ver = eval_continuous_problem(r['benchmark'], [float(v) for v in bx])
             if not near(float(x['best_score']), ver, rtol=1e-6, atol=1e-8):
-                raise ValueError(f'V7 batch_efficiency witness mismatch on {r["benchmark"]} q={r["q"]}')
+                raise ValueError(f'V7 batch_efficiency witness mismatch on {r["benchmark"]} {r["variant"]}')
             scores.append(float(x['best_score']))
             walls.append(float(x['wall_ms']))
         if (not near(float(r['mean_score']), statistics.mean(scores))
@@ -498,19 +600,38 @@ def _check_batch(res: Dict[str, Any]) -> None:
             raise ValueError('V7 batch_efficiency aggregates mismatch')
 
 
+def _verify_front(bm: str, m_obj: int, px: Any, pf: Any, max_sz: int) -> List[Tuple[float, ...]]:
+    if not (isinstance(px, list) and isinstance(pf, list) and len(px) == len(pf) and 1 <= len(pf) <= max_sz):
+        raise ValueError(f'V7 samo invalid front size ({len(pf) if isinstance(pf, list) else -1} vs max {max_sz})')
+    pts = []
+    for vx, vf in zip(px, pf):
+        if not (isinstance(vx, list) and isinstance(vf, list) and len(vf) == m_obj and all(finite_num(v) for v in vx + vf)):
+            raise ValueError('V7 samo non-finite front entry')
+        ver = eval_mo_problem(bm, [float(v) for v in vx])
+        for j in range(m_obj):
+            if not near(float(vf[j]), ver[j], rtol=1e-7, atol=1e-9):
+                raise ValueError(f'V7 samo witness objective mismatch on {bm}')
+        pts.append(ver)
+    # Mutual non-dominance check
+    for i, a in enumerate(pts):
+        for j, b in enumerate(pts):
+            if i == j:
+                continue
+            if all(b[k] <= a[k] for k in range(m_obj)) and any(b[k] < a[k] for k in range(m_obj)):
+                raise ValueError(f'V7 samo dominated point in front on {bm}')
+    return pts
+
+
 def _check_samo(res: Dict[str, Any]) -> None:
     rows = res.get('samo')
     if not isinstance(rows, list):
         raise ValueError('missing V7 samo section')
-    exp_keys = [
-        (b, ev, s)
-        for b in V7_MANIFEST['samo_benchmarks']
-        for ev in V7_MANIFEST['samo_evals']
-        for s in V7_MANIFEST['samo_solvers']
-    ]
+    exp_keys = [(b, ev, s) for b in V7_MANIFEST['samo_benchmarks'] for ev, sols in V7_MANIFEST['samo_schedule'] for s in sols]
     if [(r.get('benchmark'), r.get('evals'), r.get('solver')) for r in rows] != exp_keys:
         raise ValueError('V7 samo manifest mismatch')
-    tf_cache = {bm: true_pareto_front(bm, 200) for bm in V7_MANIFEST['samo_benchmarks']}
+    tf200_c = {bm: true_pareto_front(bm, 200) for bm in V7_MANIFEST['samo_benchmarks']}
+    tf2000_c = {bm: true_pareto_front(bm, 2000) for bm in V7_MANIFEST['samo_benchmarks']}
+    mo_solvers = ('sa-moead', 'sa-moead-rand', 'sa-moead-p1', 'moead')
     for r in rows:
         bm = r['benchmark']
         ref_pt = V7_MANIFEST['samo_ref_points'][bm]
@@ -519,51 +640,159 @@ def _check_samo(res: Dict[str, Any]) -> None:
         runs = r.get('runs')
         if not isinstance(runs, list) or [x.get('seed') for x in runs] != V7_MANIFEST['samo_seeds']:
             raise ValueError('V7 samo seeds mismatch')
-        hvs, igds = [], []
-        max_pf = min(r['evals'], V7_MANIFEST['samo_subproblems']) if r['solver'] in ('sa-moead', 'moead') else r['evals']
+        max_pop_pf = min(r['evals'], V7_MANIFEST['samo_subproblems']) if r['solver'] in mo_solvers else r['evals']
+        hvs, igds, all_hvs, all_igds, all_igds2k = [], [], [], [], []
         for x in runs:
             if (x.get('mode') != 'samo' or x.get('benchmark') != bm or x.get('solver') != r['solver']
-                    or x.get('evals') != r['evals'] or x.get('evaluations') != r['evals']):
+                    or x.get('evals') != r['evals'] or x.get('evaluations') != r['evals']
+                    or x.get('real_eval_calls') != r['evals']):
                 raise ValueError('V7 samo nested run mismatch')
             if x.get('loop_allocations') != 0:
                 raise ValueError('V7 samo non-zero loop allocations')
-            if not (finite_num(x.get('wall_ms')) and float(x['wall_ms']) > 0.0):
-                raise ValueError('V7 samo invalid wall_ms')
-            px = x.get('pareto_x')
-            pf = x.get('pareto_f')
-            if not (isinstance(px, list) and isinstance(pf, list) and len(px) == len(pf) and 1 <= len(pf) <= max_pf):
-                raise ValueError(f'V7 samo invalid pareto front size ({len(pf) if isinstance(pf, list) else -1} > {max_pf})')
-            if x.get('pareto_size') != len(pf):
+            for tk in ('build_ms', 'search_ms', 'eval_ms', 'front_extract_ms', 'wall_ms'):
+                if not (finite_num(x.get(tk)) and float(x[tk]) >= 0.0):
+                    raise ValueError(f'V7 samo invalid timing {tk}')
+            if float(x['wall_ms']) <= 0.0:
+                raise ValueError('V7 samo wall_ms must be > 0')
+            if float(x['build_ms']) + float(x['search_ms']) + float(x['front_extract_ms']) > float(x['wall_ms']) * 1.05 + 0.5:
+                raise ValueError('V7 samo timing decomposition exceeds wall_ms')
+            pts_pop = _verify_front(bm, 2, x.get('pareto_x'), x.get('pareto_f'), max_pop_pf)
+            if x.get('pareto_size') != len(pts_pop):
                 raise ValueError('V7 samo pareto_size mismatch')
-            pts = []
-            for vx, vf in zip(px, pf):
-                if not (isinstance(vx, list) and isinstance(vf, list) and len(vf) == 2 and all(finite_num(v) for v in vx + vf)):
-                    raise ValueError('V7 samo non-finite pareto entry')
-                f0, f1 = eval_mo_problem(bm, [float(v) for v in vx])
-                if not (near(float(vf[0]), f0, rtol=1e-7, atol=1e-9) and near(float(vf[1]), f1, rtol=1e-7, atol=1e-9)):
-                    raise ValueError(f'V7 samo witness objective mismatch on {bm}/{r["solver"]}')
-                pts.append((f0, f1))
-            # Verify mutual non-dominance of returned Pareto front
-            for i, (a0, a1) in enumerate(pts):
-                for j, (b0, b1) in enumerate(pts):
-                    if i == j:
-                        continue
-                    if b0 <= a0 and b1 <= a1 and (b0 < a0 or b1 < a1):
-                        raise ValueError(f'V7 samo dominated point in pareto_f on {bm}/{r["solver"]}')
-            ver_hv = hv2d(pts, ref_pt[0], ref_pt[1])
-            ver_igd = igd_plus(pts, tf_cache[bm])
-            if not near(float(x['hv']), ver_hv, rtol=1e-6, atol=1e-8):
-                raise ValueError(f'V7 samo hypervolume mismatch on {bm}/{r["solver"]}')
-            if not near(float(x['igd_plus']), ver_igd, rtol=1e-6, atol=1e-8):
-                raise ValueError(f'V7 samo IGD+ mismatch on {bm}/{r["solver"]}')
-            hvs.append(ver_hv)
-            igds.append(ver_igd)
-        if not near(float(r['mean_hv']), statistics.mean(hvs)) or not near(float(r['median_hv']), statistics.median(hvs)):
-            raise ValueError('V7 samo HV aggregate mismatch')
-        if not near(float(r['mean_igd_plus']), statistics.mean(igds)) or not near(float(r['median_igd_plus']), statistics.median(igds)):
-            raise ValueError('V7 samo IGD+ aggregate mismatch')
-        if not near(float(r['mean_wall_ms']), statistics.mean(float(x['wall_ms']) for x in runs)):
-            raise ValueError('V7 samo mean_wall_ms mismatch')
+            ap = x.get('all_pareto')
+            if not isinstance(ap, dict):
+                raise ValueError('V7 samo missing all_pareto')
+            pts_all = _verify_front(bm, 2, ap.get('x'), ap.get('f'), r['evals'])
+            if x.get('all_pareto_size') != len(pts_all):
+                raise ValueError('V7 samo all_pareto_size mismatch')
+            vhv = hv2d(pts_pop, ref_pt[0], ref_pt[1])
+            vigd = igd_plus(pts_pop, tf200_c[bm])
+            vahv = hv2d(pts_all, ref_pt[0], ref_pt[1])
+            vaigd = igd_plus(pts_all, tf200_c[bm])
+            vaigd2k = igd_plus(pts_all, tf2000_c[bm])
+            if (not near(float(x['hv']), vhv, rtol=1e-6, atol=1e-8)
+                    or not near(float(x['igd_plus']), vigd, rtol=1e-6, atol=1e-8)
+                    or not near(float(x['all_eval_hv']), vahv, rtol=1e-6, atol=1e-8)
+                    or not near(float(x['all_eval_igd_plus']), vaigd, rtol=1e-6, atol=1e-8)
+                    or not near(float(x['all_eval_igd_plus_2000']), vaigd2k, rtol=1e-6, atol=1e-8)):
+                raise ValueError(f'V7 samo metric mismatch on {bm}/{r["solver"]}')
+            hvs.append(vhv); igds.append(vigd)
+            all_hvs.append(vahv); all_igds.append(vaigd); all_igds2k.append(vaigd2k)
+        if (not near(float(r['mean_hv']), statistics.mean(hvs))
+                or not near(float(r['median_hv']), statistics.median(hvs))
+                or not near(float(r['mean_igd_plus']), statistics.mean(igds))
+                or not near(float(r['median_igd_plus']), statistics.median(igds))
+                or not near(float(r['mean_all_eval_hv']), statistics.mean(all_hvs))
+                or not near(float(r['mean_all_eval_igd_plus']), statistics.mean(all_igds))
+                or not near(float(r['mean_all_eval_igd_plus_2000']), statistics.mean(all_igds2k))
+                or not near(float(r['mean_build_ms']), statistics.mean(float(x['build_ms']) for x in runs))
+                or not near(float(r['mean_search_ms']), statistics.mean(float(x['search_ms']) for x in runs))
+                or not near(float(r['mean_eval_ms']), statistics.mean(float(x['eval_ms']) for x in runs))
+                or not near(float(r['mean_front_extract_ms']), statistics.mean(float(x['front_extract_ms']) for x in runs))
+                or not near(float(r['mean_wall_ms']), statistics.mean(float(x['wall_ms']) for x in runs))):
+            raise ValueError('V7 samo aggregates mismatch')
+
+    # Section 3b: Timed SA-MOEA/D break-even (F05)
+    trows = res.get('samo_timed')
+    if not isinstance(trows, list):
+        raise ValueError('missing V7 samo_timed section')
+    exp_tk = [
+        (b, c, s)
+        for b in V7_MANIFEST['samo_timed_benchmarks']
+        for c in V7_MANIFEST['samo_timed_costs_us']
+        for s in V7_MANIFEST['samo_timed_solvers']
+    ]
+    if [(r.get('benchmark'), r.get('cost_us'), r.get('solver')) for r in trows] != exp_tk:
+        raise ValueError('V7 samo_timed manifest mismatch')
+    for r in trows:
+        bm = r['benchmark']
+        ref_pt = V7_MANIFEST['samo_ref_points'][bm]
+        if r.get('ref_point') != ref_pt:
+            raise ValueError('V7 samo_timed ref_point mismatch')
+        exp_sec = 150.0 * float(r['cost_us']) / 1e6
+        if not near(float(r.get('seconds', -1)), exp_sec):
+            raise ValueError('V7 samo_timed seconds mismatch')
+        runs = r.get('runs')
+        if not isinstance(runs, list) or [x.get('seed') for x in runs] != V7_MANIFEST['samo_timed_seeds']:
+            raise ValueError('V7 samo_timed seeds mismatch')
+        ahvs, aigds, ovs, evs = [], [], [], []
+        for x in runs:
+            if (x.get('mode') != 'samo-timed' or x.get('benchmark') != bm or x.get('solver') != r['solver']
+                    or not near(float(x.get('cost_us', -1)), float(r['cost_us']))
+                    or not near(float(x.get('seconds', -1)), exp_sec)
+                    or not nonneg_int(x.get('evaluations')) or not nonneg_int(x.get('real_eval_calls'))
+                    or x['evaluations'] != x['real_eval_calls'] or x['evaluations'] < 1):
+                raise ValueError('V7 samo_timed nested run mismatch')
+            if x.get('loop_allocations') != 0:
+                raise ValueError('V7 samo_timed non-zero loop allocations')
+            for tk in ('build_ms', 'search_ms', 'eval_ms', 'front_extract_ms', 'wall_ms', 'overshoot_ms'):
+                if not (finite_num(x.get(tk)) and float(x[tk]) >= 0.0):
+                    raise ValueError(f'V7 samo_timed invalid timing {tk}')
+            if float(x['wall_ms']) <= 0.0:
+                raise ValueError('V7 samo_timed wall_ms must be > 0')
+            phys_ms = float(x['evaluations']) * float(r['cost_us']) / 1000.0
+            if float(x['search_ms']) < phys_ms * 0.90 or float(x['eval_ms']) < phys_ms * 0.90:
+                raise ValueError('V7 samo_timed physically impossible search_ms/eval_ms below spin-wait lower bound')
+            exp_ov = max(0.0, float(x['search_ms']) - exp_sec * 1000.0)
+            if not near(float(x['overshoot_ms']), exp_ov, rtol=1e-5, atol=1e-6):
+                raise ValueError('V7 samo_timed overshoot_ms inconsistent with search_ms')
+            ap = x.get('all_pareto')
+            if not isinstance(ap, dict):
+                raise ValueError('V7 samo_timed missing all_pareto')
+            pts_all = _verify_front(bm, 2, ap.get('x'), ap.get('f'), int(x['evaluations']))
+            if x.get('all_pareto_size') != len(pts_all):
+                raise ValueError('V7 samo_timed all_pareto_size mismatch')
+            vahv = hv2d(pts_all, ref_pt[0], ref_pt[1])
+            vaigd = igd_plus(pts_all, tf200_c[bm])
+            if not near(float(x['all_eval_hv']), vahv, rtol=1e-6, atol=1e-8) or not near(float(x['all_eval_igd_plus']), vaigd, rtol=1e-6, atol=1e-8):
+                raise ValueError('V7 samo_timed HV/IGD+ mismatch')
+            ahvs.append(vahv); aigds.append(vaigd); ovs.append(float(x['overshoot_ms'])); evs.append(float(x['evaluations']))
+        if (not near(float(r['mean_evaluations']), statistics.mean(evs))
+                or not near(float(r['mean_all_eval_hv']), statistics.mean(ahvs))
+                or not near(float(r['mean_all_eval_igd_plus']), statistics.mean(aigds))
+                or not near(float(r['mean_overshoot_ms']), statistics.mean(ovs))
+                or not near(float(r['max_overshoot_ms']), max(ovs))):
+            raise ValueError('V7 samo_timed aggregates mismatch')
+
+    # Section 3c: 3-objective DTLZ2 (E04)
+    r3s = res.get('samo_3obj')
+    if not isinstance(r3s, list) or [r.get('solver') for r in r3s] != V7_MANIFEST['samo_3obj_solvers']:
+        raise ValueError('V7 samo_3obj manifest mismatch')
+    tf3 = true_pareto_front('dtlz2_3obj', 210)
+    ev3 = V7_MANIFEST['samo_3obj_evals']
+    for r in r3s:
+        if r.get('benchmark') != 'dtlz2_3obj' or r.get('m_obj') != 3 or r.get('evals') != ev3:
+            raise ValueError('V7 samo_3obj header mismatch')
+        runs = r.get('runs')
+        if not isinstance(runs, list) or [x.get('seed') for x in runs] != V7_MANIFEST['samo_seeds']:
+            raise ValueError('V7 samo_3obj seeds mismatch')
+        max_pop3 = min(ev3, V7_MANIFEST['samo_subproblems']) if r['solver'] in mo_solvers else ev3
+        igds, aigds, walls3 = [], [], []
+        for x in runs:
+            if (x.get('mode') != 'samo' or x.get('benchmark') != 'dtlz2_3obj' or x.get('m_obj') != 3
+                    or x.get('solver') != r['solver'] or x.get('evals') != ev3
+                    or x.get('evaluations') != ev3 or x.get('real_eval_calls') != ev3 or x.get('loop_allocations') != 0):
+                raise ValueError('V7 samo_3obj nested run mismatch')
+            if not (finite_num(x.get('wall_ms')) and float(x['wall_ms']) > 0.0):
+                raise ValueError('V7 samo_3obj invalid wall_ms')
+            pts_pop = _verify_front('dtlz2_3obj', 3, x.get('pareto_x'), x.get('pareto_f'), max_pop3)
+            if x.get('pareto_size') != len(pts_pop):
+                raise ValueError('V7 samo_3obj pareto_size mismatch')
+            ap = x.get('all_pareto')
+            if not isinstance(ap, dict):
+                raise ValueError('V7 samo_3obj missing all_pareto')
+            pts_all = _verify_front('dtlz2_3obj', 3, ap.get('x'), ap.get('f'), ev3)
+            if x.get('all_pareto_size') != len(pts_all):
+                raise ValueError('V7 samo_3obj all_pareto_size mismatch')
+            vi = igd_plus(pts_pop, tf3)
+            vai = igd_plus(pts_all, tf3)
+            if not near(float(x['igd_plus']), vi, rtol=1e-6, atol=1e-8) or not near(float(x['all_eval_igd_plus']), vai, rtol=1e-6, atol=1e-8):
+                raise ValueError('V7 samo_3obj IGD+ mismatch')
+            igds.append(vi); aigds.append(vai); walls3.append(float(x['wall_ms']))
+        if (not near(float(r['mean_igd_plus']), statistics.mean(igds))
+                or not near(float(r['mean_all_eval_igd_plus']), statistics.mean(aigds))
+                or not near(float(r['mean_wall_ms']), statistics.mean(walls3))):
+            raise ValueError('V7 samo_3obj aggregates mismatch')
 
 
 def verify_v7(repo: Path) -> Dict[str, Any]:
@@ -584,6 +813,8 @@ def verify_v7(repo: Path) -> Dict[str, Any]:
         'batch_speedup_rows': len(res['batch_speedup']),
         'batch_eff_rows': len(res['batch_efficiency']),
         'samo_rows': len(res['samo']),
+        'samo_timed_rows': len(res['samo_timed']),
+        'samo_3obj_rows': len(res['samo_3obj']),
     }
 
 
@@ -600,42 +831,44 @@ def render_report(repo: Path) -> str:
         '# Libga V7 — Constrained, Parallel Batch-BO & Surrogate-Assisted Multi-Objective Qualification Report',
         '',
         'This report verifies the three major algorithmic extensions introduced in Libga V7:',
-        '1. **Constrained black-box optimization (`g_k(x) <= 0`)**: `ConstrainedBayesOpt` (SCBO / constrained TuRBO-1 with rank-warped objective GP + scale-invariant `bilog_standardized` constraint GPs + underflow-safe `log_prob_leq()`) and `ConstrainedLShade` (Deb feasibility rule), benchmarked against a static-penalty `LShade` baseline.',
-        '2. **Parallel `q`-Batch Bayesian Optimization (`BatchBayesOpt`)**: Ask/Tell API, exact 1-point Schur-complement variance-deflation batch diversity, zero hot-loop allocations in `run()`, and a reusable preallocated worker pool in `run_parallel(budget, num_threads)` with **bit-for-bit trajectory equivalence** across thread counts on fixed work budgets.',
-        '3. **Surrogate-Assisted Multi-Objective Optimization (`SurrogateMoeaD` / SA-MOEA/D)**: MOEA/D Tchebycheff decomposition paired with $M$ independent standardized `RankGpModel` surrogates and standardized LCB Tchebycheff candidate screening.',
+        '1. **Constrained black-box optimization (`g_k(x) <= 0`)**: `ConstrainedBayesOpt` (SCBO / constrained TuRBO-1 with rank-warped objective GP + scale-invariant `bilog_standardized` constraint GPs + underflow-safe `log_prob_leq()` + constant-plateau escape) and `ConstrainedLShade` (Deb feasibility rule with overflow-free canonical violation ordering), benchmarked against `cbo-nobilog` (ablation), static-penalty `LShade` (`1e2`, `1e4`, `1e6`), and feasible-selecting random search.',
+        '2. **Parallel `q`-Batch Bayesian Optimization (`BatchBayesOpt`)**: Ask/Tell lifecycle protocol with explicit mode isolation & cancellation, approximate kernel-correlation variance deflation (with direct `q=4` no-diversity ablation), zero hot-loop allocations in `run()`, wave-level timed cooperative deadlines, lossless parallel exception recovery, and **bit-for-bit trajectory parity** across thread counts (`eval_set_fp` verified across all 64 evaluated points).',
+        '3. **Surrogate-Assisted Multi-Objective Optimization (`SurrogateMoeaD` / SA-MOEA/D)**: scale-invariant ideal/nadir-normalized MOEA/D Tchebycheff decomposition paired with $M$ standardized `RankGpModel` surrogates, full screening ablation (`sa-moead` vs `sa-moead-rand` vs `sa-moead-p1` vs `moead` vs `random`), comparable all-evaluated & population-final fronts, direct equal-wall-clock break-even validation, and 3-objective `DTLZ2`.',
         '',
-        '> Every objective, constraint value, feasibility flag, 2D Hypervolume (`HV`), and `IGD+` figure in this report is independently recomputed in pure Python from the raw decision vectors stored in [`benchmarks/v7/results.json`](../benchmarks/v7/results.json) and enforced under `python3 -O`.',
+        '> Every objective, constraint, feasibility flag, independent call count, evaluated-point multiset fingerprint, 2D Hypervolume (`HV`), and discretized `IGD+` figure is independently verified in pure Python from [`benchmarks/v7/results.json`](../benchmarks/v7/results.json) under `python3 -O`. Note that `IGD+` is computed against finite reference fronts (200 points + 2,000-point stability check on 2D; 210-point simplex lattice on 3D `DTLZ2`).',
         '',
         '## Provenance',
         '',
         f'- **Sources digest**: `{prov["sources_digest"]}`',
         f'- **Headers digest**: `{prov["headers_digest"]}`',
         f'- **Qualification binary SHA-256 (`v7_qual`)**: `{prov["binary_sha256"]}`',
-        f'- **Compiler / flags**: `{prov["compiler"]}` `{prov["compile_flags"]}`',
+        f'- **Compiler**: `{prov["compiler"]}` (`{prov["compiler_version"]}`)',
+        f'- **Compile flags**: `{prov["compile_flags"]}`',
         f'- **Host platform**: `{prov["platform"]}` ({prov["cpu_count"]} logical CPUs)',
         '',
         '---',
         '',
         '## 1. Constrained Black-Box Optimization (120 Real Evaluations × 5 Seeds)',
         '',
-        'All four standard constrained benchmarks enforce strict inequality feasibility (`g_k(x) <= 0` for all $k$). Every solver runs with **0 hot-loop heap allocations** (`loop_allocations == 0`).',
+        'Formulations (`g_k(x) <= 0` feasible, 0 hot-loop allocations, independent `real_eval_calls == 120` verified):',
+        '- **Spring (3D / 4c)**: Belegundu/Coello continuous design (`d in [0.05, 2.0]`, `D in [0.25, 1.3]`, `N in [2, 15]`, physical pole guard `D <= d + 1e-9`; opt `~0.012665`).',
+        '- **Pressure Vessel (4D / 4c, continuous relaxation)**: Sandgren/Coello continuous variables (`Ts, Th in [0.0625, 6.1875]`, `R, L in [10, 200]`; continuous opt `~5885.33`, distinct from the discrete `0.0625`-step thickness variant).',
+        '- **Welded Beam (4D / 7c)**: Coello 2000 7-constraint structural design (opt `~1.7249`).',
+        '- **CEC G08 (2D / 2c)**: multimodal nonlinear benchmark on `[0.001, 10]^2` (~0.86% feasible island; opt `~-0.0958`).',
         '',
-        '| Benchmark (Dim / Constraints) | Solver | Feasible Runs | Feasible Mean | Feasible Median | Feasible Best | Mean Feasible Evals | Mean Wall (ms) |',
-        '|---|---|---:|---:|---:|---:|---:|---:|',
+        '> `Feasible` counts seeds whose final incumbent satisfies `g_k(x) <= 0`; `First Feas Eval` is the mean first evaluation index where any feasible point was visited (across seeds that visited one — hence an under-penalized static solver like `lshade-pen-1e2/1e4` on `vessel` can visit a feasible point early yet finish at an infeasible incumbent).',
+        '',
+        '| Benchmark | Solver | Feasible | First Feas Eval | Feasible Mean | Feasible Median | Feasible Best | Min Infeas Viol | Wall (ms) |',
+        '|---|---|---:|---:|---:|---:|---:|---:|---:|',
     ]
-    bm_meta = {
-        'spring': 'Spring (3D / 4c, opt ~0.012665)',
-        'vessel': 'Pressure Vessel (4D / 4c, opt ~5885.3)',
-        'beam': 'Welded Beam (4D / 7c, opt ~1.7249)',
-        'g08': 'CEC G08 (2D / 2c, 0.86% feasible, opt ~-0.0958)',
-    }
     for r in res['constrained']:
         spec = '.5f' if r['benchmark'] in ('spring', 'g08') else '.2f' if r['benchmark'] == 'vessel' else '.4f'
-        feas_str = f'{r["feasible_runs"]}/5'
         L.append(
-            f'| {bm_meta[r["benchmark"]]} | `{r["solver"]}` | {feas_str} | '
+            f'| `{r["benchmark"]}` | `{r["solver"]}` | {r["feasible_runs"]}/5 | '
+            f'{fmt_opt(r["mean_first_feasible_eval"], ".1f")} | '
             f'{fmt_opt(r["feasible_mean_score"], spec)} | {fmt_opt(r["feasible_median_score"], spec)} | '
-            f'{fmt_opt(r["feasible_best_score"], spec)} | {r["mean_feasible_evals"]:.1f} | {r["mean_wall_ms"]:.2f} |'
+            f'{fmt_opt(r["feasible_best_score"], spec)} | {fmt_opt(r["infeasible_min_violation"], ".3g")} | '
+            f'{r["mean_wall_ms"]:.2f} |'
         )
 
     L += [
@@ -644,32 +877,33 @@ def render_report(repo: Path) -> str:
         '',
         '## 2. Parallel `q`-Batch Bayesian Optimization (`BatchBayesOpt`)',
         '',
-        '### 2a. Wall-Clock Speedup & Bit-Exact Thread Parity (64 Evals × 8 ms Calibrated `Hartmann6`, 3 Seeds)',
+        '### 2a. Constant-`q` Parallel Speedup & Bit-Exact Multiset Parity (64 Evals × 6 ms Calibrated `Hartmann6`, 3 Seeds)',
         '',
-        'All `(q=4, threads=1)` and `(q=4, threads=4)` runs produce **bit-for-bit identical** `best_score`, `best_x`, `evaluations`, `batches_completed`, and `surrogate_queries` across all 3 seeds (3/3 verified). Single-thread runs record **0 hot-loop allocations**.',
+        f'All **{len(res["batch_thread_parity"])}/{len(res["batch_thread_parity"])}** parallel `(q, threads > 1)` vs `(q, threads=1)` seed pairs match **bit-for-bit** on `best_score`, `best_x`, `real_eval_calls`, `batches_completed`, `surrogate_queries`, AND the exact 64-point evaluated multiset fingerprint `eval_set_fp`.',
         '',
-        '| Batch Size `q` | Worker Threads | Median Wall (ms) | IQR Wall (ms) | Speedup vs `q=1` | Mean `Hartmann6` Score |',
-        '|---:|---:|---:|---:|---:|---:|',
+        '| `q` | Threads | Median Wall (ms) | IQR (ms) | Speedup (same `q`) | Parallel Eff. | Speedup vs `q=1` | Mean `Hartmann6` |',
+        '|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]
     for r in res['batch_speedup']:
         L.append(
             f'| {r["q"]} | {r["threads"]} | {r["median_wall_ms"]:.1f} | {r["iqr_wall_ms"]:.1f} | '
-            f'**{r["speedup_vs_q1"]:.2f}×** | {r["mean_best_score"]:.4f} |'
+            f'**{r["speedup_same_q"]:.2f}×** | {r["parallel_efficiency"] * 100.0:.1f}% | '
+            f'{r["speedup_vs_q1"]:.2f}× | {r["mean_best_score"]:.4f} |'
         )
 
     L += [
         '',
-        '### 2b. Batch Sample Efficiency (120 Real Evaluations × 5 Seeds, 0 Hot-Loop Allocations)',
+        '### 2b. Batch Sample Efficiency & Kernel-Correlation Diversity Ablation (120 Real Evals × 5 Seeds, 0 Allocs)',
         '',
-        '| Benchmark | `q = 1` Mean (Median) | `q = 2` Mean (Median) | `q = 4` Mean (Median) | `q = 8` Mean (Median) |',
-        '|---|---|---|---|---|',
+        '| Benchmark | `q=1` Mean (Med) | `q=2` Mean (Med) | `q=4` Mean (Med) | `q=4-nodiv` (ablation) | `q=8` Mean (Med) |',
+        '|---|---|---|---|---|---|',
     ]
-    eff_map = {(r['benchmark'], r['q']): r for r in res['batch_efficiency']}
+    eff_map = {(r['benchmark'], r['variant']): r for r in res['batch_efficiency']}
     for bm in V7_MANIFEST['batch_eff_benchmarks']:
         spec = '.4f' if bm in ('hartmann6', 'oscillator8') else '.2f'
         cells = []
-        for q in V7_MANIFEST['batch_eff_qs']:
-            rr = eff_map[(bm, q)]
+        for label, _, _ in V7_MANIFEST['batch_eff_variants']:
+            rr = eff_map[(bm, label)]
             cells.append(f'{format(rr["mean_score"], spec)} ({format(rr["median_score"], spec)})')
         L.append(f'| `{bm}` | ' + ' | '.join(cells) + ' |')
 
@@ -677,29 +911,58 @@ def render_report(repo: Path) -> str:
         '',
         '---',
         '',
-        '## 3. Surrogate-Assisted Multi-Objective Optimization (`SurrogateMoeaD` vs `MoeaD` vs Random)',
+        '## 3. Surrogate-Assisted Multi-Objective Optimization (`SurrogateMoeaD`)',
         '',
-        'Evaluated across four 10D 2-objective benchmarks at 150 and 250 real evaluations × 5 seeds (`loop_allocations == 0` on all 120 runs). Higher **Hypervolume (`HV`)** and lower **`IGD+`** are strictly better; both metrics are independently recomputed from raw Pareto decision vectors.',
+        '### 3a. Screening Ablation & Comparable All-Evaluated vs Population-Final Fronts (10D, 5 Seeds, 0 Allocs)',
         '',
-        '| Benchmark (Ref Point) | Real Evals | Solver | Mean HV | Median HV | Mean IGD+ | Median IGD+ | Mean Wall (ms) |',
-        '|---|---:|---|---:|---:|---:|---:|---:|',
+        'Every solver is compared on BOTH its **all-evaluated nondominated front** (apples-to-apples against `random`, E02) and its **population-final front**, with `IGD+` stability checked at both 200 and 2,000 reference points (F04) and decomposed search vs front-extraction timings (F06).',
+        '',
+        '| Benchmark | Evals | Solver | All-Eval HV | Pop-Final HV | All-Eval IGD+ (200 / 2000) | Search / Total (ms) |',
+        '|---|---:|---|---:|---:|---:|---:|',
     ]
     for r in res['samo']:
-        rp = f'({r["ref_point"][0]}, {r["ref_point"][1]})'
         L.append(
-            f'| `{r["benchmark"]}` {rp} | {r["evals"]} | `{r["solver"]}` | '
-            f'{r["mean_hv"]:.4f} | {r["median_hv"]:.4f} | {r["mean_igd_plus"]:.4f} | {r["median_igd_plus"]:.4f} | {r["mean_wall_ms"]:.2f} |'
+            f'| `{r["benchmark"]}` | {r["evals"]} | `{r["solver"]}` | '
+            f'{r["mean_all_eval_hv"]:.4f} | {r["mean_hv"]:.4f} | '
+            f'{r["mean_all_eval_igd_plus"]:.4f} / {r["mean_all_eval_igd_plus_2000"]:.4f} | '
+            f'{r["mean_search_ms"]:.2f} / {r["mean_wall_ms"]:.2f} |'
         )
 
     L += [
         '',
-        '## Contractual Guarantees Verified',
+        '### 3b. Direct Equal-Wall-Clock Break-Even (`T = 150 × eval_cost`, 3 Seeds, 0 Allocs, F05)',
         '',
-        '- **Zero hot-loop allocations** across `ConstrainedBayesOpt`, `ConstrainedLShade`, `BatchBayesOpt::run()`, and `SurrogateMoeaD`.',
-        '- **Exact bit-for-bit trajectory parity** between `BatchBayesOpt::run(Budget(W))` and `BatchBayesOpt::run_parallel(Budget(W), num_threads)` across thread counts (verified under Clang TSan with 0 data races).',
-        '- **Scale-invariant constraint GP probability (`bilog_standardized`)**: positive rescaling of any constraint $g_k(x)$ by $10^{-100}..10^{+6}$ preserves `log_prob_leq(x, 0.0)` to $< 10^{-11}$.',
-        '- **Partial-output rejection**: `NaN` pre-fill of constraint and multi-objective output buffers immediately catches hooks that omit writing any component.',
-        '- **Honest verification**: `benchmarks/v7/report.py --check` enforces source/binary provenance, independent witness recomputation, non-dominance, and statistical consistency without enforcing performance wins.',
+        '| Benchmark | Eval Cost | Wall Budget | Solver | Mean Evals | All-Eval HV | All-Eval IGD+ | Mean / Max Overshoot (ms) |',
+        '|---|---:|---:|---|---:|---:|---:|---:|',
+    ]
+    for r in res['samo_timed']:
+        L.append(
+            f'| `{r["benchmark"]}` | {r["cost_us"]} µs | {r["seconds"] * 1000.0:.0f} ms | `{r["solver"]}` | '
+            f'{r["mean_evaluations"]:.1f} | {r["mean_all_eval_hv"]:.4f} | {r["mean_all_eval_igd_plus"]:.4f} | '
+            f'{r["mean_overshoot_ms"]:.2f} / {r["max_overshoot_ms"]:.2f} |'
+        )
+
+    L += [
+        '',
+        '### 3c. Many-Objective `M = 3` Qualification (`dtlz2_3obj`, 10D, 150 Real Evals × 5 Seeds, E04)',
+        '',
+        '| Solver | All-Eval IGD+ (3D, 210-pt simplex ref) | Pop-Final IGD+ | Mean Wall (ms) |',
+        '|---|---:|---:|---:|',
+    ]
+    for r in res['samo_3obj']:
+        L.append(
+            f'| `{r["solver"]}` | {r["mean_all_eval_igd_plus"]:.4f} | {r["mean_igd_plus"]:.4f} | {r["mean_wall_ms"]:.2f} |'
+        )
+
+    L += [
+        '',
+        '## Contractual Guarantees & Limitations Documented',
+        '',
+        '- **Zero hot-loop allocations** verified across `ConstrainedBayesOpt`, `ConstrainedLShade`, `BatchBayesOpt::run()`, and `SurrogateMoeaD` (`M = 2..16`).',
+        r'- **Approximate local diversity penalization (A05)**: `BatchBayesOpt` uses prior-kernel variance deflation `sqrt(max(0, 1 - k(x_c, x_r)^2))` as a fast $O(q \cdot C \cdot d)$ diversity heuristic, distinct from exact conditioned posterior Schur-complement recomputation (verified against a dense Cholesky oracle in `audit_v7_r1()`).',
+        '- **Ask/Tell & Parallel Contracts (A01–A04)**: out-of-bounds observations are rejected before mutation; internal `run()`/`run_parallel()` and external `ask()` modes cannot be mixed while a batch is active; timed `run_parallel()` dispatches at most one parallel wave of `min(remaining, threads)` evaluations per deadline check; failed parallel slots preserve valid peer results in memory for lossless resume.',
+        '- **Scale-invariant multi-objective normalization (A07, E03)**: `SurrogateMoeaD` anchors GP LCB screening at `warped_target_of(ideal_[j])` and normalizes MOEA/D replacement by `(nadir_[j] - ideal_[j])` with Pareto tie-breaking (verified across 200 orders of magnitude `1e-100` vs `1e100`).',
+        '- **Constant-constraint plateaus (A06)**: `RankGpModel::log_prob_leq()` applies deterministic saturation (`0.0` / `-1e6`) when all transformed samples are identical; `ConstrainedBayesOpt` detects flat infeasible plateaus and switches to global space-filling latent-uncertainty exploration until feasibility or gradient variation is discovered.',
         '',
     ]
     return '\n'.join(L)

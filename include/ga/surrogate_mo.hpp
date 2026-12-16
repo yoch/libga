@@ -26,14 +26,16 @@ struct SurrogateMoeadConfig {
     double mut_sigma = 0.10;
     std::size_t refit_interval = 4;     // Amortized refit interval (in real evaluations)
     bool refit_on_improvement = true;   // Also refit immediately when an ideal-point objective improves
+    bool use_surrogate_screening = true;// true => GP LCB Tchebycheff screening; false => random pick among pre_candidates (E01 ablation)
 };
 
-// Surrogate-Assisted MOEA/D (SA-MOEA/D): combines MOEA/D Tchebycheff decomposition with M independent
-// standardized RankGpModel surrogates (one per objective). Screens K DE trial candidates per subproblem
-// via standardized LCB Tchebycheff scalarization and evaluates only the winning candidate on the real
-// expensive multi-objective problem.
-// - Zero hot-loop allocations; NaN pre-fill partial-output rejection; overflow-safe Tchebycheff comparison;
-//   full-phase interruptible GP refits; evaluation_tick() immediately before evaluate_multi();
+// Surrogate-Assisted MOEA/D (SA-MOEA/D): combines normalized MOEA/D Tchebycheff decomposition with M independent
+// standardized RankGpModel surrogates (one per objective). Screens K mixed DE/SBX trial candidates per subproblem
+// via standardized LCB Tchebycheff scalarization anchored at warped_target_of(ideal_[j]), and replaces neighbors
+// using overflow-/subnormal-safe ideal/nadir-normalized Tchebycheff comparison with Pareto dominance tie-breaking (A07, E03).
+// - Zero hot-loop allocations; NaN pre-fill partial-output rejection; scale-invariant normalized replacement across
+//   heterogeneous objective scales (e.g. 1e-100 vs 1e100); full-phase interruptible multi-GP refits (screening
+//   active strictly when all_gps_ready(), E05); evaluation_tick() immediately before evaluate_multi();
 //   evaluation-level anti-starvation fallback; bit-exact chunk-invariant resume on fixed work budgets.
 // ContinuousMultiObjProblem concept (minimization of M >= 2 objectives):
 //   - size() const noexcept, num_objectives() const noexcept
@@ -46,7 +48,7 @@ template<class ContinuousMultiObjProblem> class SurrogateMoeaD {
     std::size_t n_, m_, pop_, T_, init_done_ = 0, step_cursor_ = 0;
     bool lhs_built_ = false, perm_ready_ = false, improved_since_fit_ = false, fallback_next_step_ = false;
     std::vector<RankGpModel> gps_;
-    std::vector<double> pop_x_, objs_, weights_, ideal_;
+    std::vector<double> pop_x_, objs_, weights_, ideal_, nadir_, ideal_warped_;
     std::vector<double> lhs_grid_, cand_x_, win_x_, child_objs_;
     std::vector<std::size_t> lhs_perm_, neighbors_, perm_, upd_order_;
 
@@ -64,25 +66,50 @@ template<class ContinuousMultiObjProblem> class SurrogateMoeaD {
         return false;
     }
 
-    bool tchebycheff_le(const double* fa, const double* fb, const double* w) const noexcept {
-        bool scale_half = false;
-        for (std::size_t j = 0; j < m_; ++j) {
-            if (!std::isfinite(fa[j] - ideal_[j]) || !std::isfinite(fb[j] - ideal_[j])) {
-                scale_half = true;
-                break;
+    // Overflow- and subnormal-safe normalized distance from ideal_[j] scaled by (nadir_[j] - ideal_[j]) (A07).
+    // Preserves positive scale invariance even across extreme heterogeneous objective scales (e.g. 1e-100 vs 1e100).
+    double norm_obj_dist(double f_val, std::size_t j) const noexcept {
+        const double lo = ideal_[j], hi = nadir_[j];
+        if (f_val <= lo) return 0.0;
+        if (hi <= lo) return 1.0;
+        const double span = hi - lo;
+        if (std::isfinite(span) && span > 0.0) {
+            const double num = f_val - lo;
+            if (std::isfinite(num)) {
+                const double r = num / span;
+                return std::isfinite(r) ? r : 1e100;
             }
+            const double hr = (0.5 * f_val - 0.5 * lo) / (0.5 * span);
+            return std::isfinite(hr) ? hr : 1e100;
         }
-        double mxa = -1.0, mxb = -1.0;
+        const double hspan = 0.5 * hi - 0.5 * lo;
+        if (std::isfinite(hspan) && hspan > 0.0) {
+            const double hr = (0.5 * f_val - 0.5 * lo) / hspan;
+            return std::isfinite(hr) ? hr : 1e100;
+        }
+        return 1.0;
+    }
+
+    // Normalized Tchebycheff acceptance with Pareto dominance tie-break (A07, E03):
+    // strictly smaller normalized Tchebycheff wins; at exact tie, never allow a strictly dominated child to overwrite.
+    bool tchebycheff_accept(const double* child, const double* cur, const double* w) const noexcept {
+        double mxc = -1.0, mxp = -1.0;
         for (std::size_t j = 0; j < m_; ++j) {
             const double wj = (w[j] < 1e-6) ? 1e-6 : w[j];
-            const double da = scale_half ? std::abs(0.5 * fa[j] - 0.5 * ideal_[j]) : std::abs(fa[j] - ideal_[j]);
-            const double db = scale_half ? std::abs(0.5 * fb[j] - 0.5 * ideal_[j]) : std::abs(fb[j] - ideal_[j]);
-            const double va = wj * da;
-            const double vb = wj * db;
-            if (va > mxa) mxa = va;
-            if (vb > mxb) mxb = vb;
+            const double vc = wj * norm_obj_dist(child[j], j);
+            const double vp = wj * norm_obj_dist(cur[j], j);
+            if (vc > mxc) mxc = vc;
+            if (vp > mxp) mxp = vp;
         }
-        return mxa <= mxb;
+        if (mxc < mxp) return true;
+        if (mxc > mxp) return false;
+        // Tie-break (E03): reject if cur strictly Pareto-dominates child
+        bool cur_all_le = true, cur_any_lt = false;
+        for (std::size_t j = 0; j < m_; ++j) {
+            if (cur[j] > child[j]) { cur_all_le = false; break; }
+            if (cur[j] < child[j]) cur_any_lt = true;
+        }
+        return !(cur_all_le && cur_any_lt);
     }
 
     void eval_multi_checked(View<const double> x) {
@@ -127,6 +154,8 @@ public:
         objs_.assign(detail::checked_mul(pop_, m_), std::numeric_limits<double>::infinity());
         weights_.assign(detail::checked_mul(pop_, m_), 0.0);
         ideal_.assign(m_, std::numeric_limits<double>::infinity());
+        nadir_.assign(m_, -std::numeric_limits<double>::infinity());
+        ideal_warped_.assign(m_, 0.0);
         lhs_grid_.assign(detail::checked_mul(pop_, n_), 0.0);
         lhs_perm_.assign(pop_, 0);
         cand_x_.assign(n_, 0.0);
@@ -196,6 +225,7 @@ public:
             for (std::size_t j = 0; j < m_; ++j) {
                 objs_[init_done_ * m_ + j] = child_objs_[j];
                 if (child_objs_[j] < ideal_[j]) ideal_[j] = child_objs_[j];
+                if (child_objs_[j] > nadir_[j]) nadir_[j] = child_objs_[j];
                 gps_[j].add_sample(xi, child_objs_[j]);
             }
             ++evaluations;
@@ -212,8 +242,8 @@ public:
 
             for (; step_cursor_ < pop_; ++step_cursor_) {
                 if (budget.stopped()) return;
-                const bool bypass_surr = fallback_next_step_;
-                if (!bypass_surr && gps_[0].size() >= 4) {
+                const bool bypass_surr = fallback_next_step_ || !cfg_.use_surrogate_screening;
+                if (!bypass_surr && cfg_.pre_candidates > 1 && gps_[0].size() >= 4) {
                     const bool need_refit =
                         any_gp_stale() ||
                         (cfg_.refit_on_improvement && improved_since_fit_);
@@ -246,8 +276,16 @@ public:
                 const double* wi = weights_.data() + i * m_;
                 const double* xi = pop_x_.data() + i * n_;
                 const bool use_surr = !bypass_surr && all_gps_ready() && cfg_.pre_candidates > 1;
-                const std::size_t n_trials = use_surr ? cfg_.pre_candidates : 1;
-                const std::size_t screen_mask = (gps_[0].fitted_size() >= 256) ? 0 : ((gps_[0].fitted_size() >= 96) ? 3 : 15);
+                const std::size_t n_trials = (fallback_next_step_ ? 1 : cfg_.pre_candidates);
+                const std::size_t rand_pick = (!use_surr && n_trials > 1) ? rng_.index(n_trials) : 0;
+                const std::size_t screen_mask = (gps_[0].fitted_size() >= 256 || m_ >= 8)
+                    ? 0 : ((gps_[0].fitted_size() >= 96 || m_ >= 4) ? 3 : 15);
+                if (use_surr) {
+                    // Anchor screening at the true historical ideal_[j] mapped into each GP's standardized space (A07)
+                    for (std::size_t j = 0; j < m_; ++j) {
+                        ideal_warped_[j] = gps_[j].warped_target_of(ideal_[j]);
+                    }
+                }
 
                 double best_tch = std::numeric_limits<double>::infinity();
                 bool have_win = false;
@@ -269,7 +307,8 @@ public:
                     const double* x2 = pop_x_.data() + p2 * n_;
 
                     const std::size_t j_rand = rng_.index(n_);
-                    if ((tc & 1u) == 0u) {
+                    const bool use_de = (n_trials == 1) ? ((evaluations & 1u) == 0u) : ((tc & 1u) == 0u);
+                    if (use_de) {
                         // Overflow-safe DE + Gaussian mutation in normalized [0, 1] box coordinates
                         const double F = cfg_.de_f * (0.7 + 0.6 * rng_.unit());
                         for (std::size_t d = 0; d < n_; ++d) {
@@ -317,18 +356,25 @@ public:
                     }
 
                     if (!use_surr) {
-                        copy(View<const double>{cand_x_.data(), n_}, View<double>{win_x_.data(), n_});
-                        have_win = true;
+                        if (tc == rand_pick) {
+                            copy(View<const double>{cand_x_.data(), n_}, View<double>{win_x_.data(), n_});
+                            have_win = true;
+                        }
                     } else {
-                        // Standardized LCB Tchebycheff scalarization across M objective GPs
+                        // Standardized LCB Tchebycheff scalarization anchored at true historical ideal (A07)
                         double tch = -std::numeric_limits<double>::infinity();
                         for (std::size_t j = 0; j < m_; ++j) {
+                            if (m_ >= 4 && (j & 3) == 3 && budget.deadline_expired()) {
+                                aborted_screen = true;
+                                break;
+                            }
                             const double wj = (wi[j] < 1e-6) ? 1e-6 : wi[j];
                             const double lcb_j = gps_[j].lcb({cand_x_.data(), n_}, cfg_.lcb_kappa);
                             ++surrogate_queries;
-                            const double val = wj * (lcb_j - gps_[j].y_min_warped());
+                            const double val = wj * (lcb_j - ideal_warped_[j]);
                             if (val > tch) tch = val;
                         }
+                        if (aborted_screen) break;
                         if (!have_win || (std::isfinite(tch) && tch < best_tch)) {
                             best_tch = tch;
                             have_win = true;
@@ -344,7 +390,7 @@ public:
                     return;
                 }
                 eval_multi_checked({win_x_.data(), n_});
-                if (bypass_surr) ++fallback_evals;
+                if (fallback_next_step_) ++fallback_evals;
                 fallback_next_step_ = false;
                 ++evaluations;
 
@@ -353,7 +399,18 @@ public:
                         ideal_[j] = child_objs_[j];
                         improved_since_fit_ = true;
                     }
+                    if (child_objs_[j] > nadir_[j]) nadir_[j] = child_objs_[j];
                     gps_[j].add_sample({win_x_.data(), n_}, child_objs_[j]);
+                }
+
+                // Refresh active population nadir so normalization tracks the current front scale without unbounded drift
+                for (std::size_t j = 0; j < m_; ++j) {
+                    double mx = child_objs_[j];
+                    for (std::size_t p_idx = 0; p_idx < pop_; ++p_idx) {
+                        const double v = objs_[p_idx * m_ + j];
+                        if (v > mx) mx = v;
+                    }
+                    nadir_[j] = mx;
                 }
 
                 const bool upd_nb = (rng_.unit() < cfg_.neighbor_mating_prob);
@@ -363,7 +420,7 @@ public:
                 std::size_t replaced = 0;
                 for (std::size_t t = 0; t < u_cnt && replaced < cfg_.max_replacements; ++t) {
                     const std::size_t nb = upd_order_[t];
-                    if (tchebycheff_le(child_objs_.data(), objs_.data() + nb * m_, weights_.data() + nb * m_)) {
+                    if (tchebycheff_accept(child_objs_.data(), objs_.data() + nb * m_, weights_.data() + nb * m_)) {
                         copy(View<const double>{win_x_.data(), n_}, View<double>{pop_x_.data() + nb * n_, n_});
                         for (std::size_t j = 0; j < m_; ++j) objs_[nb * m_ + j] = child_objs_[j];
                         ++replaced;

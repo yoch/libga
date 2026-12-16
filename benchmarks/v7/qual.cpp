@@ -5,23 +5,43 @@
 #define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-// Dedicated V7 qualification harness covering:
-//   1. Constrained optimization (ConstrainedBayesOpt vs ConstrainedLShade vs static-penalty LShade)
-//   2. Parallel q-Batch Bayesian Optimization (wall-clock speedup + bit-exact threads=1 vs threads=q parity + sample efficiency)
-//   3. Surrogate-Assisted Multi-Objective Optimization (SurrogateMoeaD vs MoeaD vs Random on ZDT1/ZDT2/ZDT3/DTLZ2)
+// Dedicated V7 qualification harness (Round 1 hardened) covering:
+//   1. Constrained optimization: cbo, cbo-nobilog (ablation), clshade, lshade-pen-{1e2,1e4,1e6}, random-feas
+//      with independent evaluator call counters, first_feasible_eval, infeasible_min_violation & 0 loop allocs.
+//   2. Parallel q-Batch BO: constant-q speedup across (q, threads) pairs, independent atomic call counter,
+//      exact evaluated-multiset FNV-1a fingerprint (eval_set_fp), plus sample efficiency & A05 no-diversity ablation.
+//   3. Surrogate-Assisted Multi-Objective (SA-MOEA/D): full E01 ablation (sa-moead, sa-moead-rand, sa-moead-p1,
+//      moead, random), comparable all-evaluated AND population-final fronts (E02), decomposed timings (F06),
+//      direct equal-wall-clock break-even (F05), and 3-objective DTLZ2 (E04).
 namespace {
 
 static constexpr double kPi = 3.14159265358979323846;
 static constexpr double kTwoPi = 6.2831853071795864769;
+
+static std::uint64_t fnv_mix_u64(std::uint64_t h, std::uint64_t v) noexcept {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
+}
+static std::uint64_t fnv_mix_double(std::uint64_t h, double d) noexcept {
+    std::uint64_t bits = 0;
+    const double clean = (d == 0.0) ? 0.0 : d;
+    std::memcpy(&bits, &clean, sizeof(bits));
+    return fnv_mix_u64(h, bits);
+}
 
 // ============================================================================
 // 1. Constrained Engineering & Nonlinear Benchmarks (g_k(x) <= 0 feasible)
@@ -43,7 +63,7 @@ struct SpringDesign {
     }
 };
 
-struct PressureVesselDesign {
+struct PressureVesselDesign { // Continuous relaxation (all 4 variables continuous; opt ~ 5885.3327)
     std::size_t size() const noexcept { return 4; }
     std::size_t num_constraints() const noexcept { return 4; }
     double lower(std::size_t i) const noexcept { static constexpr double l[4] = {0.0625, 0.0625, 10.0, 10.0}; return l[i]; }
@@ -104,22 +124,49 @@ struct CecG08 {
     }
 };
 
+// Independent instrumented evaluator wrapper (G03 + F03): counts real calls & tracks first_feasible_eval & min violation!
 template<class ConsProb>
-struct PenalizedAdapter {
+struct CountedConstrained {
     ConsProb const& inner;
-    double penalty;
-    mutable std::vector<double> g_tmp;
-    mutable std::uint64_t feasible_calls = 0;
+    mutable std::uint64_t real_calls = 0;
+    mutable std::uint64_t real_feas_calls = 0;
+    mutable std::uint64_t first_feas_eval = 0; // 1-based index of first feasible eval, or 0 if none
+    mutable double min_viol_seen = std::numeric_limits<double>::infinity();
 
-    PenalizedAdapter(ConsProb const& p, double pen = 1e4) : inner(p), penalty(pen), g_tmp(p.num_constraints(), 0.0) {}
+    explicit CountedConstrained(ConsProb const& p) : inner(p) {}
     std::size_t size() const noexcept { return inner.size(); }
+    std::size_t num_constraints() const noexcept { return inner.num_constraints(); }
     double lower(std::size_t i) const noexcept { return inner.lower(i); }
     double upper(std::size_t i) const noexcept { return inner.upper(i); }
+    double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+        ++real_calls;
+        const double f = inner.evaluate_constrained(x, g);
+        double sv = 0.0;
+        for (std::size_t k = 0; k < g.size; ++k) if (g[k] > 0.0) sv += g[k];
+        if (sv < min_viol_seen) min_viol_seen = sv;
+        if (sv <= 0.0) {
+            ++real_feas_calls;
+            if (first_feas_eval == 0) first_feas_eval = real_calls;
+        }
+        return f;
+    }
+};
+
+template<class ConsProb>
+struct PenalizedAdapter {
+    CountedConstrained<ConsProb>& counted;
+    double penalty;
+    mutable std::vector<double> g_tmp;
+
+    PenalizedAdapter(CountedConstrained<ConsProb>& c, double pen)
+        : counted(c), penalty(pen), g_tmp(c.num_constraints(), 0.0) {}
+    std::size_t size() const noexcept { return counted.size(); }
+    double lower(std::size_t i) const noexcept { return counted.lower(i); }
+    double upper(std::size_t i) const noexcept { return counted.upper(i); }
     double evaluate(ga::View<const double> x) const noexcept {
-        const double f = inner.evaluate_constrained(x, {g_tmp.data(), g_tmp.size()});
+        const double f = counted.evaluate_constrained(x, {g_tmp.data(), g_tmp.size()});
         double sv = 0.0;
         for (double gk : g_tmp) if (gk > 0.0) sv += gk;
-        if (sv <= 0.0) ++feasible_calls;
         return f + penalty * sv;
     }
 };
@@ -127,6 +174,7 @@ struct PenalizedAdapter {
 template<class Prob>
 void run_constrained_mode(Prob& prob, std::string const& bm, std::string const& solver,
                           std::uint64_t work, std::uint64_t seed) {
+    CountedConstrained<Prob> counted(prob);
     std::vector<double> best_x(prob.size(), 0.0), best_g(prob.num_constraints(), 0.0);
     double best_score = 0.0, sum_viol = 0.0, max_viol = 0.0;
     bool feasible = false;
@@ -134,8 +182,10 @@ void run_constrained_mode(Prob& prob, std::string const& bm, std::string const& 
 
     ga::Budget budget(work);
     const auto t0 = std::chrono::steady_clock::now();
-    if (solver == "cbo") {
-        ga::constrained::ConstrainedBayesOpt<Prob> opt(prob, seed);
+    if (solver == "cbo" || solver == "cbo-nobilog") {
+        ga::constrained::ConstrainedBayesOptConfig cfg;
+        cfg.use_bilog_constraints = (solver == "cbo");
+        ga::constrained::ConstrainedBayesOpt<CountedConstrained<Prob>> opt(counted, seed, cfg);
         const auto a0 = ga::alloc::current();
         opt.run(budget);
         loop_allocs = ga::alloc::current() - a0;
@@ -151,7 +201,7 @@ void run_constrained_mode(Prob& prob, std::string const& bm, std::string const& 
     } else if (solver == "clshade") {
         ga::constrained::ConstrainedLShadeConfig cfg;
         cfg.base.init_pop = std::max<std::size_t>(16, 4 * prob.size());
-        ga::constrained::ConstrainedLShade<Prob> opt(prob, seed, cfg);
+        ga::constrained::ConstrainedLShade<CountedConstrained<Prob>> opt(counted, seed, cfg);
         const auto a0 = ga::alloc::current();
         opt.run(budget);
         loop_allocs = ga::alloc::current() - a0;
@@ -163,8 +213,9 @@ void run_constrained_mode(Prob& prob, std::string const& bm, std::string const& 
         feasible = opt.has_feasible();
         evals = opt.evaluations;
         feas_evals = opt.feasible_evaluations;
-    } else if (solver == "lshade-pen") {
-        PenalizedAdapter<Prob> pa(prob, 1e4);
+    } else if (solver == "lshade-pen-1e2" || solver == "lshade-pen-1e4" || solver == "lshade-pen-1e6") {
+        const double pen = (solver == "lshade-pen-1e2") ? 1e2 : ((solver == "lshade-pen-1e4") ? 1e4 : 1e6);
+        PenalizedAdapter<Prob> pa(counted, pen);
         ga::real::LShadeConfig cfg;
         cfg.init_pop = std::max<std::size_t>(16, 4 * prob.size());
         ga::real::LShade<PenalizedAdapter<Prob>> opt(pa, seed, cfg);
@@ -178,7 +229,32 @@ void run_constrained_mode(Prob& prob, std::string const& bm, std::string const& 
         max_viol = m.max_viol;
         feasible = m.feasible;
         evals = opt.evaluations;
-        feas_evals = pa.feasible_calls;
+        feas_evals = counted.real_feas_calls;
+    } else if (solver == "random-feas") {
+        ga::Random rng(seed);
+        std::vector<double> xc(prob.size(), 0.0), gc(prob.num_constraints(), 0.0);
+        ga::constrained::FeasibleMetrics best_m{};
+        bool has_b = false;
+        const auto a0 = ga::alloc::current();
+        for (std::uint64_t k = 0; k < work; ++k) {
+            for (std::size_t d = 0; d < prob.size(); ++d)
+                xc[d] = ga::real::safe_lerp(prob.lower(d), prob.upper(d), rng.unit());
+            const double f = counted.evaluate_constrained({xc.data(), xc.size()}, {gc.data(), gc.size()});
+            const auto m = ga::constrained::compute_metrics(f, {gc.data(), gc.size()});
+            if (!has_b || ga::constrained::deb_better<ga::Objective::minimize>(m, best_m)) {
+                best_m = m;
+                best_x = xc;
+                best_g = gc;
+                has_b = true;
+            }
+        }
+        loop_allocs = ga::alloc::current() - a0;
+        best_score = best_m.obj;
+        sum_viol = best_m.sum_viol;
+        max_viol = best_m.max_viol;
+        feasible = best_m.feasible;
+        evals = work;
+        feas_evals = counted.real_feas_calls;
     } else {
         throw std::invalid_argument("unknown constrained solver: " + solver);
     }
@@ -187,10 +263,16 @@ void run_constrained_mode(Prob& prob, std::string const& bm, std::string const& 
     std::cout << std::setprecision(17)
               << "{\"mode\":\"constrained\",\"benchmark\":\"" << bm << "\",\"solver\":\"" << solver
               << "\",\"work\":" << work << ",\"seed\":" << seed
-              << ",\"evaluations\":" << evals << ",\"feasible_evaluations\":" << feas_evals
-              << ",\"feasible\":" << (feasible ? "true" : "false")
+              << ",\"evaluations\":" << evals << ",\"real_eval_calls\":" << counted.real_calls
+              << ",\"feasible_evaluations\":" << feas_evals
+              << ",\"first_feasible_eval\":";
+    if (counted.first_feas_eval > 0) std::cout << counted.first_feas_eval;
+    else std::cout << "null";
+    std::cout << ",\"feasible\":" << (feasible ? "true" : "false")
               << ",\"best_score\":" << best_score << ",\"sum_violation\":" << sum_viol
-              << ",\"max_violation\":" << max_viol << ",\"surrogate_queries\":" << surr_q
+              << ",\"max_violation\":" << max_viol
+              << ",\"min_violation_seen\":" << counted.min_viol_seen
+              << ",\"surrogate_queries\":" << surr_q
               << ",\"wall_ms\":" << wall_ms << ",\"loop_allocations\":" << loop_allocs << ",\"best_x\":[";
     for (std::size_t i = 0; i < best_x.size(); ++i) { if (i) std::cout << ','; std::cout << best_x[i]; }
     std::cout << "],\"best_g\":[";
@@ -305,26 +387,63 @@ struct Rosenbrock10 {
     }
 };
 
+// Instrumented thread-safe Hartmann6 recording exact real_eval_calls & preallocated evaluated-point multiset (G02 + G03)
 struct TimedHartmann6 {
     Hartmann6 base;
     double cost_ms;
+    std::size_t capacity;
+    mutable std::atomic<std::uint64_t> real_calls{0};
+    mutable std::vector<std::array<double, 7>> records;
+
+    TimedHartmann6(double cms, std::size_t cap) : cost_ms(cms), capacity(cap), records(cap) {}
     std::size_t size() const noexcept { return base.size(); }
     double lower(std::size_t i) const noexcept { return base.lower(i); }
     double upper(std::size_t i) const noexcept { return base.upper(i); }
     double evaluate(ga::View<const double> x) const noexcept {
         const auto t0 = std::chrono::steady_clock::now();
         const double sc = base.evaluate(x);
+        const std::uint64_t idx = real_calls.fetch_add(1, std::memory_order_relaxed);
+        if (idx < capacity) {
+            std::array<double, 7> rec{};
+            for (std::size_t d = 0; d < 6; ++d) rec[d] = x[d];
+            rec[6] = sc;
+            records[idx] = rec;
+        }
         const auto target = t0 + std::chrono::microseconds(static_cast<long long>(cost_ms * 1000.0));
         while (std::chrono::steady_clock::now() < target) {}
         return sc;
     }
+    std::uint64_t eval_set_fingerprint() const {
+        const std::size_t cnt = std::min<std::size_t>(capacity, static_cast<std::size_t>(real_calls.load()));
+        std::vector<std::array<double, 7>> sorted(records.begin(), records.begin() + cnt);
+        std::sort(sorted.begin(), sorted.end());
+        std::uint64_t h = 14695981039346656037ULL;
+        for (auto const& r : sorted) for (double v : r) h = fnv_mix_double(h, v);
+        return h;
+    }
 };
 
 template<class Prob>
-void run_batch_eff_mode(Prob const& prob, std::string const& bm, std::size_t q, std::uint64_t evals, std::uint64_t seed) {
+struct CountedContinuous {
+    Prob const& inner;
+    mutable std::uint64_t real_calls = 0;
+    std::size_t size() const noexcept { return inner.size(); }
+    double lower(std::size_t i) const noexcept { return inner.lower(i); }
+    double upper(std::size_t i) const noexcept { return inner.upper(i); }
+    double evaluate(ga::View<const double> x) const noexcept {
+        ++real_calls;
+        return inner.evaluate(x);
+    }
+};
+
+template<class Prob>
+void run_batch_eff_mode(Prob const& prob, std::string const& bm, std::size_t q, bool div_pen,
+                        std::uint64_t evals, std::uint64_t seed) {
+    CountedContinuous<Prob> counted{prob, 0};
     ga::surrogate::BatchBayesOptConfig cfg;
     cfg.batch_size = q;
-    ga::surrogate::BatchBayesOpt<const Prob> opt(prob, seed, cfg);
+    cfg.diversity_penalization = div_pen;
+    ga::surrogate::BatchBayesOpt<const CountedContinuous<Prob>> opt(counted, seed, cfg);
     ga::Budget budget(evals);
     const auto a0 = ga::alloc::current();
     const auto t0 = std::chrono::steady_clock::now();
@@ -334,8 +453,11 @@ void run_batch_eff_mode(Prob const& prob, std::string const& bm, std::size_t q, 
 
     std::cout << std::setprecision(17)
               << "{\"mode\":\"batch-eff\",\"benchmark\":\"" << bm << "\",\"q\":" << q
+              << ",\"diversity_penalization\":" << (div_pen ? "true" : "false")
               << ",\"evals\":" << evals << ",\"seed\":" << seed
-              << ",\"evaluations\":" << opt.evaluations << ",\"batches_completed\":" << opt.batches_completed
+              << ",\"evaluations\":" << opt.evaluations << ",\"real_eval_calls\":" << counted.real_calls
+              << ",\"eval_attempts\":" << opt.eval_attempts
+              << ",\"batches_completed\":" << opt.batches_completed
               << ",\"surrogate_queries\":" << opt.surrogate_queries << ",\"wall_ms\":" << wall_ms
               << ",\"loop_allocations\":" << loop_allocs << ",\"best_score\":" << opt.best_score()
               << ",\"best_x\":[";
@@ -344,19 +466,29 @@ void run_batch_eff_mode(Prob const& prob, std::string const& bm, std::size_t q, 
 }
 
 // ============================================================================
-// 3. Multi-Objective Benchmarks (10D, 2 Objectives) for SA-MOEA/D
+// 3. Multi-Objective Benchmarks (2-obj ZDT1-3/DTLZ2 + 3-obj DTLZ2) for SA-MOEA/D
 // ============================================================================
 struct MoProblem {
     std::string name;
+    std::size_t m_obj = 2;
+    double cost_us = 0.0;
+    std::size_t record_cap = 0;
+    mutable std::uint64_t real_calls = 0;
+    mutable double eval_ms_accum = 0.0;
+    mutable std::vector<double> rec_x, rec_f;
+    mutable std::size_t rec_cnt = 0;
+
     using Gene = double;
     std::size_t size() const noexcept { return 10; }
-    std::size_t num_objectives() const noexcept { return 2; }
+    std::size_t num_objectives() const noexcept { return m_obj; }
     double lower(std::size_t) const noexcept { return 0.0; }
     double upper(std::size_t) const noexcept { return 1.0; }
     void initialize(ga::View<double> x, ga::Random& rng, std::size_t) const {
         for (std::size_t i = 0; i < x.size; ++i) x[i] = rng.unit();
     }
     void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+        const auto t0 = std::chrono::steady_clock::now();
+        ++real_calls;
         if (name == "zdt1") {
             double s = 0.0; for (std::size_t i = 1; i < x.size; ++i) s += x[i];
             const double g = 1.0 + 9.0 * s / double(x.size - 1);
@@ -374,13 +506,30 @@ struct MoProblem {
             const double r = x[0] / g;
             f[0] = x[0];
             f[1] = g * (1.0 - std::sqrt(std::max(0.0, r)) - r * std::sin(10.0 * kPi * x[0]));
-        } else { // dtlz2 (2-objective 10D)
+        } else if (name == "dtlz2") {
             double g = 0.0;
             for (std::size_t i = 1; i < x.size; ++i) { const double d = x[i] - 0.5; g += d * d; }
             const double th = 0.5 * kPi * x[0];
             f[0] = (1.0 + g) * std::cos(th);
             f[1] = (1.0 + g) * std::sin(th);
+        } else { // dtlz2_3obj (10D, 3 objectives)
+            double g = 0.0;
+            for (std::size_t i = 2; i < x.size; ++i) { const double d = x[i] - 0.5; g += d * d; }
+            const double th0 = 0.5 * kPi * x[0], th1 = 0.5 * kPi * x[1];
+            f[0] = (1.0 + g) * std::cos(th0) * std::cos(th1);
+            f[1] = (1.0 + g) * std::cos(th0) * std::sin(th1);
+            f[2] = (1.0 + g) * std::sin(th0);
         }
+        if (cost_us > 0.0) {
+            const auto target = t0 + std::chrono::nanoseconds(static_cast<long long>(cost_us * 1000.0));
+            while (std::chrono::steady_clock::now() < target) {}
+        }
+        if (rec_cnt < record_cap) {
+            for (std::size_t d = 0; d < x.size; ++d) rec_x[rec_cnt * x.size + d] = x[d];
+            for (std::size_t j = 0; j < m_obj; ++j) rec_f[rec_cnt * m_obj + j] = f[j];
+            ++rec_cnt;
+        }
+        eval_ms_accum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     void crossover(ga::View<const double> a, ga::View<const double> b, ga::View<double> out,
                    ga::Random& rng, ga::Budget&) const {
@@ -391,107 +540,175 @@ struct MoProblem {
     }
 };
 
-void run_samo_mode(std::string const& bm, std::string const& solver, std::uint64_t evals, std::uint64_t seed) {
-    if (bm != "zdt1" && bm != "zdt2" && bm != "zdt3" && bm != "dtlz2")
-        throw std::invalid_argument("unknown MO benchmark: " + bm);
-    MoProblem prob{bm};
-    std::vector<std::vector<double>> all_x;
-    std::vector<std::array<double, 2>> all_f;
-    std::uint64_t done_evals = 0, surr_q = 0, loop_allocs = 0;
-    const auto t0 = std::chrono::steady_clock::now();
+static std::vector<std::size_t> nondominated_indices(const double* f_flat, std::size_t cnt, std::size_t m) {
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < cnt; ++i) {
+        bool dom = false;
+        const double* fi = f_flat + i * m;
+        for (std::size_t j = 0; j < cnt; ++j) {
+            if (i == j) continue;
+            const double* fj = f_flat + j * m;
+            bool all_le = true, any_lt = false;
+            for (std::size_t k = 0; k < m; ++k) {
+                if (fj[k] > fi[k]) { all_le = false; break; }
+                if (fj[k] < fi[k]) any_lt = true;
+            }
+            if (all_le && any_lt) { dom = true; break; }
+        }
+        if (!dom) out.push_back(i);
+    }
+    return out;
+}
 
-    if (solver == "sa-moead") {
+static void emit_front_json(std::ostream& os, const std::vector<std::vector<double>>& xs,
+                            const std::vector<std::vector<double>>& fs) {
+    os << "[";
+    for (std::size_t i = 0; i < xs.size(); ++i) {
+        if (i) os << ',';
+        os << '[';
+        for (std::size_t d = 0; d < xs[i].size(); ++d) { if (d) os << ','; os << xs[i][d]; }
+        os << ']';
+    }
+    os << "],\"f\":[";
+    for (std::size_t i = 0; i < fs.size(); ++i) {
+        if (i) os << ',';
+        os << '[';
+        for (std::size_t j = 0; j < fs[i].size(); ++j) { if (j) os << ','; os << fs[i][j]; }
+        os << ']';
+    }
+    os << "]";
+}
+
+void run_samo_mode(std::string const& bm, std::string const& solver, std::uint64_t evals,
+                   double cost_us, double seconds, bool timed, std::uint64_t seed) {
+    if (bm != "zdt1" && bm != "zdt2" && bm != "zdt3" && bm != "dtlz2" && bm != "dtlz2_3obj")
+        throw std::invalid_argument("unknown MO benchmark: " + bm);
+    const std::size_t m_obj = (bm == "dtlz2_3obj") ? 3 : 2;
+    const std::size_t rec_cap = timed ? std::size_t(50000) : static_cast<std::size_t>(evals);
+    MoProblem prob{bm, m_obj, cost_us, rec_cap, 0, 0.0,
+                   std::vector<double>(ga::surrogate::detail::checked_mul(rec_cap, std::size_t(10)), 0.0),
+                   std::vector<double>(ga::surrogate::detail::checked_mul(rec_cap, m_obj), 0.0), 0};
+
+    std::vector<std::vector<double>> pop_x, pop_f;
+    std::uint64_t done_evals = 0, surr_q = 0, loop_allocs = 0;
+    double build_ms = 0.0, search_ms = 0.0, front_ms = 0.0;
+    const auto t_start = std::chrono::steady_clock::now();
+
+    if (solver == "sa-moead" || solver == "sa-moead-rand" || solver == "sa-moead-p1") {
         ga::surrogate::SurrogateMoeadConfig cfg;
-        cfg.subproblems = 24; cfg.neighborhood = 6; cfg.pre_candidates = 24;
+        cfg.subproblems = 24; cfg.neighborhood = 6;
+        cfg.pre_candidates = (solver == "sa-moead-p1") ? 1 : 24;
+        cfg.use_surrogate_screening = (solver == "sa-moead");
         ga::surrogate::SurrogateMoeaD<MoProblem> opt(prob, seed, cfg);
-        ga::Budget b(evals);
+        const auto t_b = std::chrono::steady_clock::now();
+        build_ms = std::chrono::duration<double, std::milli>(t_b - t_start).count();
+        ga::Budget b = timed ? ga::Budget(t_b, seconds) : ga::Budget(evals);
         const auto a0 = ga::alloc::current();
         opt.run(b);
         loop_allocs = ga::alloc::current() - a0;
+        const auto t_s = std::chrono::steady_clock::now();
+        search_ms = std::chrono::duration<double, std::milli>(t_s - t_b).count();
         done_evals = opt.evaluations;
         surr_q = opt.surrogate_queries;
         const auto pf = opt.pareto_indices();
         for (std::size_t idx : pf) {
             const auto xv = opt.individual(idx);
             const auto fv = opt.objectives(idx);
-            all_x.emplace_back(xv.data, xv.data + xv.size);
-            all_f.push_back({fv[0], fv[1]});
+            pop_x.emplace_back(xv.data, xv.data + xv.size);
+            pop_f.emplace_back(fv.data, fv.data + fv.size);
         }
+        front_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s).count();
     } else if (solver == "moead") {
         ga::MoeadConfig cfg;
         cfg.subproblems = 24; cfg.neighborhood = 6;
         ga::MoeaD<MoProblem> opt(prob, seed, cfg);
-        ga::Budget b(evals);
+        const auto t_b = std::chrono::steady_clock::now();
+        build_ms = std::chrono::duration<double, std::milli>(t_b - t_start).count();
+        ga::Budget b = timed ? ga::Budget(t_b, seconds) : ga::Budget(evals);
         const auto a0 = ga::alloc::current();
         opt.run(b);
         loop_allocs = ga::alloc::current() - a0;
+        const auto t_s = std::chrono::steady_clock::now();
+        search_ms = std::chrono::duration<double, std::milli>(t_s - t_b).count();
         done_evals = opt.evaluations;
         const std::size_t pop = opt.population_size();
+        std::vector<double> tmp_f(pop * m_obj, 0.0);
         for (std::size_t i = 0; i < pop; ++i) {
-            bool dom = false;
             const auto fi = opt.member_objectives(i);
-            for (std::size_t j = 0; j < pop; ++j) {
-                if (i == j) continue;
-                const auto fj = opt.member_objectives(j);
-                if (fj[0] <= fi[0] && fj[1] <= fi[1] && (fj[0] < fi[0] || fj[1] < fi[1])) { dom = true; break; }
-            }
-            if (!dom) {
-                const auto xv = opt.member(i);
-                all_x.emplace_back(xv.data, xv.data + xv.size);
-                all_f.push_back({fi[0], fi[1]});
-            }
+            for (std::size_t j = 0; j < m_obj; ++j) tmp_f[i * m_obj + j] = fi[j];
         }
+        for (std::size_t idx : nondominated_indices(tmp_f.data(), pop, m_obj)) {
+            const auto xv = opt.member(idx);
+            const auto fv = opt.member_objectives(idx);
+            pop_x.emplace_back(xv.data, xv.data + xv.size);
+            pop_f.emplace_back(fv.data, fv.data + fv.size);
+        }
+        front_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s).count();
     } else if (solver == "random") {
         if (evals == 0 || evals > 1000000ULL)
             throw std::invalid_argument("random MO evals out of supported range [1, 1000000]");
-        const std::size_t n_ev = static_cast<std::size_t>(evals);
-        const std::size_t rx_len = ga::surrogate::detail::checked_mul(n_ev, prob.size());
-        const std::size_t rf_len = ga::surrogate::detail::checked_mul(n_ev, std::size_t(2));
         ga::Random rng(seed);
-        std::vector<double> rx(rx_len, 0.0), rf(rf_len, 0.0);
+        std::vector<double> xtmp(10, 0.0), ftmp(m_obj, 0.0);
+        const auto t_b = std::chrono::steady_clock::now();
+        build_ms = std::chrono::duration<double, std::milli>(t_b - t_start).count();
         const auto a0 = ga::alloc::current();
         for (std::uint64_t k = 0; k < evals; ++k) {
-            double* xk = rx.data() + k * prob.size();
-            for (std::size_t d = 0; d < prob.size(); ++d) xk[d] = rng.unit();
-            prob.evaluate_multi({xk, prob.size()}, {rf.data() + k * 2, 2});
+            for (std::size_t d = 0; d < 10; ++d) xtmp[d] = rng.unit();
+            prob.evaluate_multi({xtmp.data(), 10}, {ftmp.data(), m_obj});
         }
         loop_allocs = ga::alloc::current() - a0;
+        const auto t_s = std::chrono::steady_clock::now();
+        search_ms = std::chrono::duration<double, std::milli>(t_s - t_b).count();
         done_evals = evals;
-        for (std::uint64_t i = 0; i < evals; ++i) {
-            bool dom = false;
-            const double f0 = rf[i * 2], f1 = rf[i * 2 + 1];
-            for (std::uint64_t j = 0; j < evals; ++j) {
-                if (i == j) continue;
-                const double g0 = rf[j * 2], g1 = rf[j * 2 + 1];
-                if (g0 <= f0 && g1 <= f1 && (g0 < f0 || g1 < f1)) { dom = true; break; }
-            }
-            if (!dom) {
-                all_x.emplace_back(rx.data() + i * prob.size(), rx.data() + (i + 1) * prob.size());
-                all_f.push_back({f0, f1});
-            }
+        for (std::size_t idx : nondominated_indices(prob.rec_f.data(), prob.rec_cnt, m_obj)) {
+            pop_x.emplace_back(prob.rec_x.data() + idx * 10, prob.rec_x.data() + (idx + 1) * 10);
+            pop_f.emplace_back(prob.rec_f.data() + idx * m_obj, prob.rec_f.data() + (idx + 1) * m_obj);
         }
+        front_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s).count();
     } else {
         throw std::invalid_argument("unknown MO solver: " + solver);
     }
-    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    // Extract comparable all-evaluated nondominated front across every solver (E02)
+    const auto t_all = std::chrono::steady_clock::now();
+    std::vector<std::vector<double>> all_x, all_f;
+    for (std::size_t idx : nondominated_indices(prob.rec_f.data(), prob.rec_cnt, m_obj)) {
+        all_x.emplace_back(prob.rec_x.data() + idx * 10, prob.rec_x.data() + (idx + 1) * 10);
+        all_f.emplace_back(prob.rec_f.data() + idx * m_obj, prob.rec_f.data() + (idx + 1) * m_obj);
+    }
+    front_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all).count();
+    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    const double overshoot_ms = timed ? std::max(0.0, search_ms - seconds * 1000.0) : 0.0;
 
     std::cout << std::setprecision(17)
-              << "{\"mode\":\"samo\",\"benchmark\":\"" << bm << "\",\"solver\":\"" << solver
-              << "\",\"evals\":" << evals << ",\"seed\":" << seed
-              << ",\"evaluations\":" << done_evals << ",\"surrogate_queries\":" << surr_q
-              << ",\"wall_ms\":" << wall_ms << ",\"loop_allocations\":" << loop_allocs << ",\"pareto_x\":[";
-    for (std::size_t i = 0; i < all_x.size(); ++i) {
+              << "{\"mode\":\"" << (timed ? "samo-timed" : "samo") << "\",\"benchmark\":\"" << bm
+              << "\",\"m_obj\":" << m_obj << ",\"solver\":\"" << solver
+              << "\",\"evals\":" << evals << ",\"cost_us\":" << cost_us << ",\"seconds\":" << seconds
+              << ",\"seed\":" << seed << ",\"evaluations\":" << done_evals
+              << ",\"real_eval_calls\":" << prob.real_calls
+              << ",\"surrogate_queries\":" << surr_q
+              << ",\"build_ms\":" << build_ms << ",\"search_ms\":" << search_ms
+              << ",\"eval_ms\":" << prob.eval_ms_accum << ",\"front_extract_ms\":" << front_ms
+              << ",\"wall_ms\":" << wall_ms << ",\"overshoot_ms\":" << overshoot_ms
+              << ",\"loop_allocations\":" << loop_allocs << ",\"pareto_x\":";
+    // Emit pop-final front as pareto_x/pareto_f (and all-evaluated front as all_pareto_x/all_pareto_f)
+    std::cout << "[";
+    for (std::size_t i = 0; i < pop_x.size(); ++i) {
         if (i) std::cout << ',';
         std::cout << '[';
-        for (std::size_t d = 0; d < all_x[i].size(); ++d) { if (d) std::cout << ','; std::cout << all_x[i][d]; }
+        for (std::size_t d = 0; d < pop_x[i].size(); ++d) { if (d) std::cout << ','; std::cout << pop_x[i][d]; }
         std::cout << ']';
     }
     std::cout << "],\"pareto_f\":[";
-    for (std::size_t i = 0; i < all_f.size(); ++i) {
+    for (std::size_t i = 0; i < pop_f.size(); ++i) {
         if (i) std::cout << ',';
-        std::cout << '[' << all_f[i][0] << ',' << all_f[i][1] << ']';
+        std::cout << '[';
+        for (std::size_t j = 0; j < pop_f[i].size(); ++j) { if (j) std::cout << ','; std::cout << pop_f[i][j]; }
+        std::cout << ']';
     }
-    std::cout << "]}\n";
+    std::cout << "],\"all_pareto\":{\"x\":";
+    emit_front_json(std::cout, all_x, all_f);
+    std::cout << "}}\n";
 }
 
 } // namespace
@@ -501,7 +718,8 @@ int main(int argc, char** argv) {
         std::string mode, benchmark = "spring", solver = "cbo";
         std::uint64_t work = 120, seed = 1, evals = 120;
         std::size_t q = 4, threads = 4;
-        double cost_ms = 8.0;
+        double cost_ms = 6.0, cost_us = 0.0, seconds = 0.1;
+        bool div_pen = true;
 
         for (int i = 1; i < argc; ++i) {
             std::string k = argv[i];
@@ -515,11 +733,16 @@ int main(int argc, char** argv) {
             else if (k == "--q") q = std::stoull(val());
             else if (k == "--threads") threads = std::stoull(val());
             else if (k == "--cost-ms") cost_ms = std::stod(val());
+            else if (k == "--cost-us") cost_us = std::stod(val());
+            else if (k == "--seconds") seconds = std::stod(val());
+            else if (k == "--no-div") div_pen = false;
             else throw std::invalid_argument("unknown arg: " + k);
         }
 
         if (work > 10000000ULL || evals == 0 || evals > 1000000ULL || q == 0 || q > 256 ||
-            !std::isfinite(cost_ms) || cost_ms < 0.0 || cost_ms > 60000.0)
+            !std::isfinite(cost_ms) || cost_ms < 0.0 || cost_ms > 60000.0 ||
+            !std::isfinite(cost_us) || cost_us < 0.0 || cost_us > 1e7 ||
+            !std::isfinite(seconds) || seconds < 0.0 || seconds > 60.0)
             throw std::invalid_argument("parameter out of supported qualification range");
 
         if (mode == "constrained") {
@@ -529,7 +752,7 @@ int main(int argc, char** argv) {
             else if (benchmark == "g08") { CecG08 p; run_constrained_mode(p, benchmark, solver, work, seed); }
             else throw std::invalid_argument("unknown constrained benchmark: " + benchmark);
         } else if (mode == "batch-speedup") {
-            TimedHartmann6 prob{{}, cost_ms};
+            TimedHartmann6 prob(cost_ms, static_cast<std::size_t>(evals));
             ga::surrogate::BatchBayesOptConfig cfg;
             cfg.batch_size = q;
             ga::surrogate::BatchBayesOpt<const TimedHartmann6> opt(prob, seed, cfg);
@@ -539,23 +762,31 @@ int main(int argc, char** argv) {
             opt.run_parallel(budget, threads);
             const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             const std::uint64_t loop_allocs = ga::alloc::current() - a0;
+            const std::uint64_t set_fp = prob.eval_set_fingerprint();
             std::cout << std::setprecision(17)
                       << "{\"mode\":\"batch-speedup\",\"q\":" << q << ",\"threads\":" << threads
                       << ",\"evals\":" << evals << ",\"cost_ms\":" << cost_ms << ",\"seed\":" << seed
-                      << ",\"evaluations\":" << opt.evaluations << ",\"batches_completed\":" << opt.batches_completed
-                      << ",\"surrogate_queries\":" << opt.surrogate_queries << ",\"wall_ms\":" << wall_ms
+                      << ",\"evaluations\":" << opt.evaluations
+                      << ",\"real_eval_calls\":" << prob.real_calls.load()
+                      << ",\"eval_attempts\":" << opt.eval_attempts
+                      << ",\"batches_completed\":" << opt.batches_completed
+                      << ",\"surrogate_queries\":" << opt.surrogate_queries
+                      << ",\"eval_set_fp\":" << set_fp
+                      << ",\"wall_ms\":" << wall_ms
                       << ",\"loop_allocations\":" << loop_allocs << ",\"best_score\":" << opt.best_score()
                       << ",\"best_x\":[";
             for (std::size_t i = 0; i < prob.size(); ++i) { if (i) std::cout << ','; std::cout << opt.best()[i]; }
             std::cout << "]}\n";
         } else if (mode == "batch-eff") {
-            if (benchmark == "hartmann6") { Hartmann6 p; run_batch_eff_mode(p, benchmark, q, evals, seed); }
-            else if (benchmark == "oscillator8") { CoupledOscillator8Const p; run_batch_eff_mode(p, benchmark, q, evals, seed); }
-            else if (benchmark == "ackley10") { Ackley10 p; run_batch_eff_mode(p, benchmark, q, evals, seed); }
-            else if (benchmark == "rosenbrock10") { Rosenbrock10 p; run_batch_eff_mode(p, benchmark, q, evals, seed); }
+            if (benchmark == "hartmann6") { Hartmann6 p; run_batch_eff_mode(p, benchmark, q, div_pen, evals, seed); }
+            else if (benchmark == "oscillator8") { CoupledOscillator8Const p; run_batch_eff_mode(p, benchmark, q, div_pen, evals, seed); }
+            else if (benchmark == "ackley10") { Ackley10 p; run_batch_eff_mode(p, benchmark, q, div_pen, evals, seed); }
+            else if (benchmark == "rosenbrock10") { Rosenbrock10 p; run_batch_eff_mode(p, benchmark, q, div_pen, evals, seed); }
             else throw std::invalid_argument("unknown batch-eff benchmark: " + benchmark);
         } else if (mode == "samo") {
-            run_samo_mode(benchmark, solver, evals, seed);
+            run_samo_mode(benchmark, solver, evals, 0.0, 0.0, false, seed);
+        } else if (mode == "samo-timed") {
+            run_samo_mode(benchmark, solver, evals, cost_us, seconds, true, seed);
         } else {
             throw std::invalid_argument("unknown mode: " + mode);
         }

@@ -73,6 +73,7 @@ inline double norm_cdf(double z) noexcept {
 }
 
 // Overflow- and underflow-safe log(Phi(z)) accurate across (-inf, +inf) without collapsing to -inf in far left tails.
+// Note (C01): saturates at -DBL_MAX for z < -1.8e154 (non-strict ordering beyond saturation).
 inline double log_norm_cdf(double z) noexcept {
     if (std::isnan(z)) return std::numeric_limits<double>::quiet_NaN();
     if (z > 0.0) {
@@ -255,8 +256,29 @@ public:
     // Exact committed nugget of the active fitted snapshot when ready(), or 0.0 when !ready().
     double active_nugget() const noexcept { return ready() ? active_nugget_ : 0.0; }
     double y_min_warped() const noexcept { return ready() ? y_min_warped_ : 0.0; }
+    // True when ready() and all observations in the active snapshot were identically constant (all transforms).
+    bool is_constant_snapshot() const noexcept { return ready() && std_is_const_; }
     TargetTransform transform() const noexcept { return cfg_.transform; }
     FitStatus last_fit_status() const noexcept { return last_fit_status_; }
+
+    // Checks whether normalized coordinates of x exactly match any point currently in the archive (zero allocations).
+    bool contains_point(View<const double> x) const {
+        if (x.size != d_) throw std::invalid_argument("RankGpModel::contains_point dimension mismatch");
+        for (std::size_t j = 0; j < d_; ++j) {
+            if (!std::isfinite(x[j])) throw std::domain_error("nonfinite RankGpModel coordinate");
+        }
+        for (std::size_t i = 0; i < m_; ++i) {
+            const double* ui = u_arch_.data() + i * d_;
+            bool same = true;
+            for (std::size_t j = 0; j < d_; ++j) {
+                const double lo = lo_[j], hi = hi_[j];
+                const double u = (x[j] <= lo) ? 0.0 : ((x[j] >= hi) ? 1.0 : real::clamp_box((x[j] - lo) / span_[j], 0.0, 1.0));
+                if (u != ui[j]) { same = false; break; }
+            }
+            if (same) return true;
+        }
+        return false;
+    }
 
     // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations on valid inputs.
     // Finite coordinates outside [lo, hi] are clamped to box boundaries; non-finite coordinates or targets throw domain_error.
@@ -312,6 +334,11 @@ public:
             y_min_warped_ = 0.0;
             active_nugget_ = 0.0;
             std::fill(alpha_.begin(), alpha_.end(), 0.0);
+            // Reset lengthscales back to deterministic isotropic prior so kernel_corr() never exposes
+            // partially-updated lengthscales when !ready() (C05).
+            const double init_ell = std::sqrt(double(d_)) * 0.35;
+            std::fill(ell_.begin(), ell_.end(), init_ell);
+            std::fill(inv_ell_.begin(), inv_ell_.end(), 1.0 / init_ell);
             last_fit_status_ = st;
             return st;
         };
@@ -329,6 +356,7 @@ public:
         bool new_std_finite_span = true, new_std_is_const = true;
 
         if (cfg_.transform == TargetTransform::rank_normal) {
+            new_std_is_const = (y_oriented_[order_[0]] == y_oriented_[order_[m_ - 1]]);
             std::size_t r = 0;
             while (r < m_) {
                 std::size_t r_end = r + 1;
@@ -614,7 +642,14 @@ public:
         if (idx == 0 || y_fit_oriented_[idx] == oriented_y) return y_fit_warped_[idx];
         const double y0 = y_fit_oriented_[idx - 1], y1 = y_fit_oriented_[idx];
         const double dy = y1 - y0;
-        const double t = (std::isfinite(dy) && dy > 0.0) ? real::clamp_box((oriented_y - y0) / dy, 0.0, 1.0) : 0.5;
+        double t = 0.5;
+        if (std::isfinite(dy) && dy > 0.0) {
+            t = real::clamp_box((oriented_y - y0) / dy, 0.0, 1.0);
+        } else {
+            const double hdy = 0.5 * y1 - 0.5 * y0;
+            if (std::isfinite(hdy) && hdy > 0.0)
+                t = real::clamp_box((0.5 * oriented_y - 0.5 * y0) / hdy, 0.0, 1.0);
+        }
         return y_fit_warped_[idx - 1] + t * (y_fit_warped_[idx] - y_fit_warped_[idx - 1]);
     }
 
@@ -646,6 +681,10 @@ public:
 
     // Posterior log-probability log P(Y(x) <= threshold) for standardized or bilog_standardized GP models.
     // Requires TargetTransform::standardized or TargetTransform::bilog_standardized.
+    // Constant-archive policy (A06): when all transformed observations are identical (is_constant_snapshot()),
+    // returns deterministic saturation 0.0 if std_y_lo_ <= threshold else -1e6 (prob_leq() returns 1.0 / 0.0,
+    // matching exp(log_prob_leq()) in binary64); this is a deterministic saturation policy, not a non-degenerate
+    // stationary-prior GP posterior. Callers exploring flat plateaus should inspect is_constant_snapshot().
     double log_prob_leq(View<const double> x, double threshold, QueryScratch& q) const {
         if (cfg_.transform == TargetTransform::rank_normal)
             throw std::logic_error("RankGpModel::log_prob_leq requires standardized or bilog_standardized transform");
@@ -687,7 +726,9 @@ public:
         return prob_leq(x, threshold, default_q_);
     }
 
-    // ARD-scaled Matérn-5/2 correlation k(a, b) in [0, 1] using the model's current lengthscales.
+    // ARD-scaled Matérn-5/2 correlation k(a, b) in [0, 1].
+    // Snapshot contract (C05): uses the committed snapshot's ARD lengthscales whenever ready() is true, and
+    // the deterministic isotropic prior lengthscale 0.35 * sqrt(d) whenever !ready() (never partial lengthscales).
     // Computes scaled differences directly without aliasing hazard (safe even if &qa == &qb).
     double kernel_corr(View<const double> a, View<const double> b) const {
         if (a.size != d_) throw std::invalid_argument("RankGpModel::kernel_corr input a dimension mismatch");

@@ -767,7 +767,7 @@ def main() -> None:
             raise SystemExit(f'Authentic V6.2 missing-incumbent (score=null) result was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v62_authentic_missing_incumbent_null_score: PASS (R2-E03)')
 
-    # === PART 5: 14 V7 LIVE MUTATIONS + 1 POSITIVE ACCEPTANCE TEST ===
+    # === PART 5: 27 V7 LIVE MUTATIONS + 1 POSITIVE ACCEPTANCE TEST ===
     # 1. Tampered V7 header on disk
     def mut_v7_hdr(sb: Path):
         p = sb / 'include/ga/constrained.hpp'
@@ -801,7 +801,7 @@ def main() -> None:
         p = sb / 'benchmarks/v7/results.json'
         d = json.loads(p.read_text())
         for row in d['constrained']:
-            if row['benchmark'] == 'vessel' and row['solver'] == 'lshade-pen':
+            if row['benchmark'] == 'vessel' and row['solver'] == 'lshade-pen-1e4':
                 row['runs'][0]['feasible'] = True
                 row['feasible_runs'] = 1
                 row['feasible_mean_score'] = row['runs'][0]['best_score']
@@ -916,12 +916,15 @@ def main() -> None:
         p = sb / 'benchmarks/v7/results.json'
         d = json.loads(p.read_text())
         q1_med = d['batch_speedup'][0]['median_wall_ms']
+        q8_t1_med = next(r['median_wall_ms'] for r in d['batch_speedup'] if r['q'] == 8 and r['threads'] == 1)
         row = d['batch_speedup'][-1]  # q=8, threads=8
         for r in row['runs']:
             r['wall_ms'] = 1.0
         row['median_wall_ms'] = 1.0
         row['iqr_wall_ms'] = 0.0
         row['speedup_vs_q1'] = q1_med / 1.0
+        row['speedup_same_q'] = q8_t1_med / 1.0
+        row['parallel_efficiency'] = row['speedup_same_q'] / 8.0
         p.write_text(json.dumps(d))
     expect_rejected(run_v7_check, 'v7_batch_impossible_speedup', mut_v7_impossible_spd)
 
@@ -947,6 +950,81 @@ def main() -> None:
         p.write_text(json.dumps(d))
     expect_rejected(run_v7_check, 'v7_samo_impossible_25pt_front', mut_v7_samo_25pts)
 
+    # 20. Independent real_eval_calls mismatch vs engine evaluations (G03)
+    def mut_v7_real_evals(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['constrained'][0]['runs'][0]['real_eval_calls'] += 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_constrained_real_eval_mismatch', mut_v7_real_evals)
+
+    # 21. Dishonest null first_feasible_eval when feasible_evaluations > 0 (F03)
+    def mut_v7_first_feas(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['constrained'][0]['runs'][0]['first_feasible_eval'] = None
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_constrained_dishonest_first_feas', mut_v7_first_feas)
+
+    # 22. Divergent 64-point evaluated multiset fingerprint between (q=4, t=1) and (q=4, t=4) (G02)
+    def mut_v7_eval_fp(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        for row in d['batch_speedup']:
+            if row['q'] == 4 and row['threads'] == 4:
+                row['runs'][0]['eval_set_fp'] ^= 1
+                break
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_batch_eval_set_fp_divergence', mut_v7_eval_fp)
+
+    # 23. Tampered constant-q speedup_same_q inconsistent with (q=8, t=1) vs (q=8, t=8) (D05)
+    def mut_v7_same_q_spd(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['batch_speedup'][-1]['speedup_same_q'] += 0.35
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_batch_same_q_speedup_tamper', mut_v7_same_q_spd)
+
+    # 24. Tampered direct timed SA-MOEA/D overshoot_ms inconsistent with search_ms (F05)
+    def mut_v7_timed_over(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['samo_timed'][0]['runs'][0]['overshoot_ms'] += 5.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_timed_overshoot_tamper', mut_v7_timed_over)
+
+    # 25. Tampered 3-objective DTLZ2 all-evaluated witness vector (E02, E04)
+    def mut_v7_3obj_witness(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['samo_3obj'][0]['runs'][0]['all_pareto']['x'][0][2] = 0.99
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_3obj_witness_tamper', mut_v7_3obj_witness)
+
+    # 26. Physically impossible samo_timed spin-wait evaluations/search_ms (review P1)
+    def mut_v7_samo_timed_phys(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        row = d['samo_timed'][0]
+        row['runs'][0]['evaluations'] = 10000
+        row['runs'][0]['real_eval_calls'] = 10000
+        row['runs'][0]['search_ms'] = 0.0
+        row['runs'][0]['eval_ms'] = 0.0
+        row['runs'][0]['overshoot_ms'] = 0.0
+        row['mean_evaluations'] = sum(r['evaluations'] for r in row['runs']) / len(row['runs'])
+        row['mean_overshoot_ms'] = sum(r['overshoot_ms'] for r in row['runs']) / len(row['runs'])
+        row['max_overshoot_ms'] = max(r['overshoot_ms'] for r in row['runs'])
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_timed_impossible_spin_wait', mut_v7_samo_timed_phys)
+
+    # 27. Tampered published samo mean_search_ms aggregate (review P2)
+    def mut_v7_samo_search_ms(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['samo'][0]['mean_search_ms'] = 0.0001
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_tampered_mean_search_ms', mut_v7_samo_search_ms)
+
     # Positive integrity check 4 (V7): authentically 0/5 feasible constrained solver (null aggregates) MUST BE ACCEPTED!
     with tempfile.TemporaryDirectory() as td_raw:
         sb = make_sandbox(Path(td_raw))
@@ -969,20 +1047,24 @@ def main() -> None:
             run['best_score'] = f_val
             run['sum_violation'] = s_v
             run['max_violation'] = m_v
+            run['min_violation_seen'] = s_v
             run['feasible'] = False
             run['feasible_evaluations'] = 0
+            run['first_feasible_eval'] = None
         row['feasible_runs'] = 0
         row['feasible_mean_score'] = None
         row['feasible_median_score'] = None
         row['feasible_best_score'] = None
         row['mean_feasible_evals'] = 0.0
+        row['mean_first_feasible_eval'] = None
+        row['infeasible_min_violation'] = s_v
         p.write_text(json.dumps(d))
         r_ok = run_v7_check(sb, optimize=True)
         if r_ok.returncode != 0:
             raise SystemExit(f'Authentic unfavorable V7 infeasible row was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v7_authentic_infeasible_constrained_row: PASS (integrity != forced wins)')
 
-    print('All 98 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 19 V7 live) killed + 4 positive acceptance tests passed under python3 -O.')
+    print('All 106 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 27 V7 live) killed + 4 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':

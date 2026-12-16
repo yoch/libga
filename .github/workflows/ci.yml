@@ -121,7 +121,7 @@ jobs:
       - name: CMake install & find_package(libga) consumer smoke test
         if: matrix.run_validate
         run: |
-          cmake --install build --prefix build/install-prefix
+          cmake --install build --prefix build/install-prefix/custom-sub
           mkdir -p build/consumer
           cat > build/consumer/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.16)
@@ -129,6 +129,9 @@ jobs:
           find_package(libga 7.0 CONFIG REQUIRED)
           add_executable(app main.cpp)
           target_link_libraries(app PRIVATE libga::libga)
+          add_executable(legacy_app legacy.cpp)
+          target_link_libraries(legacy_app PRIVATE libga::ga)
+          target_compile_options(legacy_app PRIVATE -Werror)
           EOF
           cat > build/consumer/main.cpp <<'EOF'
           #include "ga/batch.hpp"
@@ -149,9 +152,23 @@ jobs:
               return opt.has_best() ? 0 : 1;
           }
           EOF
-          cmake -S build/consumer -B build/consumer-build -DCMAKE_PREFIX_PATH="$PWD/build/install-prefix"
+          cat > build/consumer/legacy.cpp <<'EOF'
+          #include "ga/core.hpp"
+          #include "problems/tsp.hpp"
+          int main() {
+              int unused_consumer_var = 42; // fails under -Werror if libga::ga leaks -Wall/-Wunused
+              std::vector<problems::Point> pts = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+              problems::Tsp tsp(pts);
+              ga::Engine<const problems::Tsp> eng(tsp, 1);
+              ga::Budget b(200);
+              eng.run(b);
+              return eng.has_best() ? 0 : 1;
+          }
+          EOF
+          cmake -S build/consumer -B build/consumer-build -DCMAKE_PREFIX_PATH="$PWD/build/install-prefix/custom-sub"
           cmake --build build/consumer-build
           ./build/consumer-build/app
+          ./build/consumer-build/legacy_app
 
   macos-optional:
     name: macOS AppleClang Release (-Werror, optional)

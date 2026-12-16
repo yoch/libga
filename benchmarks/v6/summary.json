@@ -1,14 +1,14 @@
 {
-  "provenance_headers_digest": "a0f6d3f96d7307134707f009de993269b1442af6a19b849afa4685e527567834",
-  "provenance_sources_digest": "2d4005f11c5e8ecf6ae82235c993deda403d89a2840b070f45c1d687e80e1390",
+  "provenance_headers_digest": "51d82ebf903be83f2bacc4fa6d8916443fbd54a33af7819968b6fa5d09649be8",
+  "provenance_sources_digest": "90c9581c071901972db65bd6403d25e0ebb5e59250a9bbb78c28b7d546672fd9",
   "tsp_sha256": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
   "binaries_sha256": {
     "tsp": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
     "pfsp": "10e8aac89cc7132ea7a182b2e02650cafa699d92c0fbec8cfc6b3b47e3b39e45",
     "vrptw": "f307687e1133781b77541f8e2d54e27c8d9db235e1648ddb8c7d66a0e18370ee",
     "gcp": "21c79c3a8d3ae3d463a12d4d790f8f720cf74c0685ad0139018345c65078be0d",
-    "ranking": "9c2e9542d93253792fc102e08806b24012efc6af821987520dba657d44898424",
-    "surrogate": "a80bbfcecebb0275864f75444624534207d429bd919c1e4b76fd443b5b6480a0"
+    "ranking": "a3de2d1518288173bb16446ef7542d6895098ee11dd227257922ab9b5fc070b7",
+    "surrogate": "961ed4838636cd9b1ae5a85e2c731b9d0dbb9539b27f6502e49c2ae1aec3e5b4"
   },
   "standalone_bytes": 99503,
   "sparse_tsp": [
@@ -19,9 +19,9 @@
       "seconds": 1.5,
       "seeds": 3,
       "local_mean": 373122.1019777985,
-      "ga_mean": 368487.5841585974,
-      "mean_gain_percent": 1.242064438465999,
-      "mean_gpx_success": 412,
+      "ga_mean": 368447.8409467568,
+      "mean_gain_percent": 1.2527114154683845,
+      "mean_gpx_success": 418.6666666666667,
       "sparse": true,
       "zero_hot_allocations": true
     },
@@ -32,9 +32,9 @@
       "seconds": 2.0,
       "seeds": 3,
       "local_mean": 469456.4557155366,
-      "ga_mean": 466133.75933680916,
-      "mean_gain_percent": 0.7077317081711961,
-      "mean_gpx_success": 298.6666666666667,
+      "ga_mean": 466204.3700214456,
+      "mean_gain_percent": 0.6927040339981816,
+      "mean_gpx_success": 294,
       "sparse": true,
       "zero_hot_allocations": true
     }

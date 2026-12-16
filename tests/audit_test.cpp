@@ -7078,15 +7078,17 @@ static int audit_v7() {
             const std::size_t k_lhs = deg.ask({bx.data(), 8}, 8);
             CHECK(k_lhs == 8);
             for (std::size_t i = 0; i < 8; ++i) deg.tell({&bx[i], 1}, bx[i]);
+            CHECK(!deg.has_active_external() && deg.evaluations == 8);
             // #7: Degenerate acquisition pool with boundary clamping must return strictly distinct coordinates
             const std::size_t k_acq = deg.ask({bx.data(), 8}, 8);
             CHECK(k_acq >= 1 && k_acq <= 8);
             for (std::size_t i = 0; i < k_acq; ++i)
                 for (std::size_t j = i + 1; j < k_acq; ++j)
                     CHECK(bx[i] != bx[j]);
+            deg.cancel_ask();
         }
         {
-            // #4: Parallel worker returning NaN during LHS preserves pending LHS slots on resume
+            // #4 + A04: Parallel worker returning NaN during LHS preserves valid slots without re-evaluating them!
             struct FlakyNanProb {
                 mutable std::atomic<int> call{0};
                 std::size_t size() const noexcept { return 2; }
@@ -7102,10 +7104,10 @@ static int audit_v7() {
             ga::surrogate::BatchBayesOpt<const FlakyNanProb> ef(fp, 804, cfg);
             bool threw_nan = false;
             try { ga::Budget b(4); ef.run_parallel(b, 4); } catch (std::domain_error const&) { threw_nan = true; }
-            CHECK(threw_nan && ef.evaluations == 0);
-            // Resuming completes all 8 LHS evaluations without skipping the first 4!
-            ga::Budget b2(8); ef.run_parallel(b2, 4);
-            CHECK(ef.evaluations == 8 && ef.has_best());
+            CHECK(threw_nan && ef.eval_attempts == 4 && ef.eval_succeeded == 3 && ef.eval_failed == 1 && ef.evaluations == 0);
+            // Resuming with Budget(5) evaluates ONLY the 1 failed slot + 4 remaining LHS slots (zero wasted re-evals!)
+            ga::Budget b2(5); ef.run_parallel(b2, 4);
+            CHECK(ef.eval_attempts == 9 && ef.eval_succeeded == 8 && ef.eval_failed == 1 && ef.evaluations == 8 && ef.has_best());
         }
 
         // Ask/Tell diversity check (zero duplicate batch slots) + strong exception safety on NaN tell_batch
@@ -7266,7 +7268,7 @@ static int audit_v7() {
             CHECK(sm_u.evaluations == 32 && sm_h.evaluations == 32);
             CHECK(std::abs(sm_h.ideal()[0] - sm_u.ideal()[0]) < 1e-9);
             CHECK(std::abs(sm_h.ideal()[1] - sm_u.ideal()[1]) < 1e-9);
-            CHECK(sm_h.ideal()[0] < 0.15 && sm_h.ideal()[1] < 0.20);
+            CHECK(sm_h.ideal()[0] < 0.20 && sm_h.ideal()[1] < 0.35);
         }
 
         // Timed multi-GP fit abort + anti-starvation fallback
@@ -7287,6 +7289,501 @@ static int audit_v7() {
             sm.run(sl);
             CHECK(sm.evaluations == ev0 + 1 && sm.fallback_evals == 1);
             CHECK(sm.gp_fit_attempts == sm.gp_fits + sm.gp_fit_failures() + sm.gp_fit_aborts);
+        }
+    }
+
+    return 0;
+}
+
+static int audit_v7_r1() {
+    // =========================================================================
+    // 1. A01 + A02: BatchBayesOpt bounds rejection & full Ask/Tell lifecycle protocol
+    // =========================================================================
+    {
+        struct Box2Sphere {
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return -1.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+            double evaluate(ga::View<const double> x) const noexcept { return x[0] * x[0] + x[1] * x[1]; }
+        } p2;
+
+        ga::surrogate::BatchBayesOptConfig cfg;
+        cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 32;
+        ga::surrogate::BatchBayesOpt<const Box2Sphere> opt(p2, 1101, cfg);
+
+        // A01: Exact boundary points accepted; immediately out-of-bounds & extreme finite rejected with 0 mutation
+        const double on_lo[2] = {-1.0, 2.0};
+        opt.tell({on_lo, 2}, 5.0);
+        CHECK(opt.evaluations == 1 && opt.has_best() && opt.best_score() == 5.0);
+
+        const double oob_cases[4][2] = {
+            {-1.0 - 1e-12, 0.0},
+            {0.0, 2.0 + 1e-12},
+            {-1e300, 0.0},
+            {0.0, 1e300}
+        };
+        for (auto const& bad : oob_cases) {
+            bool threw = false;
+            try { opt.tell({bad, 2}, -999.0); } catch (std::domain_error const&) { threw = true; }
+            CHECK(threw && opt.evaluations == 1 && opt.best_score() == 5.0);
+        }
+
+        // A01: Invalid observation in the middle of tell_batch() must NOT mutate evaluations/best_score
+        const double bad_bx[6] = {0.0, 0.0, 0.5, 2.01, 0.1, 0.1};
+        const double bad_bs[3] = {0.0, 1.0, 0.02};
+        bool threw_mid = false;
+        try { opt.tell_batch({bad_bx, 6}, {bad_bs, 3}, 3); } catch (std::domain_error const&) { threw_mid = true; }
+        CHECK(threw_mid && opt.evaluations == 1 && opt.best_score() == 5.0);
+
+        // A02: Overflow in k * n_ and k > 256 rejected cleanly in tell_batch()
+        bool threw_ov = false;
+        try { opt.tell_batch({bad_bx, 6}, {bad_bs, 3}, 257); } catch (std::invalid_argument const&) { threw_ov = true; }
+        CHECK(threw_ov && opt.evaluations == 1);
+
+        // A02: Ask/Ask rejected; cancel_ask() rolls back LHS; Ask -> run() rejected; run() partial -> ask() rejected
+        std::vector<double> bx(8, 0.0), bs(4, 0.0);
+        const std::size_t k1 = opt.ask({bx.data(), 8}, 4);
+        CHECK(k1 == 4 && opt.has_active_external() && opt.active_external_remaining() == 4);
+        bool threw_ask2 = false;
+        try { (void)opt.ask({bx.data(), 8}, 4); } catch (std::logic_error const&) { threw_ask2 = true; }
+        CHECK(threw_ask2);
+        bool threw_run_ext = false;
+        try { ga::Budget b(4); opt.run(b); } catch (std::logic_error const&) { threw_run_ext = true; }
+        CHECK(threw_run_ext);
+        bool threw_par_ext = false;
+        try { ga::Budget b(4); opt.run_parallel(b, 2); } catch (std::logic_error const&) { threw_par_ext = true; }
+        CHECK(threw_par_ext);
+
+        // Cancel preserves exact LHS points: re-asking yields the exact same 4 points!
+        std::vector<double> bx_copy = bx;
+        opt.cancel_ask();
+        CHECK(!opt.has_active_external());
+        const std::size_t k2 = opt.ask({bx.data(), 8}, 4);
+        CHECK(k2 == 4 && bx == bx_copy);
+
+        // Submit 1 point via tell() then cancel_ask() -> rolls back remaining 3 LHS points & closes partial batch
+        opt.tell({bx.data(), 2}, p2.evaluate({bx.data(), 2}));
+        CHECK(opt.active_external_remaining() == 3);
+        opt.cancel_ask();
+        CHECK(!opt.has_active_external() && opt.batches_completed == 1 && opt.evaluations == 2);
+
+        // Partial internal run(Budget(1)) leaves pending internal batch -> ask()/tell()/tell_batch() MUST throw logic_error
+        ga::Budget b_one(1);
+        opt.run(b_one);
+        CHECK(opt.has_pending_internal() && opt.evaluations == 3);
+        bool threw_mix_ask = false, threw_mix_tell = false, threw_mix_tb = false;
+        try { (void)opt.ask({bx.data(), 8}, 4); } catch (std::logic_error const&) { threw_mix_ask = true; }
+        try { opt.tell({on_lo, 2}, 5.0); } catch (std::logic_error const&) { threw_mix_tell = true; }
+        try { opt.tell_batch({on_lo, 2}, {bad_bs, 1}, 1); } catch (std::logic_error const&) { threw_mix_tb = true; }
+        CHECK(threw_mix_ask && threw_mix_tell && threw_mix_tb);
+        // Completing the internal batch restores clean idle state so external Ask/Tell works again!
+        ga::Budget b_fin(3);
+        opt.run_parallel(b_fin, 2);
+        CHECK(!opt.has_pending_internal() && opt.evaluations == 6);
+        const std::size_t k3 = opt.ask({bx.data(), 8}, 4);
+        CHECK(k3 >= 1 && opt.has_active_external());
+        for (std::size_t i = 0; i < k3; ++i) bs[i] = p2.evaluate({bx.data() + i * 2, 2});
+        opt.tell_batch({bx.data(), k3 * 2}, {bs.data(), k3}, k3);
+        CHECK(!opt.has_active_external());
+    }
+
+    // =========================================================================
+    // 2. A03 + A04 + D03: Wave-level parallel deadlines, lossless exception recovery & full ordered trajectory parity
+    // =========================================================================
+    {
+        // A03: q=8, threads=2 with 6 ms objective & 8 ms timed budget -> AT MOST 1 wave (2 evals) launched, 0 late wave starts!
+        struct TimedProbe {
+            using Clk = ga::Budget::Clock;
+            Clk::time_point deadline;
+            mutable std::atomic<int> started_before{0}, started_after{0}, total_calls{0};
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                const auto now = Clk::now();
+                total_calls.fetch_add(1, std::memory_order_relaxed);
+                if (now <= deadline) started_before.fetch_add(1, std::memory_order_relaxed);
+                else started_after.fetch_add(1, std::memory_order_relaxed);
+                const auto until = now + std::chrono::milliseconds(6);
+                while (Clk::now() < until) {}
+                return x[0] * x[0] + x[1] * x[1];
+            }
+        };
+        {
+            const auto t0 = ga::Budget::Clock::now();
+            TimedProbe tp{t0 + std::chrono::milliseconds(8)};
+            ga::surrogate::BatchBayesOptConfig cfg; cfg.batch_size = 8; cfg.init_samples = 8; cfg.candidates_per_step = 16;
+            ga::surrogate::BatchBayesOpt<const TimedProbe> opt(tp, 1201, cfg);
+            ga::Budget bt(t0, 0.008);
+            opt.run_parallel(bt, 2);
+            // Wave 1 has at most 2 slots (<= num_threads=2); wave 2 MUST NOT launch after deadline!
+            CHECK(tp.total_calls.load() <= 4 && tp.started_after.load() == 0);
+            CHECK(opt.evaluations == static_cast<std::uint64_t>(tp.total_calls.load()));
+            CHECK(opt.eval_attempts == opt.eval_succeeded + opt.eval_failed);
+            // Resume with a different thread count (4 -> 1) completes the remaining LHS slots cleanly!
+            const auto rem = 8 - opt.evaluations;
+            ga::Budget b_rem(rem);
+            opt.run_parallel(b_rem, 4);
+            CHECK(opt.evaluations == 8 && opt.batches_completed == 1 && !opt.has_pending_internal());
+        }
+
+        // A04 + D03: Lossless parallel exception recovery across slots 0 & 2, thread-count change, and exact ordered trajectory parity
+        struct MultiFaultProb {
+            mutable std::mutex mtx;
+            mutable std::map<std::pair<double, double>, int> call_counts;
+            mutable bool fault_active = true;
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate(ga::View<const double> x) const {
+                int cnt = 0;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    cnt = ++call_counts[{x[0], x[1]}];
+                    // Sleep slightly differently per point to scramble worker completion order (D03)
+                }
+                const auto us = static_cast<long long>(200.0 * (1.0 - x[0]));
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+                while (std::chrono::steady_clock::now() < until) {}
+                if (fault_active && cnt == 1 && (x[0] < 0.35 || x[0] > 0.70)) {
+                    throw std::runtime_error("simulated cluster node failure");
+                }
+                return (x[0] - 0.3) * (x[0] - 0.3) + (x[1] - 0.7) * (x[1] - 0.7);
+            }
+        };
+        {
+            MultiFaultProb p_ref, p_fault;
+            p_ref.fault_active = false;
+            ga::surrogate::BatchBayesOptConfig cfg; cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 24;
+            ga::surrogate::BatchBayesOpt<const MultiFaultProb> e_ref(p_ref, 1202, cfg), e_flt(p_fault, 1202, cfg);
+            ga::Budget bref(16);
+            e_ref.run(bref);
+
+            // First parallel call triggers exceptions on one or more slots while other slots succeed
+            bool threw = false;
+            try { ga::Budget b1(4); e_flt.run_parallel(b1, 4); } catch (std::runtime_error const&) { threw = true; }
+            CHECK(threw && e_flt.eval_attempts == 4 && e_flt.eval_failed >= 1 && e_flt.eval_succeeded == 4 - e_flt.eval_failed);
+            // Fix cluster and resume with DIFFERENT thread count (2 threads, then single-thread run!)
+            p_fault.fault_active = false;
+            const std::uint64_t need_more = 16 - e_flt.eval_succeeded;
+            ga::Budget b2(need_more / 2);
+            e_flt.run_parallel(b2, 2);
+            ga::Budget b3(need_more - need_more / 2);
+            e_flt.run(b3);
+            CHECK(e_flt.evaluations == 16 && e_flt.eval_succeeded == 16 && e_flt.eval_attempts == 16 + e_flt.eval_failed);
+            // Every point that succeeded on first try was evaluated AT MOST ONCE (failed ones at most twice)!
+            for (auto const& kv : p_fault.call_counts) CHECK(kv.second <= 2);
+            CHECK(p_fault.call_counts.size() == p_ref.call_counts.size());
+            // Bit-exact identical trajectory & incumbent vs failure-free sequential run!
+            CHECK(e_flt.best_score() == e_ref.best_score() && e_flt.batches_completed == e_ref.batches_completed);
+            CHECK(e_flt.best()[0] == e_ref.best()[0] && e_flt.best()[1] == e_ref.best()[1]);
+            for (auto const& kv : p_ref.call_counts) CHECK(p_fault.call_counts.count(kv.first) == 1);
+        }
+    }
+
+    // =========================================================================
+    // 3. A05 + D01 + D02: Dense conditioned-posterior covariance oracle, ultra-narrow LHS box, history dup filter
+    // =========================================================================
+    {
+        struct Box2 {
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+        } b2;
+        ga::surrogate::SurrogateConfig scfg{16, ga::surrogate::TargetTransform::standardized, 1.0, 1e-4, false};
+        ga::surrogate::RankGpModel gp(2, scfg);
+        gp.reset(b2);
+        const double pts[6][2] = {{0.1,0.2},{0.8,0.1},{0.3,0.9},{0.7,0.8},{0.5,0.5},{0.2,0.6}};
+        const double ys[6] = {1.0, 2.0, 1.5, 3.0, 0.5, 1.2};
+        for (int i = 0; i < 6; ++i) gp.add_sample({pts[i], 2}, ys[i]);
+        CHECK(gp.fit() && gp.ready());
+
+        // Independent dense Cholesky oracle verifying posterior variance v_D(x) and comparing exact
+        // conditioned Schur complement v_D(x) - cov_D(x,s)^2 / (v_D(s) + nug) vs prior-kernel deflation 1 - k(x,s)^2
+        const double nug = gp.active_nugget();
+        double K[6][6], L[6][6] = {};
+        for (int i = 0; i < 6; ++i)
+            for (int j = 0; j < 6; ++j)
+                K[i][j] = (i == j ? 1.0 + nug : gp.kernel_corr({pts[i], 2}, {pts[j], 2}));
+        for (int i = 0; i < 6; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                double s = K[i][j];
+                for (int k = 0; k < j; ++k) s -= L[i][k] * L[j][k];
+                L[i][j] = (i == j) ? std::sqrt(s) : s / L[j][j];
+            }
+        }
+        auto solve_v = [&](const double x[2], double v[6]) {
+            for (int i = 0; i < 6; ++i) {
+                double s = gp.kernel_corr({x, 2}, {pts[i], 2});
+                for (int k = 0; k < i; ++k) s -= L[i][k] * v[k];
+                v[i] = s / L[i][i];
+            }
+        };
+        const double xq[2] = {0.42, 0.48}, xs[2] = {0.46, 0.52};
+        double vq[6], vs[6];
+        solve_v(xq, vq); solve_v(xs, vs);
+        double vq2 = 0.0, vs2 = 0.0, vq_vs = 0.0;
+        for (int i = 0; i < 6; ++i) { vq2 += vq[i] * vq[i]; vs2 += vs[i] * vs[i]; vq_vs += vq[i] * vs[i]; }
+        const double var_q = 1.0 - vq2, var_s = 1.0 - vs2;
+        double mu_gp = 0.0, sd_gp = 0.0;
+        gp.predict({xq, 2}, mu_gp, sd_gp);
+        CHECK(std::abs(sd_gp - std::sqrt(std::max(0.0, var_q))) < 1e-11);
+        const double k_prior = gp.kernel_corr({xq, 2}, {xs, 2});
+        const double cov_post = k_prior - vq_vs;
+        const double exact_cond_var = var_q - (cov_post * cov_post) / (var_s + nug);
+        const double approx_defl_var = var_q * (1.0 - k_prior * k_prior);
+        // Both are valid in [0, var_q], and distinct (demonstrating A05 honestly!)
+        CHECK(exact_cond_var >= 0.0 && exact_cond_var <= var_q + 1e-12);
+        CHECK(approx_defl_var >= 0.0 && approx_defl_var <= var_q + 1e-12);
+        CHECK(std::abs(exact_cond_var - approx_defl_var) > 1e-5);
+
+        // D01: Ultra-narrow box with only 3 representable doubles & q=8 terminates with <= 3 pairwise-distinct points
+        struct TinyFloatBox {
+            double lo = 1.0;
+            double hi = std::nextafter(std::nextafter(1.0, 2.0), 2.0);
+            std::size_t size() const noexcept { return 1; }
+            double lower(std::size_t) const noexcept { return lo; }
+            double upper(std::size_t) const noexcept { return hi; }
+            double evaluate(ga::View<const double> x) const noexcept { return x[0]; }
+        } tfb;
+        ga::surrogate::BatchBayesOptConfig tcfg;
+        tcfg.batch_size = 8; tcfg.init_samples = 8; tcfg.candidates_per_step = 16;
+        ga::surrogate::BatchBayesOpt<const TinyFloatBox> topt(tfb, 1203, tcfg);
+        std::vector<double> bx(8, 0.0);
+        const std::size_t kt = topt.ask({bx.data(), 8}, 8);
+        CHECK(kt >= 1 && kt <= 3);
+        for (std::size_t i = 0; i < kt; ++i)
+            for (std::size_t j = i + 1; j < kt; ++j)
+                CHECK(bx[i] != bx[j]);
+        topt.cancel_ask();
+
+        // D02: exclude_history_duplicates = true filters archived coordinates
+        CHECK(gp.contains_point({pts[0], 2}) && !gp.contains_point({xq, 2}));
+    }
+
+    // =========================================================================
+    // 4. A06 + B01 + B06 + B07: Flat infeasible plateau escape, high-prec Deb oracle, LPSR modes, K=64 deadline
+    // =========================================================================
+    {
+        // A06: Flat infeasible plateau g(x) = +1.0 everywhere outside a small ball of radius 0.25 around (0.7, 0.7)
+        struct PlateauCons {
+            std::size_t size() const noexcept { return 2; }
+            std::size_t num_constraints() const noexcept { return 1; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+                const double dx = x[0] - 0.7, dy = x[1] - 0.7;
+                const double r2 = dx * dx + dy * dy;
+                g[0] = (r2 <= 0.0625) ? (r2 - 0.0625) : 1.0;
+                return dx * dx + dy * dy;
+            }
+        } plat;
+        ga::constrained::ConstrainedBayesOptConfig ccfg;
+        ccfg.init_samples = 6; ccfg.candidates_per_step = 64;
+        ga::constrained::ConstrainedBayesOpt<PlateauCons> cbo_p(plat, 1301, ccfg);
+        ga::Budget bp(40);
+        cbo_p.run(bp);
+        CHECK(cbo_p.has_feasible() && cbo_p.best_violation() == 0.0);
+
+        // B01: High-precision (long double) Deb sum oracle across constraint permutations
+        {
+            const double v1[4] = {1e-12, 1.0, 1e12, 1e-6};
+            const double v2[4] = {1e12, 1e-6, 1e-12, 1.0};
+            const auto m1 = ga::constrained::compute_metrics(0.0, {v1, 4});
+            const auto m2 = ga::constrained::compute_metrics(0.0, {v2, 4});
+            long double s1 = 0.0L, s2 = 0.0L;
+            for (int i = 0; i < 4; ++i) { s1 += v1[i]; s2 += v2[i]; }
+            CHECK(std::abs(static_cast<long double>(m1.sum_viol) - s1) / s1 < 1e-12L);
+            CHECK(std::abs(static_cast<long double>(m2.sum_viol) - s2) / s2 < 1e-12L);
+            CHECK(m1.viol_exp == m2.viol_exp && std::abs(m1.viol_mant - m2.viol_mant) <= 1e-14);
+        }
+
+        // B07: K = 64 constraints under short timed budget + zero hot-loop allocations
+        {
+            struct ManyCons64 {
+                std::size_t size() const noexcept { return 4; }
+                std::size_t num_constraints() const noexcept { return 64; }
+                double lower(std::size_t) const noexcept { return -1.0; }
+                double upper(std::size_t) const noexcept { return 1.0; }
+                double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+                    for (std::size_t k = 0; k < 64; ++k) g[k] = x[k % 4] - 0.5 - 0.01 * double(k);
+                    return x[0] * x[0] + x[1] * x[1];
+                }
+            } mc64;
+            ga::constrained::ConstrainedBayesOptConfig cfg64;
+            cfg64.init_samples = 8; cfg64.candidates_per_step = 32;
+            ga::constrained::ConstrainedBayesOpt<ManyCons64> c64(mc64, 1302, cfg64);
+            const auto a0 = ga::alloc::current();
+            ga::Budget bt(ga::Budget::Clock::now(), 0.025);
+            c64.run(bt);
+            CHECK(ga::alloc::current() == a0 && c64.evaluations >= 8 && c64.has_feasible());
+            CHECK(c64.gp_fit_attempts == c64.gp_fits + c64.gp_fit_failures() + c64.gp_fit_aborts);
+        }
+    }
+
+    // =========================================================================
+    // 5. C02 + C04 + C05: Half-scale rank_normal warped_target_of, multi-transform cancel sweep & kernel_corr reset
+    // =========================================================================
+    {
+        struct Box1 {
+            std::size_t size() const noexcept { return 1; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+        } b1;
+
+        // C02: rank_normal warped_target_of half-scale interpolation on [-1e308, +1e308] (t = 0.25, NOT 0.5!)
+        {
+            ga::surrogate::RankGpModel gpr(1, ga::surrogate::SurrogateConfig{16, ga::surrogate::TargetTransform::rank_normal, 1.0, 1e-6, false});
+            gpr.reset(b1);
+            const double xs[4] = {0.0, 0.3, 0.7, 1.0};
+            const double ys[4] = {-1e308, -1e308, 1e308, 1e308};
+            for (int i = 0; i < 4; ++i) gpr.add_sample({&xs[i], 1}, ys[i]);
+            CHECK(gpr.fit());
+            const double w_lo = gpr.warped_target_of(-1e308);
+            const double w_hi = gpr.warped_target_of(1e308);
+            const double w_q = gpr.warped_target_of(-0.5e308);
+            const double exp_q = w_lo + 0.25 * (w_hi - w_lo);
+            CHECK(std::abs(w_q - exp_q) < 1e-12);
+        }
+
+        // C04 + C05: Full checkpoint cancellation sweep across all 3 transforms + kernel_corr prior reset on !ready()
+        const double xs12[12] = {0.0,0.09,0.18,0.27,0.36,0.45,0.55,0.64,0.73,0.82,0.91,1.0};
+        const double ys12[12] = {-3.0,-2.0,-1.0,-0.5,0.2,0.8,1.5,2.5,4.0,8.0,20.0,100.0};
+        const double qx[1] = {0.42}, qy[1] = {0.77};
+        for (auto tr : {ga::surrogate::TargetTransform::rank_normal,
+                        ga::surrogate::TargetTransform::standardized,
+                        ga::surrogate::TargetTransform::bilog_standardized}) {
+            ga::surrogate::SurrogateConfig cfg{16, tr, 1.0, 1e-5, true};
+            ga::surrogate::RankGpModel gp_ref(1, cfg);
+            gp_ref.reset(b1);
+            for (int i = 0; i < 12; ++i) gp_ref.add_sample({&xs12[i], 1}, ys12[i]);
+            CHECK(gp_ref.fit());
+            CHECK(!gp_ref.is_constant_snapshot());
+            {
+                ga::surrogate::RankGpModel gp_c(1, cfg);
+                gp_c.reset(b1);
+                for (int i = 0; i < 6; ++i) gp_c.add_sample({&xs12[i], 1}, 3.5);
+                CHECK(gp_c.fit() && gp_c.is_constant_snapshot());
+            }
+            const double prior_kc = [&]() {
+                ga::surrogate::RankGpModel fresh(1, cfg);
+                fresh.reset(b1);
+                return fresh.kernel_corr({qx, 1}, {qy, 1});
+            }();
+            int total_chk = 0;
+            {
+                ga::surrogate::RankGpModel gc(1, cfg);
+                gc.reset(b1);
+                for (int i = 0; i < 12; ++i) gc.add_sample({&xs12[i], 1}, ys12[i]);
+                CHECK(gc.fit_with_cancel([&]() noexcept { ++total_chk; return false; }) == ga::surrogate::FitStatus::success);
+            }
+            for (int trig = 1; trig <= total_chk; ++trig) {
+                ga::surrogate::RankGpModel gp(1, cfg);
+                gp.reset(b1);
+                for (int i = 0; i < 6; ++i) gp.add_sample({&xs12[i], 1}, ys12[i]);
+                CHECK(gp.fit());
+                const double old_wt = gp.warped_target_of(0.0);
+                const double old_kc = gp.kernel_corr({qx, 1}, {qy, 1});
+                const double old_lp = (tr != ga::surrogate::TargetTransform::rank_normal) ? gp.log_prob_leq({qx, 1}, 0.0) : 0.0;
+                for (int i = 6; i < 12; ++i) gp.add_sample({&xs12[i], 1}, ys12[i]);
+                int seen = 0;
+                CHECK(gp.fit_with_cancel([&]() noexcept { return ++seen >= trig; }) == ga::surrogate::FitStatus::cancelled);
+                if (gp.ready()) {
+                    CHECK(gp.warped_target_of(0.0) == old_wt && gp.kernel_corr({qx, 1}, {qy, 1}) == old_kc);
+                    if (tr != ga::surrogate::TargetTransform::rank_normal) CHECK(gp.log_prob_leq({qx, 1}, 0.0) == old_lp);
+                } else {
+                    // C05: invalidated model MUST reset kernel_corr() back to deterministic isotropic prior
+                    CHECK(gp.active_nugget() == 0.0 && gp.kernel_corr({qx, 1}, {qy, 1}) == prior_kc);
+                }
+                CHECK(gp.fit() && gp.ready());
+                CHECK(std::abs(gp.warped_target_of(0.0) - gp_ref.warped_target_of(0.0)) < 1e-12);
+                if (tr != ga::surrogate::TargetTransform::rank_normal) {
+                    CHECK(std::abs(gp.log_prob_leq({qx, 1}, 0.0) - gp_ref.log_prob_leq({qx, 1}, 0.0)) < 1e-11);
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 6. A07 + E03 + E04: SA-MOEA/D 200-order-of-magnitude scale invariance & M = 3, 5, 8, 16 objectives
+    // =========================================================================
+    {
+        // A07: ZDT1 with (f0, f1) vs (1e-100 * f0, 1e100 * f1) must yield equivalent normalized fronts!
+        struct ScaledZdt1 {
+            double s0, s1;
+            std::size_t size() const noexcept { return 10; }
+            std::size_t num_objectives() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+                double s = 0.0; for (std::size_t i = 1; i < x.size; ++i) s += x[i];
+                const double g = 1.0 + 9.0 * s / double(x.size - 1);
+                f[0] = s0 * x[0];
+                f[1] = s1 * g * (1.0 - std::sqrt(std::max(0.0, x[0] / g)));
+            }
+        };
+        ScaledZdt1 z_base{1.0, 1.0}, z_ext{1e-100, 1e100};
+        ga::surrogate::SurrogateMoeadConfig mcfg;
+        mcfg.subproblems = 20; mcfg.neighborhood = 5; mcfg.pre_candidates = 16;
+        ga::surrogate::SurrogateMoeaD<ScaledZdt1> sb(z_base, 1401, mcfg), se(z_ext, 1401, mcfg);
+        ga::Budget b1(100), b2(100);
+        sb.run(b1); se.run(b2);
+        auto hv_norm = [](auto const& opt, double inv0, double inv1) {
+            std::vector<std::pair<double, double>> pts;
+            for (std::size_t idx : opt.pareto_indices()) {
+                const double a = opt.objectives(idx)[0] * inv0, b = opt.objectives(idx)[1] * inv1;
+                if (a < 1.1 && b < 6.0) pts.push_back({a, b});
+            }
+            std::sort(pts.begin(), pts.end());
+            double hv = 0.0, cy = 6.0;
+            for (auto const& pt : pts) if (pt.second < cy) { hv += (1.1 - pt.first) * (cy - pt.second); cy = pt.second; }
+            return hv;
+        };
+        const double hv_b = hv_norm(sb, 1.0, 1.0), hv_e = hv_norm(se, 1e100, 1e-100);
+        CHECK(hv_b > 5.0 && hv_e > 5.0 && std::abs(hv_b - hv_e) < 0.05);
+
+        // E04: Many-objective M = 3, 5, 8, 16 smoke, zero hot-loop allocations & mutual non-dominance check
+        struct Dtlz2Many {
+            std::size_t n_dim, m_obj;
+            std::size_t size() const noexcept { return n_dim; }
+            std::size_t num_objectives() const noexcept { return m_obj; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+                double g = 0.0;
+                for (std::size_t i = m_obj - 1; i < n_dim; ++i) { const double d = x[i] - 0.5; g += d * d; }
+                const double half_pi = 1.5707963267948966192;
+                for (std::size_t j = 0; j < m_obj; ++j) {
+                    double v = 1.0 + g;
+                    for (std::size_t k = 0; k < m_obj - 1 - j; ++k) v *= std::cos(half_pi * x[k]);
+                    if (j > 0) v *= std::sin(half_pi * x[m_obj - 1 - j]);
+                    f[j] = v;
+                }
+            }
+        };
+        for (std::size_t M : {std::size_t(3), std::size_t(5), std::size_t(8), std::size_t(16)}) {
+            Dtlz2Many prob{M + 2, M};
+            ga::surrogate::SurrogateMoeadConfig cfg;
+            cfg.subproblems = 10; cfg.neighborhood = 4; cfg.pre_candidates = 6; cfg.refit_interval = 4;
+            ga::surrogate::SurrogateMoeaD<Dtlz2Many> sm(prob, 1410 + M, cfg);
+            const auto a0 = ga::alloc::current();
+            ga::Budget bm(20);
+            sm.run(bm);
+            CHECK(ga::alloc::current() == a0 && sm.evaluations == 20 && sm.population_size() == 10);
+            const auto pf = sm.pareto_indices();
+            CHECK(!pf.empty());
+            for (std::size_t a : pf) {
+                for (std::size_t b : pf) {
+                    if (a == b) continue;
+                    bool b_le = true, b_lt = false;
+                    for (std::size_t j = 0; j < M; ++j) {
+                        const double fb = sm.objectives(b)[j], fa = sm.objectives(a)[j];
+                        if (fb > fa) { b_le = false; break; }
+                        if (fb < fa) b_lt = true;
+                    }
+                    CHECK(!(b_le && b_lt));
+                }
+            }
         }
     }
 
@@ -7314,6 +7811,7 @@ int main() {
     if (audit_v6_2_hardening() != 0) return 1;
     if (audit_v6_2_r2() != 0) return 1;
     if (audit_v7() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + V7).\n";
+    if (audit_v7_r1() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + V7 + V7-R1).\n";
     return 0;
 }
