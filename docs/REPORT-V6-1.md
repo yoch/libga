@@ -1,7 +1,7 @@
 # libga V6.1: Targeted Performance Optimizations & Extended Scientific Qualification
 
 Measured on `macOS-27.2.1-arm64-arm-64bit-Mach-O` (`Apple clang version 21.0.0 (clang-2100.5.3.3)`, `-std=c++17 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror`).
-Baseline snapshot: `64f0851e424b` · Optimized sources digest: `2188dec715ba`.
+Baseline snapshot: `64f0851e424b` · Optimized sources digest: `c404def16a2b`.
 All A/B combinatorial experiments run in **alternating AB/BA paired order**, record per-seed raw observations, and verify **zero heap allocations inside the hot loop**.
 
 ### Equivalence & Compatibility Taxonomy
@@ -19,9 +19,9 @@ A 4-way set-associative Split cache inside `Vrptw::Workspace` — bound determin
 
 | Case | Budget (AB/BA) | Fixed-Work Match | Splits/Child (Base → Opt) | Cache Hit Rate | Paired Throughput Ratio (Mean / Median) | Mean Dist (Base → Opt) | Feasible |
 |---|---:|:---:|---:|---:|---:|---:|---:|
-| `solomon50-full` | 0.30 s × 5 | Exact floats + stdout | 46.9 → **2.15** | **95.4%** | **1.78×** / 1.78× | 857.63 → **857.63** | 5/5 |
-| `solomon100-full` | 0.60 s × 5 | Exact floats + stdout | 57.8 → **2.59** | **95.5%** | **2.01×** / 2.04× | 1523.61 → **1519.30** | 5/5 |
-| `solomon100-no-ls` | 0.60 s × 5 | Exact floats + stdout | 59.4 → **1.42** | **97.3%** | **13.76×** / 13.39× | 2034.31 → **1751.10** | 5/5 |
+| `solomon50-full` | 0.30 s × 5 | Exact floats + stdout | 47.0 → **2.15** | **95.4%** | **1.80×** / 1.81× | 857.63 → **857.63** | 5/5 |
+| `solomon100-full` | 0.60 s × 5 | Exact floats + stdout | 57.8 → **2.61** | **95.5%** | **2.02×** / 2.04× | 1523.61 → **1519.30** | 5/5 |
+| `solomon100-no-ls` | 0.60 s × 5 | Exact floats + stdout | 59.4 → **1.40** | **97.3%** | **14.22×** / 13.82× | 2033.19 → **1749.06** | 5/5 |
 
 ## 2. GCP: Incremental Conflicting-Vertices List & Lazy Tabu Read
 
@@ -31,21 +31,21 @@ A 4-way set-associative Split cache inside `Vrptw::Workspace` — bound determin
 
 | Instance | Budget (AB/BA) | Base Conflicts | Opt Conflicts | Base Moves/s | Opt Moves/s | Paired Speedup (Mean / Median) |
 |---|---:|---:|---:|---:|---:|---:|
-| `gcp-120-k10` | 0.30 s × 5 | 0.00 | **0.00** | 1.07M | **1.10M** | **1.02×** / 1.02× |
-| `gcp-dsjc140-k18` | 0.60 s × 5 | 1.20 | **1.00** | 1.82M | **1.96M** | **1.08×** / 1.08× |
-| `dsjc250-k28` | 0.60 s × 3 | 2.00 | **2.33** | 0.97M | **1.14M** | **1.18×** / 1.22× |
-| `dsjc500-k48` | 0.80 s × 3 | 21.00 | **15.00** | 0.21M | **0.31M** | **1.48×** / 1.48× |
-| `sparse1000-k10` | 0.60 s × 3 | 0.00 | **0.00** | 0.87M | **1.14M** | **1.30×** / 1.30× |
+| `gcp-120-k10` | 0.30 s × 5 | 0.00 | **0.00** | 1.11M | **1.13M** | **1.03×** / 1.02× |
+| `gcp-dsjc140-k18` | 0.60 s × 5 | 1.20 | **1.00** | 1.89M | **2.04M** | **1.08×** / 1.08× |
+| `dsjc250-k28` | 0.60 s × 3 | 2.00 | **2.33** | 1.01M | **1.19M** | **1.18×** / 1.21× |
+| `dsjc500-k48` | 0.80 s × 3 | 20.00 | **15.00** | 0.23M | **0.33M** | **1.46×** / 1.48× |
+| `sparse1000-k10` | 0.60 s × 3 | 0.00 | **0.00** | 0.91M | **1.19M** | **1.30×** / 1.30× |
 
 ### 2b. Fixed-State Pure Kernel Scan Microbenchmark (Identical State, Zero Order Difference)
 
 | Fixed-State Case | $V$ | $K$ | Conflicting Vertices $|C|$ | Full Scan (ns) | Incremental + Lazy Tabu (ns) | Pure Kernel Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| `V500-K48-conf50pct` | 500 | 48 | 250 | 16013.4 | **8065.0** | **1.99×** |
-| `V500-K48-conf10pct` | 500 | 48 | 50 | 2389.2 | **1427.3** | **1.67×** |
-| `V500-K48-conf2pct` | 500 | 48 | 10 | 573.0 | **225.5** | **2.54×** |
-| `V1000-K10-conf10pct` | 1000 | 10 | 100 | 1164.6 | **560.8** | **2.08×** |
-| `V1000-K10-conf1pct` | 1000 | 10 | 10 | 397.2 | **43.5** | **9.13×** |
+| `V500-K48-conf50pct` | 500 | 48 | 250 | 15886.7 | **7996.0** | **1.99×** |
+| `V500-K48-conf10pct` | 500 | 48 | 50 | 2386.8 | **1384.3** | **1.72×** |
+| `V500-K48-conf2pct` | 500 | 48 | 10 | 573.4 | **223.3** | **2.57×** |
+| `V1000-K10-conf10pct` | 1000 | 10 | 100 | 1161.7 | **563.2** | **2.06×** |
+| `V1000-K10-conf1pct` | 1000 | 10 | 10 | 418.9 | **42.2** | **9.92×** |
 
 ## 3. PFSP: Cached-Prefix/Suffix Taillard DP, Exact Early-Abort & Pass-Cap Ablation
 
@@ -55,10 +55,10 @@ Caching the current sequence’s forward heads `full_heads[0..n-1]` and backward
 
 | Instance | Budget | Kernel Bit-Exact (`--no-swap`) | Fixed-Work Kernel Speedup | Paired Children/s vs `--no-swap` | Paired Children/s vs Old Default | Base Default | No-LS | Opt Full | Opt 1-Pass | Opt 2-Pass |
 |---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `pfsp-50x10` | 0.25 s × 5 | YES | **1.61×** | **1.64×** | **1.85×** | 2892.4 | 2902.8 | **2888.2** (min 2875) | 2895.6 | **2894.4** (min 2893) |
-| `pfsp-100x10` | 0.40 s × 5 | YES | **1.89×** | **1.89×** | **2.18×** | 5782.6 | 5780.4 | **5781.2** (min 5779) | 5779.0 | **5779.8** (min 5779) |
-| `ta051-50x20` | 0.50 s × 5 | YES | **1.69×** | **1.72×** | **1.96×** | 3893.0 | 3896.4 | **3893.0** (min 3893) | 3893.0 | **3893.2** (min 3893) |
-| `ta081-100x20` | 0.80 s × 5 | YES | **1.94×** | **2.06×** | **2.35×** | 6321.4 | 6319.2 | **6311.8** (min 6297) | 6283.6 | **6277.6** (min 6264) |
+| `pfsp-50x10` | 0.25 s × 5 | YES | **1.63×** | **1.65×** | **1.87×** | 2892.2 | 2902.8 | **2888.2** (min 2875) | 2895.6 | **2894.4** (min 2893) |
+| `pfsp-100x10` | 0.40 s × 5 | YES | **1.93×** | **1.89×** | **2.16×** | 5782.6 | 5780.4 | **5781.2** (min 5779) | 5779.0 | **5779.8** (min 5779) |
+| `ta051-50x20` | 0.50 s × 5 | YES | **1.72×** | **1.74×** | **1.98×** | 3893.0 | 3896.4 | **3893.0** (min 3893) | 3893.0 | **3893.2** (min 3893) |
+| `ta081-100x20` | 0.80 s × 5 | YES | **1.94×** | **2.07×** | **2.35×** | 6321.4 | 6313.4 | **6308.2** (min 6293) | 6283.6 | **6276.6** (min 6263) |
 
 ### 3b. PFSP Kernel Probe & Early-Pruning Decomposition (5 Seeds, 50k Work)
 
@@ -69,80 +69,80 @@ Caching the current sequence’s forward heads `full_heads[0..n-1]` and backward
 
 ## 4. Rank-GP Surrogates: Pre-Scaled Immutable Snapshot, Amortized Refit & Rentability Qualification
 
-`RankGpModel` stores an immutable pre-scaled fitted snapshot (`u_fit_scaled_`, `inv_ell_`, `inv_L_diag_`, `m_fit_`), removing divisions from the $O(M^2 d)$ kernel assembly and $O(Q(M d + M^2))$ full posterior prediction loops while keeping `fit()` at $O(M^2 d + M^3)$ (kernel assembly + dense Cholesky factorization). Migration note: `ready()` now indicates that a valid (possibly slightly stale) fitted snapshot exists, while `fresh()` checks strictly zero pending samples since `fit()`. Setting `SurrogateLShadeConfig::refit_interval = 4` with `refit_on_improvement = true` reduces measured `sa-lshade` surrogate overhead by **2.50×–2.61×** across the four benchmarks.
+`RankGpModel` stores an immutable pre-scaled fitted snapshot (`u_fit_scaled_`, `inv_ell_`, `inv_L_diag_`, `m_fit_`), removing divisions from the $O(M^2 d)$ kernel assembly and $O(Q(M d + M^2))$ full posterior prediction loops while keeping `fit()` at $O(M^2 d + M^3)$ (kernel assembly + dense Cholesky factorization). Migration note: `ready()` now indicates that a valid (possibly slightly stale) fitted snapshot exists, while `fresh()` checks strictly zero pending samples since `fit()`. Setting `SurrogateLShadeConfig::refit_interval = 4` with `refit_on_improvement = true` reduces measured `sa-lshade` surrogate overhead by **2.45×–2.57×** across the four benchmarks.
 
 ### 4a. Refit Policy Ablation Separating Interval $K$ and Improvement Trigger (150 Real Evals × 5 Seeds)
 
 | Benchmark | Engine | Policy | Mean Score | Mean GP Fits (Attempts / Failures) | Mean Snapshot Age | Mean Overhead (ms) |
 |---|---|---|---:|---:|---:|---:|
-| `hartmann6` | `sa-lshade` | `K=1` | -3.246 | 138.0 (138.0 / 0.0) | 0.00 | 5.35 |
-| `hartmann6` | `sa-lshade` | `K=2` | -3.261 | 69.0 (69.0 / 0.0) | 0.49 | 2.97 |
-| `hartmann6` | `sa-lshade` | `K=2+imp` | -3.282 | 76.4 (76.4 / 0.0) | 0.45 | 3.31 |
-| `hartmann6` | `sa-lshade` | `K=4` | -3.265 | 35.0 (35.0 / 0.0) | 1.49 | 1.79 |
+| `hartmann6` | `sa-lshade` | `K=1` | -3.246 | 138.0 (138.0 / 0.0) | 0.00 | 5.16 |
+| `hartmann6` | `sa-lshade` | `K=2` | -3.261 | 69.0 (69.0 / 0.0) | 0.49 | 2.88 |
+| `hartmann6` | `sa-lshade` | `K=2+imp` | -3.282 | 76.4 (76.4 / 0.0) | 0.45 | 3.18 |
+| `hartmann6` | `sa-lshade` | `K=4` | -3.265 | 35.0 (35.0 / 0.0) | 1.49 | 1.74 |
 | `hartmann6` | `sa-lshade` | `K=4+imp` | -3.263 | 44.4 (44.4 / 0.0) | 1.28 | 2.11 |
-| `hartmann6` | `sa-lshade` | `K=8` | -3.224 | 18.0 (18.0 / 0.0) | 3.39 | 1.21 |
-| `hartmann6` | `sa-lshade` | `K=8+imp` | -3.261 | 29.6 (29.6 / 0.0) | 2.65 | 1.66 |
-| `hartmann6` | `sa-lshade` | `per-gen` | -3.272 | 19.0 (19.0 / 0.0) | 3.56 | 1.36 |
-| `hartmann6` | `sa-lshade` | `per-gen+imp` | -3.242 | 37.4 (37.4 / 0.0) | 2.49 | 2.10 |
-| `hartmann6` | `bo` | `K=1` | -3.289 | 136.0 (136.0 / 0.0) | 0.00 | 42.83 |
-| `hartmann6` | `bo` | `K=4` | -3.292 | 34.0 (34.0 / 0.0) | 1.50 | 37.65 |
-| `hartmann6` | `bo` | `K=4+imp` | -3.292 | 42.4 (42.4 / 0.0) | 1.32 | 37.89 |
-| `oscillator8` | `sa-lshade` | `K=1` | 7.019e-05 | 134.0 (134.0 / 0.0) | 0.00 | 5.39 |
-| `oscillator8` | `sa-lshade` | `K=2` | 0.0001583 | 67.0 (67.0 / 0.0) | 0.49 | 2.98 |
-| `oscillator8` | `sa-lshade` | `K=2+imp` | 0.0001235 | 70.4 (70.4 / 0.0) | 0.47 | 3.09 |
-| `oscillator8` | `sa-lshade` | `K=4` | 0.0003944 | 34.0 (34.0 / 0.0) | 1.46 | 1.82 |
-| `oscillator8` | `sa-lshade` | `K=4+imp` | 0.0001651 | 41.0 (41.0 / 0.0) | 1.33 | 2.09 |
-| `oscillator8` | `sa-lshade` | `K=8` | 0.0002399 | 17.0 (17.0 / 0.0) | 3.44 | 1.18 |
-| `oscillator8` | `sa-lshade` | `K=8+imp` | 0.0001126 | 23.4 (23.4 / 0.0) | 2.94 | 1.46 |
-| `oscillator8` | `sa-lshade` | `per-gen` | 0.0004114 | 16.0 (16.0 / 0.0) | 4.51 | 1.26 |
-| `oscillator8` | `sa-lshade` | `per-gen+imp` | 0.0001258 | 29.4 (29.4 / 0.0) | 3.06 | 1.78 |
-| `oscillator8` | `bo` | `K=1` | 0.0002506 | 132.0 (132.0 / 0.0) | 0.00 | 42.90 |
-| `oscillator8` | `bo` | `K=4` | 0.0001516 | 33.0 (33.0 / 0.0) | 1.50 | 37.73 |
-| `oscillator8` | `bo` | `K=4+imp` | 0.0002361 | 39.8 (39.8 / 0.0) | 1.35 | 37.94 |
-| `ackley10` | `sa-lshade` | `K=1` | 2.538 | 130.0 (130.0 / 0.0) | 0.00 | 5.56 |
-| `ackley10` | `sa-lshade` | `K=2` | 2.679 | 65.0 (65.0 / 0.0) | 0.50 | 3.10 |
-| `ackley10` | `sa-lshade` | `K=2+imp` | 2.585 | 70.2 (70.2 / 0.0) | 0.46 | 3.28 |
-| `ackley10` | `sa-lshade` | `K=4` | 2.612 | 33.0 (33.0 / 0.0) | 1.45 | 1.87 |
-| `ackley10` | `sa-lshade` | `K=4+imp` | 1.886 | 41.0 (41.0 / 0.0) | 1.28 | 2.23 |
-| `ackley10` | `sa-lshade` | `K=8` | 2.527 | 17.0 (17.0 / 0.0) | 3.41 | 1.27 |
-| `ackley10` | `sa-lshade` | `K=8+imp` | 2.894 | 23.0 (23.0 / 0.0) | 2.89 | 1.48 |
-| `ackley10` | `sa-lshade` | `per-gen` | 3.015 | 13.0 (13.0 / 0.0) | 5.43 | 1.19 |
-| `ackley10` | `sa-lshade` | `per-gen+imp` | 2.38 | 25.8 (25.8 / 0.0) | 3.50 | 1.69 |
-| `ackley10` | `bo` | `K=1` | 2.516 | 128.0 (128.0 / 0.0) | 0.00 | 44.23 |
-| `ackley10` | `bo` | `K=4` | 2.377 | 32.0 (32.0 / 0.0) | 1.50 | 38.80 |
-| `ackley10` | `bo` | `K=4+imp` | 2.402 | 38.8 (38.8 / 0.0) | 1.35 | 39.05 |
-| `rosenbrock10` | `sa-lshade` | `K=1` | 61.12 | 130.0 (130.0 / 0.0) | 0.00 | 5.59 |
-| `rosenbrock10` | `sa-lshade` | `K=2` | 72.52 | 65.0 (65.0 / 0.0) | 0.50 | 3.10 |
-| `rosenbrock10` | `sa-lshade` | `K=2+imp` | 80.83 | 70.4 (70.4 / 0.0) | 0.45 | 3.29 |
-| `rosenbrock10` | `sa-lshade` | `K=4` | 69.63 | 33.0 (33.0 / 0.0) | 1.48 | 1.90 |
-| `rosenbrock10` | `sa-lshade` | `K=4+imp` | 83.17 | 39.2 (39.2 / 0.0) | 1.34 | 2.14 |
-| `rosenbrock10` | `sa-lshade` | `K=8` | 72.31 | 17.0 (17.0 / 0.0) | 3.46 | 1.27 |
-| `rosenbrock10` | `sa-lshade` | `K=8+imp` | 61.52 | 24.8 (24.8 / 0.0) | 2.81 | 1.61 |
-| `rosenbrock10` | `sa-lshade` | `per-gen` | 84.29 | 13.0 (13.0 / 0.0) | 5.50 | 1.17 |
-| `rosenbrock10` | `sa-lshade` | `per-gen+imp` | 62.06 | 29.4 (29.4 / 0.0) | 3.07 | 1.87 |
-| `rosenbrock10` | `bo` | `K=1` | 48.09 | 128.0 (128.0 / 0.0) | 0.00 | 44.30 |
-| `rosenbrock10` | `bo` | `K=4` | 51.77 | 32.0 (32.0 / 0.0) | 1.50 | 38.79 |
-| `rosenbrock10` | `bo` | `K=4+imp` | 28.82 | 40.4 (40.4 / 0.0) | 1.31 | 39.15 |
+| `hartmann6` | `sa-lshade` | `K=8` | -3.224 | 18.0 (18.0 / 0.0) | 3.39 | 1.19 |
+| `hartmann6` | `sa-lshade` | `K=8+imp` | -3.261 | 29.6 (29.6 / 0.0) | 2.65 | 1.62 |
+| `hartmann6` | `sa-lshade` | `per-gen` | -3.272 | 19.0 (19.0 / 0.0) | 3.56 | 1.34 |
+| `hartmann6` | `sa-lshade` | `per-gen+imp` | -3.242 | 37.4 (37.4 / 0.0) | 2.49 | 2.01 |
+| `hartmann6` | `bo` | `K=1` | -3.289 | 136.0 (136.0 / 0.0) | 0.00 | 42.35 |
+| `hartmann6` | `bo` | `K=4` | -3.292 | 34.0 (34.0 / 0.0) | 1.50 | 37.03 |
+| `hartmann6` | `bo` | `K=4+imp` | -3.292 | 42.4 (42.4 / 0.0) | 1.32 | 37.34 |
+| `oscillator8` | `sa-lshade` | `K=1` | 7.019e-05 | 134.0 (134.0 / 0.0) | 0.00 | 5.27 |
+| `oscillator8` | `sa-lshade` | `K=2` | 0.0001583 | 67.0 (67.0 / 0.0) | 0.49 | 2.94 |
+| `oscillator8` | `sa-lshade` | `K=2+imp` | 0.0001235 | 70.4 (70.4 / 0.0) | 0.47 | 3.05 |
+| `oscillator8` | `sa-lshade` | `K=4` | 0.0003944 | 34.0 (34.0 / 0.0) | 1.46 | 1.79 |
+| `oscillator8` | `sa-lshade` | `K=4+imp` | 0.0001651 | 41.0 (41.0 / 0.0) | 1.33 | 2.06 |
+| `oscillator8` | `sa-lshade` | `K=8` | 0.0002399 | 17.0 (17.0 / 0.0) | 3.44 | 1.16 |
+| `oscillator8` | `sa-lshade` | `K=8+imp` | 0.0001126 | 23.4 (23.4 / 0.0) | 2.94 | 1.42 |
+| `oscillator8` | `sa-lshade` | `per-gen` | 0.0004114 | 16.0 (16.0 / 0.0) | 4.51 | 1.23 |
+| `oscillator8` | `sa-lshade` | `per-gen+imp` | 0.0001258 | 29.4 (29.4 / 0.0) | 3.06 | 1.76 |
+| `oscillator8` | `bo` | `K=1` | 0.0002506 | 132.0 (132.0 / 0.0) | 0.00 | 42.18 |
+| `oscillator8` | `bo` | `K=4` | 0.0001516 | 33.0 (33.0 / 0.0) | 1.50 | 37.27 |
+| `oscillator8` | `bo` | `K=4+imp` | 0.0002361 | 39.8 (39.8 / 0.0) | 1.35 | 37.40 |
+| `ackley10` | `sa-lshade` | `K=1` | 2.538 | 130.0 (130.0 / 0.0) | 0.00 | 5.40 |
+| `ackley10` | `sa-lshade` | `K=2` | 2.679 | 65.0 (65.0 / 0.0) | 0.50 | 3.00 |
+| `ackley10` | `sa-lshade` | `K=2+imp` | 2.585 | 70.2 (70.2 / 0.0) | 0.46 | 3.17 |
+| `ackley10` | `sa-lshade` | `K=4` | 2.612 | 33.0 (33.0 / 0.0) | 1.45 | 1.83 |
+| `ackley10` | `sa-lshade` | `K=4+imp` | 1.886 | 41.0 (41.0 / 0.0) | 1.28 | 2.16 |
+| `ackley10` | `sa-lshade` | `K=8` | 2.527 | 17.0 (17.0 / 0.0) | 3.41 | 1.24 |
+| `ackley10` | `sa-lshade` | `K=8+imp` | 2.894 | 23.0 (23.0 / 0.0) | 2.89 | 1.42 |
+| `ackley10` | `sa-lshade` | `per-gen` | 3.015 | 13.0 (13.0 / 0.0) | 5.43 | 1.15 |
+| `ackley10` | `sa-lshade` | `per-gen+imp` | 2.38 | 25.8 (25.8 / 0.0) | 3.50 | 1.65 |
+| `ackley10` | `bo` | `K=1` | 2.516 | 128.0 (128.0 / 0.0) | 0.00 | 43.33 |
+| `ackley10` | `bo` | `K=4` | 2.377 | 32.0 (32.0 / 0.0) | 1.50 | 38.10 |
+| `ackley10` | `bo` | `K=4+imp` | 2.402 | 38.8 (38.8 / 0.0) | 1.35 | 38.47 |
+| `rosenbrock10` | `sa-lshade` | `K=1` | 61.12 | 130.0 (130.0 / 0.0) | 0.00 | 5.38 |
+| `rosenbrock10` | `sa-lshade` | `K=2` | 72.52 | 65.0 (65.0 / 0.0) | 0.50 | 3.01 |
+| `rosenbrock10` | `sa-lshade` | `K=2+imp` | 80.83 | 70.4 (70.4 / 0.0) | 0.45 | 3.18 |
+| `rosenbrock10` | `sa-lshade` | `K=4` | 69.63 | 33.0 (33.0 / 0.0) | 1.48 | 1.84 |
+| `rosenbrock10` | `sa-lshade` | `K=4+imp` | 83.17 | 39.2 (39.2 / 0.0) | 1.34 | 2.10 |
+| `rosenbrock10` | `sa-lshade` | `K=8` | 72.31 | 17.0 (17.0 / 0.0) | 3.46 | 1.26 |
+| `rosenbrock10` | `sa-lshade` | `K=8+imp` | 61.52 | 24.8 (24.8 / 0.0) | 2.81 | 1.58 |
+| `rosenbrock10` | `sa-lshade` | `per-gen` | 84.29 | 13.0 (13.0 / 0.0) | 5.50 | 1.15 |
+| `rosenbrock10` | `sa-lshade` | `per-gen+imp` | 62.06 | 29.4 (29.4 / 0.0) | 3.07 | 1.81 |
+| `rosenbrock10` | `bo` | `K=1` | 48.09 | 128.0 (128.0 / 0.0) | 0.00 | 43.31 |
+| `rosenbrock10` | `bo` | `K=4` | 51.77 | 32.0 (32.0 / 0.0) | 1.50 | 38.06 |
+| `rosenbrock10` | `bo` | `K=4+imp` | 28.82 | 40.4 (40.4 / 0.0) | 1.31 | 38.45 |
 
 ### 4b. Trace-Based Estimated Break-Even Curves (`T = 150 × c`, Horizon Capped at 150 Evals)
 
-Reconstructed from recorded 150-evaluation overhead traces (`overhead[k] + (k+1)·c <= T`, checking admissibility of evaluation 0 explicitly). Entries marked `*` lie below the benchmark’s measured native evaluation time (e.g., `oscillator8` RK4 integration naturally takes 24.5 µs/eval) and are purely hypothetical reference curves; direct wall-clock validation follows in Section 4c.
+Reconstructed from recorded 150-evaluation overhead traces (`overhead[k] + (k+1)·c <= T`, checking admissibility of evaluation 0 explicitly). Entries marked `*` lie below the benchmark’s measured native evaluation time (e.g., `oscillator8` RK4 integration naturally takes 24.1 µs/eval) and are purely hypothetical reference curves; direct wall-clock validation follows in Section 4c.
 
 | Benchmark (Native µs/eval) | Hypothetical Cost $c$ | Budget $T$ | `lshade` | `sepcma` | `bo` | `sa-lshade` | `sa-sepcma` | Estimated Winner |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| `hartmann6` (0.0 µs) | `10us` | 1.50 ms | -2.811 | -3.187 | -2.874 | -3.239 | -3.156 | **`sa-lshade`** |
-| `hartmann6` (0.0 µs) | `100us` | 15.00 ms | -2.811 | -3.187 | -3.282 | -3.255 | -3.266 | **`bo`** |
+| `hartmann6` (0.0 µs) | `10us` | 1.50 ms | -2.811 | -3.187 | -2.874 | -3.239 | -3.163 | **`sa-lshade`** |
+| `hartmann6` (0.0 µs) | `100us` | 15.00 ms | -2.811 | -3.187 | -3.282 | -3.256 | -3.266 | **`bo`** |
 | `hartmann6` (0.0 µs) | `1ms` | 150.00 ms | -2.811 | -3.187 | -3.287 | -3.263 | -3.268 | **`bo`** |
 | `hartmann6` (0.0 µs) | `10ms` | 1500.00 ms | -2.811 | -3.187 | -3.289 | -3.263 | -3.268 | **`bo`** |
 | `hartmann6` (0.0 µs) | `100ms` | 15000.00 ms | -2.811 | -3.187 | -3.289 | -3.263 | -3.268 | **`bo`** |
-| `oscillator8` (24.5 µs) | `10us`* | 1.50 ms | 0.0008849 | 0.002795 | 0.008978 | 0.001961 | 0.002929 | **`lshade`** |
-| `oscillator8` (24.5 µs) | `100us` | 15.00 ms | 0.0008849 | 0.002749 | 0.0007095 | 0.0002112 | 0.001107 | **`sa-lshade`** |
-| `oscillator8` (24.5 µs) | `1ms` | 150.00 ms | 0.0008849 | 0.002749 | 0.0002506 | 0.0001702 | 0.0008594 | **`sa-lshade`** |
-| `oscillator8` (24.5 µs) | `10ms` | 1500.00 ms | 0.0008849 | 0.002749 | 0.0002506 | 0.0001702 | 0.0008594 | **`sa-lshade`** |
-| `oscillator8` (24.5 µs) | `100ms` | 15000.00 ms | 0.0008849 | 0.002749 | 0.0002506 | 0.0001702 | 0.0008594 | **`sa-lshade`** |
+| `oscillator8` (24.1 µs) | `10us`* | 1.50 ms | 0.0008849 | 0.002795 | 0.008978 | 0.001961 | 0.002929 | **`lshade`** |
+| `oscillator8` (24.1 µs) | `100us` | 15.00 ms | 0.0008849 | 0.002749 | 0.0006704 | 0.0002112 | 0.001107 | **`sa-lshade`** |
+| `oscillator8` (24.1 µs) | `1ms` | 150.00 ms | 0.0008849 | 0.002749 | 0.0002506 | 0.0001702 | 0.0008594 | **`sa-lshade`** |
+| `oscillator8` (24.1 µs) | `10ms` | 1500.00 ms | 0.0008849 | 0.002749 | 0.0002506 | 0.0001702 | 0.0008594 | **`sa-lshade`** |
+| `oscillator8` (24.1 µs) | `100ms` | 15000.00 ms | 0.0008849 | 0.002749 | 0.0002506 | 0.0001702 | 0.0008594 | **`sa-lshade`** |
 | `ackley10` (0.1 µs) | `10us` | 1.50 ms | 4.328 | 3.423 | 6.327 | 4.108 | 3.455 | **`sepcma`** |
 | `ackley10` (0.1 µs) | `100us` | 15.00 ms | 4.328 | 3.423 | 3.425 | 2.492 | 2.531 | **`sa-lshade`** |
-| `ackley10` (0.1 µs) | `1ms` | 150.00 ms | 4.328 | 3.423 | 2.528 | 1.938 | 2.296 | **`sa-lshade`** |
+| `ackley10` (0.1 µs) | `1ms` | 150.00 ms | 4.328 | 3.423 | 2.528 | 1.922 | 2.296 | **`sa-lshade`** |
 | `ackley10` (0.1 µs) | `10ms` | 1500.00 ms | 4.328 | 3.423 | 2.516 | 1.922 | 2.286 | **`sa-lshade`** |
 | `ackley10` (0.1 µs) | `100ms` | 15000.00 ms | 4.328 | 3.423 | 2.516 | 1.922 | 2.286 | **`sa-lshade`** |
 | `rosenbrock10` (0.0 µs) | `10us` | 1.50 ms | 318 | 237.8 | 1417 | 298.8 | 216.1 | **`sa-sepcma`** |
@@ -157,21 +157,21 @@ Each engine runs against a genuine wall-clock deadline `T = 150 × c` with a cal
 
 | Benchmark | Real Cost $c$ | Wall Budget $T$ | `lshade` (evals) | `sepcma` (evals) | `bo` (evals) | `sa-lshade` (evals) | `sa-sepcma` (evals) | Max Mean Overshoot (ms) | Direct Winner |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `hartmann6` | `10us` | 1.5 ms | -2.739 (147) | -3.176 (147) | -3.072 (33) | -3.247 (91) | -3.141 (99) | 0.01 | **`sa-lshade`** |
-| `hartmann6` | `100us` | 15.0 ms | -2.739 (149) | -3.176 (149) | -3.268 (74) | -3.259 (133) | -3.24 (140) | 0.07 | **`bo`** |
-| `hartmann6` | `1ms` | 150.0 ms | -2.739 (149) | -3.176 (149) | -3.271 (122) | -3.27 (147) | -3.242 (148) | 0.15 | **`bo`** |
-| `hartmann6` | `5ms` | 750.0 ms | -2.739 (149) | -3.176 (149) | -3.271 (142) | -3.27 (149) | -3.242 (149) | 3.03 | **`bo`** |
-| `oscillator8` | `100us` | 15.0 ms | 0.001184 (149) | 0.004028 (149) | 0.0005482 (74) | 0.0001255 (133) | 0.001513 (140) | 0.07 | **`sa-lshade`** |
-| `oscillator8` | `1ms` | 150.0 ms | 0.001184 (149) | 0.004028 (149) | 0.0001273 (123) | 0.0001123 (147) | 0.001226 (148) | 0.36 | **`sa-lshade`** |
-| `oscillator8` | `5ms` | 750.0 ms | 0.001184 (149) | 0.004028 (149) | 0.0001273 (142) | 0.0001123 (149) | 0.001226 (149) | 2.46 | **`sa-lshade`** |
-| `ackley10` | `10us` | 1.5 ms | 4.052 (146) | 3.454 (145) | 5.682 (36) | 4.164 (90) | 3.353 (100) | 0.01 | **`sa-sepcma`** |
-| `ackley10` | `100us` | 15.0 ms | 4.052 (149) | 3.454 (149) | 3.033 (74) | 2.406 (133) | 2.448 (140) | 0.05 | **`sa-lshade`** |
-| `ackley10` | `1ms` | 150.0 ms | 4.052 (149) | 3.454 (149) | 2.454 (122) | 1.623 (147) | 2.181 (148) | 0.69 | **`sa-lshade`** |
-| `ackley10` | `5ms` | 750.0 ms | 4.052 (149) | 3.454 (149) | 2.435 (142) | 1.623 (149) | 2.165 (149) | 3.52 | **`sa-lshade`** |
-| `rosenbrock10` | `10us` | 1.5 ms | 277.8 (148) | 217 (145) | 1201 (36) | 298.8 (90) | 172.7 (100) | 0.01 | **`sa-sepcma`** |
-| `rosenbrock10` | `100us` | 15.0 ms | 277.8 (149) | 182.7 (149) | 96.84 (74) | 122.7 (133) | 61.81 (140) | 0.05 | **`sa-sepcma`** |
-| `rosenbrock10` | `1ms` | 150.0 ms | 277.8 (149) | 182.7 (149) | 48.93 (122) | 98.83 (147) | 38.49 (148) | 0.72 | **`sa-sepcma`** |
-| `rosenbrock10` | `5ms` | 750.0 ms | 277.8 (149) | 182.7 (149) | 47.5 (142) | 98.83 (149) | 38.49 (149) | 3.75 | **`sa-sepcma`** |
+| `hartmann6` | `10us` | 1.5 ms | -2.739 (147) | -3.176 (147) | -3.072 (33) | -3.247 (90) | -3.162 (100) | 0.01 | **`sa-lshade`** |
+| `hartmann6` | `100us` | 15.0 ms | -2.739 (149) | -3.176 (149) | -3.268 (75) | -3.259 (133) | -3.24 (140) | 0.07 | **`bo`** |
+| `hartmann6` | `1ms` | 150.0 ms | -2.739 (149) | -3.176 (149) | -3.271 (123) | -3.27 (147) | -3.242 (148) | 0.20 | **`bo`** |
+| `hartmann6` | `5ms` | 750.0 ms | -2.739 (149) | -3.176 (149) | -3.271 (142) | -3.27 (149) | -3.242 (149) | 2.71 | **`bo`** |
+| `oscillator8` | `100us` | 15.0 ms | 0.001184 (149) | 0.004028 (149) | 0.000483 (75) | 0.0001255 (133) | 0.001513 (140) | 0.04 | **`sa-lshade`** |
+| `oscillator8` | `1ms` | 150.0 ms | 0.001184 (149) | 0.004028 (149) | 0.0001273 (123) | 0.0001123 (147) | 0.001226 (148) | 0.37 | **`sa-lshade`** |
+| `oscillator8` | `5ms` | 750.0 ms | 0.001184 (149) | 0.004028 (149) | 0.0001273 (142) | 0.0001123 (149) | 0.001226 (149) | 2.18 | **`sa-lshade`** |
+| `ackley10` | `10us` | 1.5 ms | 4.052 (147) | 3.454 (145) | 5.473 (36) | 4.164 (91) | 3.353 (100) | 0.01 | **`sa-sepcma`** |
+| `ackley10` | `100us` | 15.0 ms | 4.052 (149) | 3.454 (149) | 3.033 (75) | 2.406 (133) | 2.448 (140) | 0.04 | **`sa-lshade`** |
+| `ackley10` | `1ms` | 150.0 ms | 4.052 (149) | 3.454 (149) | 2.454 (122) | 1.623 (147) | 2.181 (148) | 0.25 | **`sa-lshade`** |
+| `ackley10` | `5ms` | 750.0 ms | 4.052 (149) | 3.454 (149) | 2.435 (142) | 1.623 (149) | 2.165 (149) | 3.04 | **`sa-lshade`** |
+| `rosenbrock10` | `10us` | 1.5 ms | 277.8 (147) | 217 (146) | 1201 (36) | 298.8 (90) | 172.7 (100) | 0.01 | **`sa-sepcma`** |
+| `rosenbrock10` | `100us` | 15.0 ms | 277.8 (149) | 182.7 (149) | 96.84 (75) | 122.7 (133) | 61.81 (140) | 0.06 | **`sa-sepcma`** |
+| `rosenbrock10` | `1ms` | 150.0 ms | 277.8 (149) | 182.7 (149) | 48.93 (122) | 98.83 (147) | 38.49 (148) | 0.36 | **`sa-sepcma`** |
+| `rosenbrock10` | `5ms` | 750.0 ms | 277.8 (149) | 182.7 (149) | 47.5 (142) | 98.83 (149) | 38.49 (149) | 3.06 | **`sa-sepcma`** |
 
 ## 5. Sparse TSP Scaling & Adversarial Distributions (2,000 to 15,000 Cities)
 
@@ -179,21 +179,21 @@ Each row runs in an isolated process (`0.5 s` search budget, `k = 24` neighbors,
 
 | Distribution | Cities ($N$) | Mode | Build (ms) | Engine Init (ms) | 1st Tour (ms) | Search (ms) | Total E2E (ms) | Best Length | Overshoot (ms) | Peak RSS (MiB) |
 |---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `uniform` | 2,000 | Dense | 12.4 | 0.1 | 0.2 | 500.0 | 512.5 | 327053.1 | 0.00 | 36.3 |
-| `uniform` | 2,001 | Sparse | 1.6 | 0.1 | 0.2 | 500.0 | 501.7 | 331482.5 | 0.00 | 9.0 |
-| `uniform` | 4,000 | Sparse | 3.3 | 0.1 | 0.6 | 500.0 | 503.5 | 468641.2 | 0.01 | 9.6 |
-| `uniform` | 8,000 | Sparse | 6.8 | 0.2 | 1.8 | 500.0 | 507.1 | 659940.2 | 0.02 | 17.2 |
-| `uniform` | 15,000 | Sparse | 12.9 | 0.4 | 6.5 | 500.0 | 513.3 | 902485.6 | 0.03 | 31.5 |
-| `clustered` | 4,000 | Sparse | 4.0 | 0.1 | 0.8 | 500.0 | 504.1 | 76248.3 | 0.01 | 9.6 |
-| `collinear` | 4,000 | Sparse | 2.0 | 0.1 | 0.1 | 500.0 | 502.2 | 19993.6 | 0.01 | 9.6 |
+| `uniform` | 2,000 | Dense | 12.2 | 0.1 | 0.2 | 500.0 | 512.3 | 326926.4 | 0.00 | 36.3 |
+| `uniform` | 2,001 | Sparse | 1.6 | 0.1 | 0.2 | 500.0 | 501.7 | 331137.5 | 0.00 | 9.0 |
+| `uniform` | 4,000 | Sparse | 3.2 | 0.1 | 0.6 | 500.0 | 503.4 | 468641.2 | 0.01 | 9.6 |
+| `uniform` | 8,000 | Sparse | 6.5 | 0.2 | 1.8 | 500.0 | 506.8 | 659940.2 | 0.01 | 17.2 |
+| `uniform` | 15,000 | Sparse | 12.3 | 0.5 | 6.4 | 500.0 | 512.8 | 902485.6 | 0.03 | 31.5 |
+| `clustered` | 4,000 | Sparse | 3.9 | 0.1 | 0.7 | 500.0 | 504.1 | 76248.3 | 0.01 | 9.6 |
+| `collinear` | 4,000 | Sparse | 2.0 | 0.1 | 0.1 | 500.0 | 502.1 | 19993.6 | 0.01 | 9.6 |
 | `anisotropic` | 4,000 | Sparse | 2.2 | 0.1 | 0.4 | 500.0 | 502.3 | 2192905.6 | 0.01 | 9.6 |
-| `coincident` | 4,000 | Sparse | 0.2 | 0.1 | 0.0 | 500.0 | 500.4 | 0.0 | 0.01 | 9.6 |
-| `single_outlier` | 4,000 | Sparse | 4.1 | 0.1 | 0.6 | 500.0 | 504.2 | 28288688.0 | 0.01 | 9.6 |
-| `clustered` | 15,000 | Sparse | 16.1 | 0.5 | 8.4 | 507.4 | 523.9 | 131749.6 | 7.40 | 31.5 |
-| `collinear` | 15,000 | Sparse | 8.0 | 0.4 | 0.4 | 500.0 | 508.4 | 19995.7 | 0.04 | 31.5 |
-| `anisotropic` | 15,000 | Sparse | 9.8 | 0.5 | 8.4 | 500.0 | 510.3 | 3153720.4 | 0.03 | 31.5 |
+| `coincident` | 4,000 | Sparse | 0.2 | 0.1 | 0.0 | 500.0 | 500.4 | 0.0 | 0.00 | 9.6 |
+| `single_outlier` | 4,000 | Sparse | 4.0 | 0.1 | 0.6 | 500.0 | 504.1 | 28288687.9 | 0.01 | 9.6 |
+| `clustered` | 15,000 | Sparse | 15.8 | 0.5 | 8.1 | 500.0 | 516.3 | 131749.6 | 0.04 | 31.5 |
+| `collinear` | 15,000 | Sparse | 7.7 | 0.4 | 0.3 | 500.0 | 508.2 | 19995.7 | 0.03 | 31.5 |
+| `anisotropic` | 15,000 | Sparse | 9.7 | 0.4 | 8.0 | 500.0 | 510.2 | 3153720.4 | 0.03 | 31.5 |
 | `coincident` | 15,000 | Sparse | 0.8 | 0.4 | 0.0 | 500.0 | 501.3 | 0.0 | 0.02 | 31.5 |
-| `single_outlier` | 15,000 | Sparse | 15.9 | 0.5 | 6.6 | 500.0 | 516.4 | 28293035.0 | 0.03 | 31.5 |
+| `single_outlier` | 15,000 | Sparse | 15.7 | 0.4 | 6.4 | 500.0 | 516.2 | 28293035.0 | 0.03 | 31.5 |
 
 ## 6. MOEA/D & MAP-Elites Algorithmic Quality Qualification
 
@@ -229,14 +229,14 @@ Uniform weights `(1, ..., 1)` achieve **0.51923** NDCG@10 across the 50-query co
 
 | Solver | Real Evals (CV) | Full 50q NDCG | Full Time (ms) | 5-Fold Train | 5-Fold Test (±Fold Std) | Query W/T/L vs Uniform | Query W/T/L vs `coord-ascent-200` | Paired Diff vs `coord-ascent-200` (95% Boot CI) |
 |---|---:|---:|---:|---:|---:|---|---|---|
-| `lshade` | 200 | 0.85859 | 3.59 | 0.85686 | **0.84160** (±0.03495) | 48W/0T/2L | 14W/0T/36L | -0.04116 ([-0.06039, -0.02306]) |
-| `sepcma` | 200 | 0.87708 | 3.63 | 0.87175 | **0.86409** (±0.03032) | 49W/0T/1L | 15W/0T/35L | -0.01867 ([-0.03378, -0.00366]) |
-| `brkga` | 200 | 0.80457 | 3.61 | 0.79924 | **0.78264** (±0.04445) | 48W/0T/2L | 4W/0T/46L | -0.10012 ([-0.12032, -0.08006]) |
-| `bo` | 200 | 0.90737 | 79.25 | 0.90521 | **0.87595** (±0.02812) | 49W/0T/1L | 22W/0T/28L | -0.00681 ([-0.02005, +0.00715]) |
-| `sa-lshade` | 200 | 0.89969 | 6.93 | 0.89851 | **0.87804** (±0.03221) | 49W/0T/1L | 24W/0T/26L | -0.00472 ([-0.01812, +0.00944]) |
-| `sa-sepcma` | 200 | 0.90501 | 5.07 | 0.90572 | **0.88713** (±0.02784) | 49W/0T/1L | 25W/0T/25L | +0.00437 ([-0.00767, +0.01629]) |
-| `coord-ascent-200` | 200 | 0.91346 | 4.64 | 0.90237 | **0.88276** (±0.02462) | 49W/0T/1L | 0W/50T/0L | baseline |
-| `coord-ascent-full` | 50000 | 0.92244 | 593.07 | 0.91948 | **0.90016** (±0.01699) | 49W/0T/1L | 33W/0T/17L | +0.01740 ([+0.00653, +0.02871]) |
+| `lshade` | 200 | 0.85859 | 3.52 | 0.85686 | **0.84160** (±0.03495) | 48W/0T/2L | 14W/0T/36L | -0.04116 ([-0.06039, -0.02306]) |
+| `sepcma` | 200 | 0.87708 | 3.55 | 0.87175 | **0.86409** (±0.03032) | 49W/0T/1L | 15W/0T/35L | -0.01867 ([-0.03378, -0.00366]) |
+| `brkga` | 200 | 0.80457 | 3.54 | 0.79924 | **0.78264** (±0.04445) | 48W/0T/2L | 4W/0T/46L | -0.10012 ([-0.12032, -0.08006]) |
+| `bo` | 200 | 0.90737 | 78.16 | 0.90521 | **0.87595** (±0.02812) | 49W/0T/1L | 22W/0T/28L | -0.00681 ([-0.02005, +0.00715]) |
+| `sa-lshade` | 200 | 0.89969 | 6.74 | 0.89851 | **0.87804** (±0.03221) | 49W/0T/1L | 24W/0T/26L | -0.00472 ([-0.01812, +0.00944]) |
+| `sa-sepcma` | 200 | 0.90501 | 4.98 | 0.90572 | **0.88713** (±0.02784) | 49W/0T/1L | 25W/0T/25L | +0.00437 ([-0.00767, +0.01629]) |
+| `coord-ascent-200` | 200 | 0.91346 | 4.50 | 0.90237 | **0.88276** (±0.02462) | 49W/0T/1L | 0W/50T/0L | baseline |
+| `coord-ascent-full` | 50000 | 0.92244 | 584.25 | 0.91948 | **0.90016** (±0.01699) | 49W/0T/1L | 33W/0T/17L | +0.01740 ([+0.00653, +0.02871]) |
 
 ## Reproduce V6.1 Qualification
 

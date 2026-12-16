@@ -26,25 +26,36 @@ struct BatchBayesOptConfig {
     std::size_t refit_interval = 1;         // Refit GP whenever >= refit_interval new samples arrived since last fit
     bool refit_on_improvement = true;
     bool diversity_penalization = true;     // Approximate kernel-correlation variance deflation between batch slots
-    bool exclude_history_duplicates = false;// Optional: reject candidates already observed in the GP archive
+    bool exclude_history_duplicates = false;// Best-effort active-archive duplicate avoidance (subject to max_archive eviction; not applied in LHS; falls back if pool exhausted)
 };
 
 // Parallel q-Batch Trust-Region Bayesian Optimizer (TuRBO-q) with Approximate Kernel-Correlation Local Penalization:
-// - Exposes two cleanly separated execution protocols:
+// - Exposes two strictly isolated execution protocols:
 //     1) Built-in internal execution: run(budget) and run_parallel(budget, num_threads).
-//     2) External Ask/Tell protocol: ask() -> tell_batch() (or k x tell()) -> optional cancel_ask().
-//        Mixing modes while an internal or external batch is active throws std::logic_error.
-//        Free warm-start observations via tell() / tell_batch() are permitted when idle (no active batch).
-// - Diversity penalization (A05): slot 0 selects the top acquisition candidate (EI or shifted LCB); subsequent
-//   slots j = 1..q-1 exclude exact coordinate duplicates and deflate each candidate's acquisition by
-//   prod_{r < j} sqrt(max(0, 1 - k(x_c, x_r)^2)) using the fitted ARD Matérn-5/2 prior kernel (an O(q * C * d)
-//   approximate local penalization, NOT the exact conditioned posterior Schur complement over archive D).
+//     2) Strict ordered synchronous External Ask/Tell protocol:
+//        ask() -> tell_batch() (or k ordered tell() calls matching slots 0..k-1 bit-for-bit) -> optional cancel_ask().
+//        * Mixing internal and external modes while a batch is active throws std::logic_error.
+//        * Out-of-order, repeated, foreign, or stale observations during an active external batch throw
+//          std::invalid_argument before any mutation (even if the caller mutated its ask() output buffer).
+//        * Free warm-start observations via tell() or tell_batch() are permitted when idle (pure archive ingestion:
+//          updates GP archive & incumbent without modifying trust-region radius or batches_completed).
+//        * Partial cancel_ask() or partial tell_batch(k < ext_k) preserves the accepted prefix, rolls back the LHS
+//          cursor to the exact raw index of the first unreceived distinct LHS slot (leaving raw duplicates skipped
+//          between already-accepted slots consumed), and closes the partial batch cleanly.
+// - Diversity penalization (A05, R2-B05): slot 0 selects the top acquisition candidate (EI or shifted LCB); subsequent
+//   slots j = 1..q-1 exclude exact coordinate duplicates (O(q^2 * C * d) worst-case pairwise checks across batch slots)
+//   and deflate each candidate's acquisition by prod_{r < j} sqrt(max(0, 1 - k(x_c, x_r)^2)) using the fitted ARD
+//   Matérn-5/2 prior kernel (an O(q * C * d) approximate local penalization, NOT the exact conditioned posterior
+//   Schur complement over archive D).
 // - Preserves pending internal batches across split Budget(work) calls and across exceptions/nonfinite failures:
-//   * Fixed-work runs produce BIT-FOR-BIT IDENTICAL trajectories across any chunking and num_threads >= 1.
-//   * Timed run_parallel() dispatches at most one parallel wave of min(remaining_slots, num_threads) evaluations
-//     at a time and re-checks the deadline before launching any subsequent wave (zero queued slots started late).
+//   * Fixed-work runs produce BIT-FOR-BIT IDENTICAL ordered commit trajectories across any chunking and num_threads >= 1.
+//   * Timed run_parallel() enforces a cooperative wave-level deadline contract (R2-A04): at most one parallel wave of
+//     min(remaining_slots, effective_threads) slots is reserved per deadline check; no new wave is reserved after
+//     expiration is observed, while already-reserved slots in the active wave (bounded by effective_threads) may start
+//     or finish after the deadline under OS scheduling preemption.
 //   * If a parallel wave encounters an exception or NaN/Inf in any slot, valid results from other slots in that
 //     wave are preserved in memory and NOT re-evaluated upon resume (followed by strict 0..k-1 ordered commit).
+//     Draining already-evaluated valid prefix slots consumes zero new evaluation ticks (even under Budget(0)).
 // - Thread-safety contract (D03): run_parallel() requires a thread-safe reentrant const Problem::evaluate()
 //   with no unsynchronized mutable/global state; BatchBayesOpt itself is not concurrently reentrant across calls.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class BatchBayesOpt {
@@ -55,7 +66,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     RankGpModel gp_;
     std::vector<double> cand_pool_, cand_acq_, cand_pen_, best_;
     std::vector<double> batch_x_, batch_scores_;
-    std::vector<std::uint8_t> cand_picked_, batch_valid_;
+    std::vector<std::uint8_t> cand_picked_, batch_valid_, lhs_is_dup_;
     std::vector<std::size_t> lhs_perm_, wave_slots_;
     std::vector<double> lhs_grid_;
     double best_score_;
@@ -65,9 +76,11 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     // Internal run()/run_parallel() pending batch state (never mixed with external Ask/Tell)
     std::size_t pending_k_ = 0, pending_done_ = 0;
     double pending_prev_best_ = 0.0;
-    bool pending_had_best_ = false;
+    bool pending_had_best_ = false, pending_from_lhs_ = false;
 
-    // External Ask/Tell active batch state (at most one active external batch at a time)
+    // External Ask/Tell active batch state (at most one active external batch at a time; stores exact proposed coordinates)
+    std::vector<double> ext_batch_x_;
+    std::vector<std::size_t> ext_lhs_slot_start_;
     bool ext_active_ = false, ext_from_lhs_ = false, ext_had_best_ = false;
     std::size_t ext_k_ = 0, ext_received_ = 0, ext_prev_init_asked_ = 0;
     double ext_prev_best_ = 0.0;
@@ -114,6 +127,23 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                 lhs_grid_[i * n_ + d] = real::safe_lerp(lo, hi, u);
             }
         }
+        // Precompute exact bit-for-bit prior LHS duplicates in O(init_n * log(init_n) * d) (zero allocs;
+        // immune to max_archive eviction and normalized-coordinate collapse on wide asymmetric boxes).
+        std::iota(lhs_perm_.begin(), lhs_perm_.end(), 0);
+        std::sort(lhs_perm_.begin(), lhs_perm_.end(), [&](std::size_t a, std::size_t b) noexcept {
+            const double* pa = lhs_grid_.data() + a * n_;
+            const double* pb = lhs_grid_.data() + b * n_;
+            for (std::size_t d = 0; d < n_; ++d) {
+                if (pa[d] != pb[d]) return pa[d] < pb[d];
+            }
+            return a < b;
+        });
+        std::fill(lhs_is_dup_.begin(), lhs_is_dup_.end(), 0);
+        for (std::size_t k = 1; k < init_n_; ++k) {
+            if (coord_equal(lhs_grid_.data() + lhs_perm_[k] * n_, lhs_grid_.data() + lhs_perm_[k - 1] * n_)) {
+                lhs_is_dup_[lhs_perm_[k]] = 1;
+            }
+        }
         tr_radius_ = cfg_.init_trust_radius;
         succ_streak_ = 0;
         fail_streak_ = 0;
@@ -137,9 +167,9 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         }
     }
 
-    void finish_batch(bool had_best_before, double prev_best) noexcept {
+    void finish_batch(bool had_best_before, double prev_best, bool from_lhs) noexcept {
         ++batches_completed;
-        if (evaluations <= init_n_) return;
+        if (from_lhs) return;
         const bool improved = !had_best_before || better(best_score_, prev_best);
         const std::size_t succ_tol = (q_ == 1) ? 3 : 2;
         const std::size_t base_fail = std::max<std::size_t>(4, n_ / 2 + 1);
@@ -162,32 +192,47 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         }
     }
 
-    std::size_t ask_internal(View<double> batch_x_out, std::size_t k_req, Budget* budget, bool& from_lhs) {
+    void drain_valid_internal_prefix() {
+        if (pending_k_ == 0) return;
+        while (pending_done_ < pending_k_ && batch_valid_[pending_done_]) {
+            commit_sample_validated(View<const double>{batch_x_.data() + pending_done_ * n_, n_},
+                                    batch_scores_[pending_done_]);
+            ++internal_evaluations;
+            batch_valid_[pending_done_] = 0;
+            ++pending_done_;
+        }
+        if (pending_done_ >= pending_k_) {
+            finish_batch(pending_had_best_, pending_prev_best_, pending_from_lhs_);
+            pending_k_ = 0;
+            pending_done_ = 0;
+            pending_from_lhs_ = false;
+            fallback_pending_ = 0;
+        }
+    }
+
+    std::size_t ask_internal(View<double> batch_x_out, std::size_t k_req, Budget* budget,
+                             bool& from_lhs, std::size_t* lhs_slot_start_out = nullptr) {
         from_lhs = false;
         ensure_lhs();
 
-        // Phase 1: Initial LHS design points (checks expiration before advancing LHS cursor; deduplicates ultra-narrow boxes)
+        // Phase 1: Initial LHS design points (checks expiration before advancing LHS cursor; uses precomputed
+        // exact bit-for-bit prior LHS deduplication; falls through cleanly to Phase 2 if only duplicates remain).
         if (init_asked_ < init_n_) {
             if (budget && budget->deadline_expired()) return 0;
-            from_lhs = true;
             std::size_t selected = 0;
             while (init_asked_ < init_n_ && selected < k_req) {
-                const double* cand = lhs_grid_.data() + init_asked_ * n_;
+                const std::size_t raw_idx = init_asked_;
                 ++init_asked_;
-                bool dup = false;
-                for (std::size_t s = 0; s < selected; ++s) {
-                    if (coord_equal(cand, batch_x_out.data + s * n_)) { dup = true; break; }
-                }
-                if (dup) continue;
-                copy(View<const double>{cand, n_}, View<double>{batch_x_out.data + selected * n_, n_});
+                if (lhs_is_dup_[raw_idx]) continue;
+                if (lhs_slot_start_out) lhs_slot_start_out[selected] = raw_idx;
+                copy(View<const double>{lhs_grid_.data() + raw_idx * n_, n_},
+                     View<double>{batch_x_out.data + selected * n_, n_});
                 ++selected;
             }
-            if (selected == 0 && init_asked_ > 0) {
-                copy(View<const double>{lhs_grid_.data() + (init_asked_ - 1) * n_, n_},
-                     View<double>{batch_x_out.data, n_});
-                selected = 1;
+            if (selected > 0) {
+                from_lhs = true;
+                return selected;
             }
-            return selected;
         }
 
         // Phase 2: Interruptible GP refit + correlation-penalized distinct q-batch selection
@@ -485,10 +530,12 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     };
 
 public:
-    std::uint64_t evaluations = 0;       // Committed observations in GP archive & incumbent
-    std::uint64_t eval_attempts = 0;     // Real calls to problem_.evaluate() attempted by run()/run_parallel()
-    std::uint64_t eval_succeeded = 0;    // Real calls returning a finite score
-    std::uint64_t eval_failed = 0;       // Real calls throwing an exception or returning NaN/Inf
+    std::uint64_t evaluations = 0;           // Total committed observations (internal_evaluations + external_observations)
+    std::uint64_t internal_evaluations = 0;  // Observations committed via run()/run_parallel()
+    std::uint64_t external_observations = 0; // Observations committed via tell()/tell_batch()
+    std::uint64_t eval_attempts = 0;         // Real calls to problem_.evaluate() attempted by run()/run_parallel()
+    std::uint64_t eval_succeeded = 0;        // Real calls returning a finite score (equals internal_evaluations + buffered valid slots)
+    std::uint64_t eval_failed = 0;           // Real calls throwing an exception or returning NaN/Inf
     std::uint64_t batches_completed = 0;
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
@@ -517,11 +564,14 @@ public:
         cand_pen_.assign(cfg_.candidates_per_step, 1.0);
         cand_picked_.assign(cfg_.candidates_per_step, 0);
         batch_x_.assign(detail::checked_mul(q_, n_), 0.0);
+        ext_batch_x_.assign(detail::checked_mul(q_, n_), 0.0);
+        ext_lhs_slot_start_.assign(q_, 0);
         batch_scores_.assign(q_, 0.0);
         batch_valid_.assign(q_, 0);
         wave_slots_.assign(q_, 0);
         best_.assign(n_, 0.0);
         lhs_perm_.assign(init_n_, 0);
+        lhs_is_dup_.assign(init_n_, 0);
         lhs_grid_.assign(detail::checked_mul(init_n_, n_), 0.0);
         best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
                                                          : -std::numeric_limits<double>::infinity();
@@ -531,7 +581,8 @@ public:
     bool has_active_external() const noexcept { return ext_active_; }
     std::size_t active_external_remaining() const noexcept { return ext_active_ ? (ext_k_ - ext_received_) : 0; }
 
-    // External Ask/Tell: proposes up to k_req <= batch_size pairwise-distinct candidates into batch_x_out.
+    // External Ask/Tell: proposes up to k_req <= batch_size pairwise-distinct candidates into batch_x_out,
+    // saving an internal immutable copy for strict ordered proposition-identity verification in tell()/tell_batch().
     // Throws std::logic_error if an internal run() batch is pending or another external ask() batch is still active.
     std::size_t ask(View<double> batch_x_out, std::size_t k_req, Budget* budget = nullptr) {
         if (has_pending_internal())
@@ -547,8 +598,9 @@ public:
         const bool had_b = has_best_;
         const double prev_b = best_score_;
         bool from_lhs = false;
-        const std::size_t got = ask_internal(batch_x_out, k_req, budget, from_lhs);
+        const std::size_t got = ask_internal(batch_x_out, k_req, budget, from_lhs, ext_lhs_slot_start_.data());
         if (got > 0) {
+            std::copy(batch_x_out.data, batch_x_out.data + got * n_, ext_batch_x_.data());
             ext_active_ = true;
             ext_from_lhs_ = from_lhs;
             ext_k_ = got;
@@ -560,16 +612,19 @@ public:
         return got;
     }
 
-    // Explicitly cancels an active external ask() batch, rolling back any unreceived LHS positions.
-    // If partial observations were already submitted via tell(), closes that partial batch cleanly.
+    // Explicitly cancels an active external ask() batch:
+    // - If ext_received_ == 0 and batch came from LHS: restores init_asked_ to its pre-ask() raw cursor.
+    // - If 0 < ext_received_ < ext_k_ and batch came from LHS: restores init_asked_ to ext_lhs_slot_start_[ext_received_],
+    //   the exact raw LHS index of the first unreceived distinct slot (raw duplicates skipped between already-accepted
+    //   slots remain consumed), and finalizes the accepted prefix as a completed partial batch.
     void cancel_ask() noexcept {
         if (!ext_active_) return;
         if (ext_from_lhs_) {
-            const std::size_t keep = std::min(init_asked_ - ext_prev_init_asked_, ext_received_);
-            init_asked_ = ext_prev_init_asked_ + keep;
+            if (ext_received_ == 0) init_asked_ = ext_prev_init_asked_;
+            else if (ext_received_ < ext_k_) init_asked_ = ext_lhs_slot_start_[ext_received_];
         }
         if (ext_received_ > 0) {
-            finish_batch(ext_had_best_, ext_prev_best_);
+            finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
         }
         ext_active_ = false;
         ext_from_lhs_ = false;
@@ -578,21 +633,28 @@ public:
         fallback_pending_ = 0;
     }
 
-    // External observation ingestion (strong exception safety: validates bounds & finiteness before any mutation).
-    // - When an external ask() batch is active: tracks received count and automatically finalizes the batch
-    //   (updating trust region & batches_completed) once all ext_k_ observations are received.
-    // - When idle (no active batch): ingests a free external / warm-start observation without altering trust region.
+    // External observation ingestion (strong exception safety: validates bounds, finiteness & slot identity before mutation).
+    // - When an external ask() batch is active (R2-A01): x MUST bit-exactly match the next expected slot
+    //   (ext_received_) from ask(); out-of-order, repeated, foreign, or stale points throw std::invalid_argument
+    //   without mutating any state. Automatically finalizes the batch when all ext_k_ slots have been received.
+    // - When idle (R2-B02): ingests a free warm-start observation into the GP archive & incumbent without modifying
+    //   trust-region radius or batches_completed (consistent with idle tell_batch()).
     // - Throws std::logic_error if an internal run()/run_parallel() batch is pending.
     void tell(View<const double> x, double score) {
         if (has_pending_internal())
             throw std::logic_error("BatchBayesOpt::tell cannot be called while an internal run() batch is pending");
         validate_point_in_bounds(x, "BatchBayesOpt::tell dimension mismatch");
         if (!std::isfinite(score)) throw std::domain_error("nonfinite BatchBayesOpt fitness");
+        if (ext_active_) {
+            if (!coord_equal(x.data, ext_batch_x_.data() + ext_received_ * n_))
+                throw std::invalid_argument("BatchBayesOpt::tell observation does not match next active ask() slot");
+        }
         commit_sample_validated(x, score);
+        ++external_observations;
         if (ext_active_) {
             ++ext_received_;
             if (ext_received_ >= ext_k_) {
-                finish_batch(ext_had_best_, ext_prev_best_);
+                finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
                 ext_active_ = false;
                 ext_from_lhs_ = false;
                 ext_k_ = 0;
@@ -602,12 +664,22 @@ public:
         }
     }
 
-    // Ingests k evaluated batch slots in strict order 0..k-1 and updates trust-region radius once per batch.
-    // Strong exception safety: checked size arithmetic + full bounds/finiteness validation before mutating any state.
+    // Ingests k evaluated batch slots in strict order 0..k-1.
+    // Strong exception safety: checked size arithmetic + full bounds, finiteness, and active-proposal identity
+    // validation before mutating any state.
+    // - When an external ask() batch is active (R2-A01, R2-A02): requires ext_received_ == 0, k <= ext_k_, and bit-exact
+    //   match of every slot 0..k-1 against the active ask() proposal; rolls back any unreceived LHS suffix accurately
+    //   to ext_lhs_slot_start_[k] when k < ext_k_, updates trust-region radius via finish_batch(), and closes the batch.
+    // - When idle (R2-B02): pure warm-start archive ingestion identical to k idle tell() calls (no trust-region mutation
+    //   and no batches_completed increment).
     void tell_batch(View<const double> batch_x, View<const double> batch_scores, std::size_t k) {
         if (has_pending_internal())
             throw std::logic_error("BatchBayesOpt::tell_batch cannot be called while an internal run() batch is pending");
-        if (k == 0) return;
+        if (k == 0) {
+            if (ext_active_)
+                throw std::logic_error("BatchBayesOpt::tell_batch(k=0) cannot close an active external batch; call cancel_ask()");
+            return;
+        }
         if (k > max_tell_batch_)
             throw std::invalid_argument("BatchBayesOpt::tell_batch exceeds maximum batch size (256)");
         const std::size_t need = detail::checked_mul(k, n_);
@@ -616,21 +688,21 @@ public:
         if (ext_active_ && (ext_received_ != 0 || k > ext_k_))
             throw std::logic_error("BatchBayesOpt::tell_batch count incompatible with active external batch");
         for (std::size_t i = 0; i < k; ++i) {
-            validate_point_in_bounds(View<const double>{batch_x.data + i * n_, n_},
-                                     "BatchBayesOpt::tell_batch dimension mismatch");
+            View<const double> xi{batch_x.data + i * n_, n_};
+            validate_point_in_bounds(xi, "BatchBayesOpt::tell_batch dimension mismatch");
             if (!std::isfinite(batch_scores[i])) throw std::domain_error("nonfinite BatchBayesOpt fitness");
+            if (ext_active_ && !coord_equal(xi.data, ext_batch_x_.data() + i * n_))
+                throw std::invalid_argument("BatchBayesOpt::tell_batch slot does not match active ask() proposal");
         }
-        const bool had_best = ext_active_ ? ext_had_best_ : has_best_;
-        const double prev_best = ext_active_ ? ext_prev_best_ : best_score_;
         if (ext_active_ && ext_from_lhs_ && k < ext_k_) {
-            const std::size_t keep = std::min(init_asked_ - ext_prev_init_asked_, k);
-            init_asked_ = ext_prev_init_asked_ + keep;
+            init_asked_ = ext_lhs_slot_start_[k];
         }
         for (std::size_t i = 0; i < k; ++i) {
             commit_sample_validated(View<const double>{batch_x.data + i * n_, n_}, batch_scores[i]);
+            ++external_observations;
         }
-        finish_batch(had_best, prev_best);
         if (ext_active_) {
+            finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
             ext_active_ = false;
             ext_from_lhs_ = false;
             ext_k_ = 0;
@@ -640,29 +712,36 @@ public:
     }
 
     // Single-threaded deterministic run (zero hot-loop allocations; bit-exact across split work budgets;
-    // preserves any already-evaluated valid slots after a parallel exception/NaN failure without re-evaluating them).
+    // drains any already-evaluated valid prefix slots from an interrupted wave without consuming new budget ticks).
     void run(Budget& budget) {
         if (ext_active_)
             throw std::logic_error("BatchBayesOpt::run cannot be called while an external ask() batch is active");
         budget.reset_poll();
         ensure_lhs();
+        drain_valid_internal_prefix();
         while (!budget.stopped() || evaluations == 0) {
             if (pending_done_ >= pending_k_) {
                 bool from_lhs = false;
                 const std::size_t k = ask_internal({batch_x_.data(), q_ * n_}, q_, (evaluations > 0) ? &budget : nullptr, from_lhs);
-                if (k == 0) return;
+                if (k == 0) {
+            if (ext_active_)
+                throw std::logic_error("BatchBayesOpt::tell_batch(k=0) cannot close an active external batch; call cancel_ask()");
+            return;
+        }
                 pending_k_ = k;
                 pending_done_ = 0;
                 pending_had_best_ = has_best_;
                 pending_prev_best_ = best_score_;
+                pending_from_lhs_ = from_lhs;
                 std::fill(batch_valid_.begin(), batch_valid_.begin() + k, 0);
             }
 
             while (pending_done_ < pending_k_) {
                 View<const double> xi{batch_x_.data() + pending_done_ * n_, n_};
                 if (batch_valid_[pending_done_]) {
-                    // Already evaluated successfully in an earlier interrupted parallel wave: commit without re-evaluating!
+                    // Already evaluated successfully in an earlier interrupted wave: commit without re-evaluating!
                     commit_sample_validated(xi, batch_scores_[pending_done_]);
+                    ++internal_evaluations;
                     batch_valid_[pending_done_] = 0;
                     ++pending_done_;
                     continue;
@@ -683,23 +762,27 @@ public:
                 }
                 ++eval_succeeded;
                 commit_sample_validated(xi, sc);
+                ++internal_evaluations;
                 ++pending_done_;
             }
 
-            finish_batch(pending_had_best_, pending_prev_best_);
+            finish_batch(pending_had_best_, pending_prev_best_, pending_from_lhs_);
             pending_k_ = 0;
             pending_done_ = 0;
+            pending_from_lhs_ = false;
             fallback_pending_ = 0;
         }
     }
 
     // Parallel batch execution using a reusable worker pool (requires thread-safe reentrant const Problem::evaluate).
     // - Commits worker scores in strict deterministic slot order 0..k-1 and preserves pending batches across work splits:
-    //   produces BIT-FOR-BIT IDENTICAL trajectories to run(Budget(work)) across any num_threads >= 1 or budget split!
-    // - Under timed budgets (A03): dispatches at most one parallel wave of min(remaining_slots, num_threads) slots at a
-    //   time, checking evaluation_tick() before each wave so zero queued slots are launched after deadline expiration.
-    // - Under exceptions or nonfinite returns (A04): preserves all valid scores from the failed wave in batch_valid_
-    //   so resuming (even with a different thread count) evaluates ONLY the missing slots without re-evaluating valid ones!
+    //   produces BIT-FOR-BIT IDENTICAL ordered commit trajectories to run(Budget(work)) across any num_threads >= 1!
+    // - Under timed budgets (A03, R2-A04): reserves at most 1 parallel wave of <= min(remaining, effective_threads) slots
+    //   per deadline check; no new wave is reserved after deadline expiration is observed, while already-reserved slots
+    //   in the active wave (bounded by effective_threads) may start or finish after the deadline under OS preemption.
+    // - Under exceptions or nonfinite returns (A04, R2-B03): preserves all valid scores from the failed wave in
+    //   batch_valid_ so resuming (even with a different thread count or Budget(0) drain) commits valid results without
+    //   re-evaluating them and re-runs only the failed slots!
     void run_parallel(Budget& budget, std::size_t num_threads = 0) {
         if (ext_active_)
             throw std::logic_error("BatchBayesOpt::run_parallel cannot be called while an external ask() batch is active");
@@ -713,6 +796,8 @@ public:
         }
         budget.reset_poll();
         ensure_lhs();
+        drain_valid_internal_prefix();
+        if (budget.stopped() && evaluations > 0) return;
         const std::size_t effective_threads = std::min(num_threads, q_);
         const std::size_t n_workers = effective_threads - 1;
         BatchWorkerPool pool(n_workers);
@@ -721,11 +806,16 @@ public:
             if (pending_done_ >= pending_k_) {
                 bool from_lhs = false;
                 const std::size_t k = ask_internal({batch_x_.data(), q_ * n_}, q_, (evaluations > 0) ? &budget : nullptr, from_lhs);
-                if (k == 0) return;
+                if (k == 0) {
+            if (ext_active_)
+                throw std::logic_error("BatchBayesOpt::tell_batch(k=0) cannot close an active external batch; call cancel_ask()");
+            return;
+        }
                 pending_k_ = k;
                 pending_done_ = 0;
                 pending_had_best_ = has_best_;
                 pending_prev_best_ = best_score_;
+                pending_from_lhs_ = from_lhs;
                 std::fill(batch_valid_.begin(), batch_valid_.begin() + k, 0);
             }
 
@@ -734,12 +824,13 @@ public:
                 while (pending_done_ < pending_k_ && batch_valid_[pending_done_]) {
                     commit_sample_validated(View<const double>{batch_x_.data() + pending_done_ * n_, n_},
                                             batch_scores_[pending_done_]);
+                    ++internal_evaluations;
                     batch_valid_[pending_done_] = 0;
                     ++pending_done_;
                 }
                 if (pending_done_ >= pending_k_) break;
 
-                // Under timed budgets, dispatch at most 1 parallel wave (<= effective_threads) so queued slots never start late.
+                // Under timed budgets, reserve at most 1 parallel wave (<= effective_threads) per deadline check.
                 // Under fixed work budgets, dispatch all remaining un-evaluated slots in one pool barrier.
                 const std::size_t wave_limit = budget.is_timed() ? effective_threads : (pending_k_ - pending_done_);
                 std::size_t wave_cnt = 0;
@@ -764,14 +855,16 @@ public:
                 while (pending_done_ < pending_k_ && batch_valid_[pending_done_]) {
                     commit_sample_validated(View<const double>{batch_x_.data() + pending_done_ * n_, n_},
                                             batch_scores_[pending_done_]);
+                    ++internal_evaluations;
                     batch_valid_[pending_done_] = 0;
                     ++pending_done_;
                 }
             }
 
-            finish_batch(pending_had_best_, pending_prev_best_);
+            finish_batch(pending_had_best_, pending_prev_best_, pending_from_lhs_);
             pending_k_ = 0;
             pending_done_ = 0;
+            pending_from_lhs_ = false;
             fallback_pending_ = 0;
         }
     }

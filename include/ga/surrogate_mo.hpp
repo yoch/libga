@@ -31,12 +31,15 @@ struct SurrogateMoeadConfig {
 
 // Surrogate-Assisted MOEA/D (SA-MOEA/D): combines normalized MOEA/D Tchebycheff decomposition with M independent
 // standardized RankGpModel surrogates (one per objective). Screens K mixed DE/SBX trial candidates per subproblem
-// via standardized LCB Tchebycheff scalarization anchored at warped_target_of(ideal_[j]), and replaces neighbors
-// using overflow-/subnormal-safe ideal/nadir-normalized Tchebycheff comparison with Pareto dominance tie-breaking (A07, E03).
+// via standardized LCB Tchebycheff scalarization anchored at warped_target_of(ideal_[j]) (a positive-scale-invariant
+// GP-dispersion heuristic distinct from ideal/nadir scaling, R2-D01), and replaces neighbors using overflow-/subnormal-safe
+// ideal/nadir-normalized Tchebycheff comparison (nadir computed over population U {candidate} as a shared comparison
+// scale, R2-D02) with Pareto dominance tie-breaking (A07, E03).
 // - Zero hot-loop allocations; NaN pre-fill partial-output rejection; scale-invariant normalized replacement across
-//   heterogeneous objective scales (e.g. 1e-100 vs 1e100); full-phase interruptible multi-GP refits (screening
-//   active strictly when all_gps_ready(), E05); evaluation_tick() immediately before evaluate_multi();
-//   evaluation-level anti-starvation fallback; bit-exact chunk-invariant resume on fixed work budgets.
+//   heterogeneous objective scales (e.g. 1e-100 vs 1e100); per-GP full-phase interruptible refits (screening active
+//   strictly when all_gps_ready(), E05); cooperative deadline checkpoints during candidate generation both with and
+//   without surrogate screening (R2-D05, zero clock reads on fixed work budgets); evaluation_tick() immediately before
+//   evaluate_multi(); evaluation-level anti-starvation fallback; bit-exact chunk-invariant resume on fixed work budgets.
 // ContinuousMultiObjProblem concept (minimization of M >= 2 objectives):
 //   - size() const noexcept, num_objectives() const noexcept
 //   - lower(size_t d) const noexcept, upper(size_t d) const noexcept
@@ -280,6 +283,7 @@ public:
                 const std::size_t rand_pick = (!use_surr && n_trials > 1) ? rng_.index(n_trials) : 0;
                 const std::size_t screen_mask = (gps_[0].fitted_size() >= 256 || m_ >= 8)
                     ? 0 : ((gps_[0].fitted_size() >= 96 || m_ >= 4) ? 3 : 15);
+                const std::size_t trial_mask = use_surr ? screen_mask : ((n_ >= 64) ? 7 : 31);
                 if (use_surr) {
                     // Anchor screening at the true historical ideal_[j] mapped into each GP's standardized space (A07)
                     for (std::size_t j = 0; j < m_; ++j) {
@@ -292,7 +296,7 @@ public:
                 bool aborted_screen = false;
 
                 for (std::size_t tc = 0; tc < n_trials; ++tc) {
-                    if (use_surr && (tc & screen_mask) == screen_mask && budget.deadline_expired()) {
+                    if (n_trials > 1 && (tc & trial_mask) == trial_mask && budget.deadline_expired()) {
                         aborted_screen = true;
                         break;
                     }

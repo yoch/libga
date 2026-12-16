@@ -1,6 +1,6 @@
 # libga V5 + V6: Sparse TSP Scaling ($N \le 15{,}000$), sep-CMA-ES, MO/QD, Rank-GP Surrogates, and 5 New Applications (PFSP, VRPTW, GCP, Ranking, Surrogate)
 
-Built on top of **hardened V4** (Rounds 1 + 2 + Final), this generation extends `libga` to **10 CLI applications** and **3 surrogate-assisted engines** on the same machine (`macOS-27.2.1-arm64-arm-64bit-Mach-O`, `Apple clang version 21.0.0 (clang-2100.5.3.3)`, `Release -std=c++17 -O3 -Werror`), with **zero allocations inside the hot loop** verified on 100% of trials and end-to-end consistency verified across all sources (`headers`, `apps`, `tests`, scripts: `sources_digest: 90c9581c07190197`), all 6 declared binaries, all 8 corpora, canonical campaign manifests, and witness solutions independently recomputed in Python.
+Built on top of **hardened V4** (Rounds 1 + 2 + Final), this generation extends `libga` to **10 CLI applications** and **3 surrogate-assisted engines** on the same machine (`macOS-27.2.1-arm64-arm-64bit-Mach-O`, `Apple clang version 21.0.0 (clang-2100.5.3.3)`, `Release -std=c++17 -O3 -Werror`), with **zero allocations inside the hot loop** verified on 100% of trials and end-to-end consistency verified across all sources (`headers`, `apps`, `tests`, scripts: `sources_digest: 788318c578a09150`), all 6 declared binaries, all 8 corpora, canonical campaign manifests, and witness solutions independently recomputed in Python.
 
 ## V5 + V6 Features and Audit Hardening (Rounds 1 + 2)
 
@@ -20,8 +20,8 @@ Built on top of **hardened V4** (Rounds 1 + 2 + Final), this generation extends 
 
 | Instance | Cities | Budget | Multistart LK local | V5+V6 GA (gain %) | GPX2 successes | Allocs |
 |---|---:|---:|---:|---:|---:|---:|
-| `sparse-uniform-2500` | 2500 | 1.5 s × 3 | 373122.1 | **368447.8 (+1.253%)** | 419 | 0 |
-| `sparse-uniform-4000` | 4000 | 2.0 s × 3 | 469456.5 | **466204.4 (+0.693%)** | 294 | 0 |
+| `sparse-uniform-2500` | 2500 | 1.5 s × 3 | 373122.1 | **367977.1 (+1.379%)** | 459 | 0 |
+| `sparse-uniform-4000` | 4000 | 2.0 s × 3 | 469456.5 | **466003.0 (+0.736%)** | 323 | 0 |
 
 ## 2. New Combinatorial Solvers (PFSP, VRPTW, GCP — Independently Verified)
 
@@ -29,8 +29,8 @@ Built on top of **hardened V4** (Rounds 1 + 2 + Final), this generation extends 
 |---|---|---|---|---:|
 | PFSP `pfsp-50x10` (50×10) | 0.25 s × 5 | No LS: 2902.8 | **2888.2 (+0.502%, min 2875)** | 0 |
 | PFSP `pfsp-100x10` (100×10) | 0.40 s × 5 | No LS: 5780.4 | **5781.2 (-0.014%, min 5779)** | 0 |
-| VRPTW `vrptw-solomon50` ($N=50, Q=140$) | 0.30 s × 5 | No LS: 896.5 (5/5 feasible) | **857.6 (+4.319%, min 857.6)**, 7.0 routes, **5/5 feasible** | 0 |
-| VRPTW `vrptw-solomon100` ($N=100, Q=160$) | 0.60 s × 5 | No LS: 1751.1 (5/5 feasible) | **1519.3 (+13.193%, min 1517.8)**, 12.0 routes, **5/5 feasible** | 0 |
+| VRPTW `vrptw-solomon50` ($N=50, Q=140$) | 0.30 s × 5 | No LS: 895.7 (5/5 feasible) | **857.6 (+4.236%, min 857.6)**, 7.0 routes, **5/5 feasible** | 0 |
+| VRPTW `vrptw-solomon100` ($N=100, Q=160$) | 0.60 s × 5 | No LS: 1749.1 (5/5 feasible) | **1519.3 (+13.098%, min 1517.8)**, 12.0 routes, **5/5 feasible** | 0 |
 | GCP `gcp-120-k10` ($V=120, E=2725, K=10$) | 0.30 s × 5 | Uniform: 0.0 (5/5 at 0); Tabu only: 0.0 | **HEA GPX+TabuCol: 0.0 conflicts (5/5 at 0)** | 0 |
 | GCP `gcp-dsjc140-k18` ($V=140, E=4887, K=18$) | 0.60 s × 5 | Uniform: 1.4 (0/5 at 0); Tabu only: 6.0 | **HEA GPX+TabuCol: 1.0 conflicts (0/5 at 0)** | 0 |
 

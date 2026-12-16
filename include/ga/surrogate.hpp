@@ -256,7 +256,8 @@ public:
     // Exact committed nugget of the active fitted snapshot when ready(), or 0.0 when !ready().
     double active_nugget() const noexcept { return ready() ? active_nugget_ : 0.0; }
     double y_min_warped() const noexcept { return ready() ? y_min_warped_ : 0.0; }
-    // True when ready() and all observations in the active snapshot were identically constant (all transforms).
+    // True when ready() and the active snapshot has degenerate/constant targets (exact target equality on rank_normal,
+    // or identical / numerically degenerate transformed span or variance on standardized/bilog_standardized; R2-C02).
     bool is_constant_snapshot() const noexcept { return ready() && std_is_const_; }
     TargetTransform transform() const noexcept { return cfg_.transform; }
     FitStatus last_fit_status() const noexcept { return last_fit_status_; }

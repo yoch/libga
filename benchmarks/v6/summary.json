@@ -1,6 +1,6 @@
 {
-  "provenance_headers_digest": "51d82ebf903be83f2bacc4fa6d8916443fbd54a33af7819968b6fa5d09649be8",
-  "provenance_sources_digest": "90c9581c071901972db65bd6403d25e0ebb5e59250a9bbb78c28b7d546672fd9",
+  "provenance_headers_digest": "776ec8b90e07408ac53be0deaf0c2fdf93d596bc2492d493e7fd4e2ee41973f9",
+  "provenance_sources_digest": "788318c578a091500be44d8dfd82871d7fff97063e8b60d0d4c175bd7cf9ab0d",
   "tsp_sha256": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
   "binaries_sha256": {
     "tsp": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
@@ -19,9 +19,9 @@
       "seconds": 1.5,
       "seeds": 3,
       "local_mean": 373122.1019777985,
-      "ga_mean": 368447.8409467568,
-      "mean_gain_percent": 1.2527114154683845,
-      "mean_gpx_success": 418.6666666666667,
+      "ga_mean": 367977.10361724475,
+      "mean_gain_percent": 1.3788492845298668,
+      "mean_gpx_success": 459.3333333333333,
       "sparse": true,
       "zero_hot_allocations": true
     },
@@ -32,9 +32,9 @@
       "seconds": 2.0,
       "seeds": 3,
       "local_mean": 469456.4557155366,
-      "ga_mean": 466204.3700214456,
-      "mean_gain_percent": 0.6927040339981816,
-      "mean_gpx_success": 294,
+      "ga_mean": 466003.0438409926,
+      "mean_gain_percent": 0.7355809737603747,
+      "mean_gpx_success": 323,
       "sparse": true,
       "zero_hot_allocations": true
     }
@@ -76,9 +76,9 @@
       "full_min_dist": 857.6310549377982,
       "full_mean_routes": 7,
       "feasible_runs": 5,
-      "no_ls_mean_dist": 896.4859582852324,
+      "no_ls_mean_dist": 895.6956789167544,
       "no_ls_feasible_runs": 5,
-      "mean_gain_percent": 4.319365615081838,
+      "mean_gain_percent": 4.235876778080692,
       "zero_hot_allocations": true
     },
     {
@@ -91,9 +91,9 @@
       "full_min_dist": 1517.8069307233773,
       "full_mean_routes": 12,
       "feasible_runs": 5,
-      "no_ls_mean_dist": 1751.1018490589454,
+      "no_ls_mean_dist": 1749.061836155119,
       "no_ls_feasible_runs": 5,
-      "mean_gain_percent": 13.192993826474131,
+      "mean_gain_percent": 13.097697770558122,
       "zero_hot_allocations": true
     }
   ],

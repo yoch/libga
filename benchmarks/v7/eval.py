@@ -222,7 +222,17 @@ def main() -> None:
                     r['all_eval_hv'] = float(hv2d(all_pts, ref_pt[0], ref_pt[1]))
                     r['all_eval_igd_plus'] = float(igd_plus(all_pts, tf200))
                     r['all_pareto_size'] = len(all_pts)
+                    adm_pts = [tuple(f) for f in r['admissible_pareto']['f']]
+                    r['admissible_pareto_size'] = len(adm_pts)
+                    if r['completed_before_deadline'] > 0 and adm_pts:
+                        r['admissible_hv'] = float(hv2d(adm_pts, ref_pt[0], ref_pt[1]))
+                        r['admissible_igd_plus'] = float(igd_plus(adm_pts, tf200))
+                    else:
+                        r['admissible_hv'] = None
+                        r['admissible_igd_plus'] = None
                     runs.append(r)
+                adm_hvs = [r['admissible_hv'] for r in runs if r['admissible_hv'] is not None]
+                adm_igds = [r['admissible_igd_plus'] for r in runs if r['admissible_igd_plus'] is not None]
                 samo_timed_rows.append({
                     'benchmark': bm,
                     'cost_us': cost_us,
@@ -230,7 +240,12 @@ def main() -> None:
                     'solver': solver,
                     'ref_point': list(ref_pt),
                     'runs': runs,
+                    'admissible_runs': len(adm_hvs),
+                    'mean_completed_before_deadline': float(statistics.mean(r['completed_before_deadline'] for r in runs)),
+                    'total_started_after_deadline': int(sum(r['started_after_deadline'] for r in runs)),
                     'mean_evaluations': float(statistics.mean(r['evaluations'] for r in runs)),
+                    'mean_admissible_hv': float(statistics.mean(adm_hvs)) if adm_hvs else None,
+                    'mean_admissible_igd_plus': float(statistics.mean(adm_igds)) if adm_igds else None,
                     'mean_all_eval_hv': float(statistics.mean(r['all_eval_hv'] for r in runs)),
                     'mean_all_eval_igd_plus': float(statistics.mean(r['all_eval_igd_plus'] for r in runs)),
                     'mean_overshoot_ms': float(statistics.mean(r['overshoot_ms'] for r in runs)),

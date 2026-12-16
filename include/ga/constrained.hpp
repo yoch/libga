@@ -412,8 +412,10 @@ struct ConstrainedBayesOptConfig {
 // - Constant-plateau escape (A06): when !has_feasible_ and any constraint GP observes a flat infeasible plateau
 //   (is_constant_snapshot() && log_prob_leq(0) < 0), switches candidate generation to global space-filling +
 //   maximum latent GP uncertainty exploration (argmax sum_k sd_k(x)) until a non-constant signal or feasible point is found.
-// - Zero hot-loop allocations; full-phase interruptible GP fits; evaluation_tick() immediately before evaluation;
-//   intermediate multi-constraint screening checkpoints for K >= 8 (B07); NaN pre-fill partial-output rejection.
+// - Zero hot-loop allocations; per-GP full-phase interruptible refits (each individual GP snapshot is preserved or
+//   cleanly invalidated independently on cancellation — not a cross-GP atomic transaction, so mixed snapshot ages may
+//   exist temporarily until all GPs refit, R2-C03); evaluation_tick() immediately before evaluation; intermediate
+//   multi-constraint screening checkpoints for K >= 8 (B07); NaN pre-fill partial-output rejection.
 template<class ConstrainedProblem, Objective Direction = Objective::minimize> class ConstrainedBayesOpt {
     ConstrainedProblem& problem_;
     ConstrainedBayesOptConfig cfg_;

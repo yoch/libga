@@ -7391,7 +7391,8 @@ static int audit_v7_r1() {
     // 2. A03 + A04 + D03: Wave-level parallel deadlines, lossless exception recovery & full ordered trajectory parity
     // =========================================================================
     {
-        // A03: q=8, threads=2 with 6 ms objective & 8 ms timed budget -> AT MOST 1 wave (2 evals) launched, 0 late wave starts!
+        // A03 + R2-A04: q=8, threads=2 with 6 ms objective & 8 ms timed budget -> cooperative wave dispatch reserves
+        // at most <= 2 waves (<= 4 evals); active-wave late starts under OS scheduling are bounded by effective_threads (2).
         struct TimedProbe {
             using Clk = ga::Budget::Clock;
             Clk::time_point deadline;
@@ -7416,10 +7417,11 @@ static int audit_v7_r1() {
             ga::surrogate::BatchBayesOpt<const TimedProbe> opt(tp, 1201, cfg);
             ga::Budget bt(t0, 0.008);
             opt.run_parallel(bt, 2);
-            // Wave 1 has at most 2 slots (<= num_threads=2); wave 2 MUST NOT launch after deadline!
-            CHECK(tp.total_calls.load() <= 4 && tp.started_after.load() == 0);
+            // At 6 ms/eval and 8 ms budget, wave 1 (2 slots) runs and wave 2 (2 slots) may reserve before t=8ms;
+            // waves 3..4 MUST NOT launch (total <= 4), and any OS-preempted late start is bounded by effective_threads=2.
+            CHECK(tp.total_calls.load() >= 2 && tp.total_calls.load() <= 4 && tp.started_after.load() <= 2);
             CHECK(opt.evaluations == static_cast<std::uint64_t>(tp.total_calls.load()));
-            CHECK(opt.eval_attempts == opt.eval_succeeded + opt.eval_failed);
+            CHECK(opt.internal_evaluations == opt.eval_succeeded && opt.eval_attempts == opt.eval_succeeded + opt.eval_failed);
             // Resume with a different thread count (4 -> 1) completes the remaining LHS slots cleanly!
             const auto rem = 8 - opt.evaluations;
             ga::Budget b_rem(rem);
@@ -7790,6 +7792,383 @@ static int audit_v7_r1() {
     return 0;
 }
 
+static int audit_v7_r2() {
+    // =========================================================================
+    // 1. R2-A01: Strict ordered Ask/Tell proposition identity & zero-mutation rejection
+    // =========================================================================
+    {
+        struct Quad2 {
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return  2.0; }
+            double evaluate(ga::View<const double> x) const noexcept { return x[0] * x[0] + 2.0 * x[1] * x[1]; }
+        };
+        Quad2 prob;
+        ga::surrogate::BatchBayesOptConfig cfg;
+        cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 16;
+        ga::surrogate::BatchBayesOpt<const Quad2> o_seq(prob, 2101, cfg), o_bat(prob, 2101, cfg);
+        std::vector<double> bx(8, 0.0), bs(4, 0.0);
+        const std::size_t k = o_seq.ask({bx.data(), 8}, 4);
+        CHECK(k == 4 && o_seq.has_active_external() && o_seq.active_external_remaining() == 4);
+        std::vector<double> bx_saved = bx;
+
+        // Caller mutating ask() buffer must NOT bypass internal proposition copy
+        bx[0] = (bx[0] > 0.0) ? -1.5 : 1.5;
+        bool threw_mut = false;
+        try { o_seq.tell({bx.data(), 2}, 1.0); } catch (std::invalid_argument const&) { threw_mut = true; }
+        CHECK(threw_mut && o_seq.evaluations == 0 && o_seq.active_external_remaining() == 4);
+
+        // Foreign in-bounds point E rejected with zero mutation
+        const double foreign[2] = {0.123456, -0.654321};
+        bool threw_foreign = false;
+        try { o_seq.tell({foreign, 2}, 0.5); } catch (std::invalid_argument const&) { threw_foreign = true; }
+        CHECK(threw_foreign && o_seq.evaluations == 0 && o_seq.active_external_remaining() == 4);
+
+        // Out-of-order slot B before A rejected with zero mutation
+        bool threw_ooo = false;
+        try { o_seq.tell({bx_saved.data() + 2, 2}, 0.5); } catch (std::invalid_argument const&) { threw_ooo = true; }
+        CHECK(threw_ooo && o_seq.evaluations == 0 && o_seq.active_external_remaining() == 4);
+
+        // tell_batch with tampered middle slot [A, E, C, D] or repeated [A, A, C, D] rejected with zero mutation
+        std::vector<double> bad_mid = bx_saved;
+        bad_mid[2] = foreign[0]; bad_mid[3] = foreign[1];
+        for (std::size_t i = 0; i < 4; ++i) bs[i] = prob.evaluate({bx_saved.data() + i * 2, 2});
+        bool threw_tb_mid = false;
+        try { o_seq.tell_batch({bad_mid.data(), 8}, {bs.data(), 4}, 4); } catch (std::invalid_argument const&) { threw_tb_mid = true; }
+        CHECK(threw_tb_mid && o_seq.evaluations == 0 && o_seq.active_external_remaining() == 4);
+
+        std::vector<double> bad_rep = bx_saved;
+        bad_rep[2] = bx_saved[0]; bad_rep[3] = bx_saved[1];
+        bool threw_tb_rep = false;
+        try { o_seq.tell_batch({bad_rep.data(), 8}, {bs.data(), 4}, 4); } catch (std::invalid_argument const&) { threw_tb_rep = true; }
+        CHECK(threw_tb_rep && o_seq.evaluations == 0 && o_seq.active_external_remaining() == 4);
+
+        // Accept A, then reject repeated A, then complete B, C, D in order
+        o_seq.tell({bx_saved.data(), 2}, bs[0]);
+        CHECK(o_seq.evaluations == 1 && o_seq.external_observations == 1 && o_seq.active_external_remaining() == 3);
+        bool threw_dup = false;
+        try { o_seq.tell({bx_saved.data(), 2}, bs[0]); } catch (std::invalid_argument const&) { threw_dup = true; }
+        CHECK(threw_dup && o_seq.evaluations == 1 && o_seq.active_external_remaining() == 3);
+        for (std::size_t i = 1; i < 4; ++i) o_seq.tell({bx_saved.data() + i * 2, 2}, bs[i]);
+        CHECK(!o_seq.has_active_external() && o_seq.evaluations == 4 && o_seq.batches_completed == 1);
+
+        // Exact parity between 4 ordered tell() calls and 1 tell_batch() call
+        std::vector<double> bx2(8, 0.0);
+        CHECK(o_bat.ask({bx2.data(), 8}, 4) == 4 && bx2 == bx_saved);
+        o_bat.tell_batch({bx2.data(), 8}, {bs.data(), 4}, 4);
+        CHECK(!o_bat.has_active_external() && o_bat.evaluations == o_seq.evaluations &&
+              o_bat.external_observations == o_seq.external_observations &&
+              o_bat.batches_completed == o_seq.batches_completed && o_bat.best_score() == o_seq.best_score());
+
+        // Cancel batch 2 and verify stale point from cancelled batch 2 is rejected during batch 3
+        std::vector<double> b_cancel(8, 0.0), b_next(8, 0.0);
+        CHECK(o_seq.ask({b_cancel.data(), 8}, 4) == 4);
+        // P3-1: tell_batch(k=0) MUST throw logic_error while external batch is active
+        bool threw_k0 = false;
+        try { o_seq.tell_batch({b_cancel.data(), 8}, {bs.data(), 4}, 0); } catch (std::logic_error const&) { threw_k0 = true; }
+        CHECK(threw_k0 && o_seq.has_active_external());
+        o_seq.tell({b_cancel.data(), 2}, prob.evaluate({b_cancel.data(), 2}));
+        o_seq.cancel_ask();
+        CHECK(!o_seq.has_active_external() && o_seq.evaluations == 5 && o_seq.batches_completed == 2);
+        CHECK(o_seq.ask({b_next.data(), 8}, 4) >= 1);
+        // Submitting already-consumed slot 0 from cancelled batch must be rejected by new batch!
+        bool threw_stale = false;
+        try { o_seq.tell({b_cancel.data(), 2}, 1.0); } catch (std::invalid_argument const&) { threw_stale = true; }
+        CHECK(threw_stale && o_seq.evaluations == 5);
+        o_seq.cancel_ask();
+    }
+
+    // =========================================================================
+    // 2. R2-A02: Exact LHS cursor rollback after intra-batch deduplication (2- & 3-value domains)
+    // =========================================================================
+    {
+        struct TinyDomain {
+            double lo, hi;
+            std::size_t size() const noexcept { return 1; }
+            double lower(std::size_t) const noexcept { return lo; }
+            double upper(std::size_t) const noexcept { return hi; }
+            double evaluate(ga::View<const double> x) const noexcept { return x[0] - lo; }
+        };
+        const double v0 = 1.0;
+        const double v1 = std::nextafter(v0, 2.0);
+        const double v2 = std::nextafter(v1, 2.0);
+        for (double hi : {v1, v2}) {
+            TinyDomain td{v0, hi};
+            ga::surrogate::BatchBayesOptConfig cfg;
+            cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 8;
+            ga::surrogate::BatchBayesOpt<const TinyDomain> opt(td, 2201, cfg);
+            std::vector<double> bx(4, 0.0);
+            const std::size_t k0 = opt.ask({bx.data(), 4}, 4);
+            CHECK(k0 >= 2 && k0 <= 3); // strictly deduplicated within batch (2 or 3 distinct values)
+            std::vector<double> first_ask(bx.begin(), bx.begin() + k0);
+            for (std::size_t i = 0; i < k0; ++i)
+                for (std::size_t j = i + 1; j < k0; ++j)
+                    CHECK(first_ask[i] != first_ask[j]);
+
+            // Cancel after 0 received -> next ask() re-emits IDENTICAL deduplicated batch
+            opt.cancel_ask();
+            const std::size_t k1 = opt.ask({bx.data(), 4}, 4);
+            CHECK(k1 == k0 && std::equal(first_ask.begin(), first_ask.end(), bx.begin()));
+
+            // Receive slot 0 only, then cancel -> next ask() MUST start at exact unreceived slot 1 (never re-emitting slot 0 first!)
+            opt.tell({&first_ask[0], 1}, td.evaluate({&first_ask[0], 1}));
+            opt.cancel_ask();
+            const std::size_t k2 = opt.ask({bx.data(), 4}, 4);
+            CHECK(k2 >= 1 && bx[0] == first_ask[1]);
+            if (k0 == 3 && k2 >= 2) CHECK(bx[1] == first_ask[2]);
+
+            // Partial tell_batch(k=1) rolls back identically to slot 1 -> resume via run() and run_parallel() cleanly
+            const double s_b0 = td.evaluate({&bx[0], 1});
+            opt.tell_batch({bx.data(), 1}, {&s_b0, 1}, 1);
+            CHECK(!opt.has_active_external() && opt.evaluations == 2);
+            ga::Budget b_seq(3), b_par(3);
+            opt.run(b_seq);
+            CHECK(opt.evaluations == 5);
+            opt.run_parallel(b_par, 2);
+            CHECK(opt.evaluations == 8 && opt.has_best());
+        }
+    }
+
+    // =========================================================================
+    // 3. R2-B02: Consistent idle warm-start (tell vs tell_batch) & counter invariants
+    // =========================================================================
+    {
+        struct Sphere3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -1.0; }
+            double upper(std::size_t) const noexcept { return  1.0; }
+            double evaluate(ga::View<const double> x) const noexcept { return x[0]*x[0] + x[1]*x[1] + x[2]*x[2]; }
+        };
+        Sphere3 sp;
+        ga::surrogate::BatchBayesOptConfig cfg;
+        cfg.batch_size = 4; cfg.init_samples = 4; cfg.candidates_per_step = 16;
+        ga::surrogate::BatchBayesOpt<const Sphere3> o_t(sp, 2301, cfg), o_tb(sp, 2301, cfg);
+        const double wx[12] = {0.1, 0.2, 0.3, -0.5, 0.4, 0.1, 0.0, -0.2, 0.6, 0.3, -0.1, -0.4};
+        double ws[4];
+        for (int i = 0; i < 4; ++i) ws[i] = sp.evaluate({wx + i * 3, 3});
+        for (int i = 0; i < 4; ++i) o_t.tell({wx + i * 3, 3}, ws[i]);
+        o_tb.tell_batch({wx, 12}, {ws, 4}, 4);
+        // Idle warm-start MUST NOT mutate batches_completed or trust region; both paths MUST be bit-identical
+        CHECK(o_t.batches_completed == 0 && o_tb.batches_completed == 0);
+        CHECK(o_t.external_observations == 4 && o_tb.external_observations == 4);
+        CHECK(o_t.internal_evaluations == 0 && o_tb.internal_evaluations == 0);
+        CHECK(o_t.evaluations == 4 && o_tb.evaluations == 4 && o_t.best_score() == o_tb.best_score());
+        ga::Budget b1(12), b2(12);
+        o_t.run(b1); o_tb.run(b2);
+        CHECK(o_t.evaluations == 16 && o_tb.evaluations == 16);
+        CHECK(o_t.internal_evaluations == 12 && o_t.external_observations == 4);
+        CHECK(o_t.eval_attempts == 12 && o_t.eval_succeeded == 12 && o_t.eval_failed == 0);
+        CHECK(o_t.best_score() == o_tb.best_score() && o_t.batches_completed == o_tb.batches_completed);
+    }
+
+    // =========================================================================
+    // 4. R2-B01 + R2-B05: End-to-end exclude_history_duplicates & large batch sizes q=16, 32
+    // =========================================================================
+    {
+        struct Sphere3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -1.0; }
+            double upper(std::size_t) const noexcept { return  1.0; }
+            double evaluate(ga::View<const double> x) const noexcept { return x[0]*x[0] + x[1]*x[1] + x[2]*x[2]; }
+        };
+        Sphere3 sp;
+        ga::surrogate::BatchBayesOptConfig cfg;
+        cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 32;
+        cfg.exclude_history_duplicates = true;
+        ga::surrogate::BatchBayesOpt<const Sphere3> opt(sp, 2401, cfg);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(24);
+        opt.run(b);
+        CHECK(ga::alloc::current() == a0 && opt.evaluations == 24 && opt.has_best());
+
+        // Large batch sizes q=16 and q=32: pairwise distinct slots and zero hot-loop allocations
+        for (std::size_t q_big : {std::size_t(16), std::size_t(32)}) {
+            ga::surrogate::BatchBayesOptConfig bcfg;
+            bcfg.batch_size = q_big; bcfg.init_samples = q_big; bcfg.candidates_per_step = q_big * 2;
+            ga::surrogate::BatchBayesOpt<const Sphere3> bo(sp, 2410 + q_big, bcfg);
+            const auto ab = ga::alloc::current();
+            ga::Budget bb(q_big * 2);
+            bo.run(bb);
+            CHECK(ga::alloc::current() == ab && bo.evaluations == q_big * 2 && bo.batches_completed == 2);
+        }
+    }
+
+    // =========================================================================
+    // 5. R2-B03: Simultaneous first/last slot faults, non-contiguous valid slots, Budget(0) drain, serial<->parallel resume
+    // =========================================================================
+    {
+        // Probe exact LHS slots for batch 2 using an identical twin seed so slot faults are 100% deterministic!
+        struct ExactSlotProb {
+            mutable std::atomic<int> calls{0};
+            double fail_x0 = -1.0, fail_x1 = -1.0;
+            mutable std::atomic<bool> armed{false};
+            std::size_t size() const noexcept { return 1; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate(ga::View<const double> x) const {
+                calls.fetch_add(1, std::memory_order_relaxed);
+                if (armed.load(std::memory_order_relaxed) && (x[0] == fail_x0 || x[0] == fail_x1))
+                    throw std::runtime_error("deterministic slot fault");
+                return (x[0] - 0.5) * (x[0] - 0.5);
+            }
+        };
+        std::vector<double> b1(4, 0.0), b2(4, 0.0);
+        {
+            ExactSlotProb probe;
+            ga::surrogate::BatchBayesOptConfig cfg; cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 8;
+            ga::surrogate::BatchBayesOpt<const ExactSlotProb> twin(probe, 2501, cfg);
+            CHECK(twin.ask({b1.data(), 4}, 4) == 4);
+            double s1[4]; for (int i = 0; i < 4; ++i) s1[i] = probe.evaluate({&b1[i], 1});
+            twin.tell_batch({b1.data(), 4}, {s1, 4}, 4);
+            CHECK(twin.ask({b2.data(), 4}, 4) == 4);
+            twin.cancel_ask();
+        }
+        // Case A: Batch 2 has valid prefix [0,1], failing slot 2, valid non-contiguous slot 3 -> Budget(0) drains [0,1] with 0 evals!
+        {
+            ExactSlotProb sp;
+            sp.fail_x0 = b2[2];
+            ga::surrogate::BatchBayesOptConfig cfg; cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 8;
+            ga::surrogate::BatchBayesOpt<const ExactSlotProb> opt(sp, 2501, cfg);
+            ga::Budget b_first(4);
+            opt.run_parallel(b_first, 2);
+            CHECK(opt.evaluations == 4 && opt.batches_completed == 1);
+            sp.armed.store(true);
+            ga::Budget b_second(4);
+            bool threw = false;
+            try { opt.run_parallel(b_second, 4); } catch (std::runtime_error const&) { threw = true; }
+            CHECK(threw && opt.evaluations == 4 && opt.eval_attempts == 8 && opt.eval_succeeded == 7 && opt.eval_failed == 1);
+            const int calls_before = sp.calls.load();
+            ga::Budget b_zero(0);
+            opt.run(b_zero); // Drains valid prefix [0, 1] with ZERO new calls!
+            CHECK(sp.calls.load() == calls_before && opt.evaluations == 6 && opt.internal_evaluations == 6 && opt.has_pending_internal());
+            sp.armed.store(false);
+            ga::Budget b_one(1);
+            opt.run_parallel(b_one, 2); // Evaluates ONLY slot 2, then commits slot 2 AND buffered slot 3!
+            CHECK(sp.calls.load() == calls_before + 1 && opt.evaluations == 8 && opt.internal_evaluations == 8 &&
+                  opt.eval_succeeded == 8 && opt.eval_failed == 1 && opt.eval_attempts == 9 && !opt.has_pending_internal());
+        }
+        // Case B: Simultaneous first (slot 0) AND last (slot 3) faults; middle slots [1,2] valid -> Budget(0) drains 0,
+        // serial Budget(1) runs slot 0 and commits [0,1,2], parallel Budget(1) runs slot 3 and closes batch!
+        {
+            ExactSlotProb sp;
+            sp.fail_x0 = b2[0]; sp.fail_x1 = b2[3];
+            ga::surrogate::BatchBayesOptConfig cfg; cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 8;
+            ga::surrogate::BatchBayesOpt<const ExactSlotProb> opt(sp, 2501, cfg);
+            ga::Budget b_first(4);
+            opt.run(b_first);
+            sp.armed.store(true);
+            ga::Budget b_second(4);
+            bool threw = false;
+            try { opt.run_parallel(b_second, 4); } catch (std::runtime_error const&) { threw = true; }
+            CHECK(threw && opt.evaluations == 4 && opt.eval_attempts == 8 && opt.eval_succeeded == 6 && opt.eval_failed == 2);
+            const int calls0 = sp.calls.load();
+            ga::Budget b_zero(0);
+            opt.run_parallel(b_zero, 2); // Slot 0 still invalid -> 0 calls, 0 commits
+            CHECK(sp.calls.load() == calls0 && opt.evaluations == 4);
+            sp.armed.store(false);
+            ga::Budget b_one_a(1);
+            opt.run(b_one_a); // Serial resume evaluates ONLY slot 0 and commits [0, 1, 2]!
+            CHECK(sp.calls.load() == calls0 + 1 && opt.evaluations == 7 && opt.has_pending_internal());
+            ga::Budget b_one_b(1);
+            opt.run_parallel(b_one_b, 2); // Parallel resume evaluates ONLY slot 3 and closes batch!
+            CHECK(sp.calls.load() == calls0 + 2 && opt.evaluations == 8 && opt.internal_evaluations == 8 &&
+                  opt.eval_succeeded == 8 && opt.eval_failed == 2 && opt.eval_attempts == 10 && !opt.has_pending_internal());
+        }
+        // Case C: Serial run() throws on slot 1 -> parallel resume completes remaining slots cleanly
+        {
+            ExactSlotProb sp;
+            sp.fail_x0 = b1[1];
+            sp.armed.store(true);
+            ga::surrogate::BatchBayesOptConfig cfg; cfg.batch_size = 4; cfg.init_samples = 8; cfg.candidates_per_step = 8;
+            ga::surrogate::BatchBayesOpt<const ExactSlotProb> opt(sp, 2501, cfg);
+            ga::Budget b4(4);
+            bool threw = false;
+            try { opt.run(b4); } catch (std::runtime_error const&) { threw = true; }
+            CHECK(threw && opt.evaluations == 1 && opt.eval_attempts == 2 && opt.eval_succeeded == 1 && opt.eval_failed == 1);
+            sp.armed.store(false);
+            ga::Budget b3(3);
+            opt.run_parallel(b3, 3);
+            CHECK(opt.evaluations == 4 && opt.internal_evaluations == 4 && opt.eval_succeeded == 4 &&
+                  opt.eval_failed == 1 && opt.eval_attempts == 5 && !opt.has_pending_internal());
+        }
+    }
+
+    // =========================================================================
+    // 6. R2-C03: ConstrainedBayesOpt multi-GP partial cancellation & clean recovery
+    // =========================================================================
+    {
+        struct MultiCons8 {
+            std::size_t size() const noexcept { return 4; }
+            std::size_t num_constraints() const noexcept { return 8; }
+            double lower(std::size_t) const noexcept { return -1.0; }
+            double upper(std::size_t) const noexcept { return  1.0; }
+            double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+                double s = 0.0;
+                for (std::size_t i = 0; i < 4; ++i) s += x[i] * x[i];
+                for (std::size_t k = 0; k < 8; ++k) g[k] = s - (0.8 + 0.1 * double(k));
+                return s;
+            }
+        };
+        MultiCons8 mc;
+        ga::constrained::ConstrainedBayesOptConfig ccfg;
+        ccfg.init_samples = 12; ccfg.candidates_per_step = 32; ccfg.refit_interval = 1;
+        ga::constrained::ConstrainedBayesOpt<MultiCons8> cbo(mc, 2601, ccfg);
+        ga::Budget b_init(12);
+        cbo.run(b_init);
+        CHECK(cbo.evaluations == 12);
+        // Tight timed slice triggers partial multi-GP refit cancellation
+        ga::Budget b_tight(ga::Budget::Clock::now(), 0.00001);
+        cbo.run(b_tight);
+        CHECK(cbo.gp_fit_attempts == cbo.gp_fits + cbo.gp_fit_aborts + cbo.gp_fit_failures());
+        // Full recovery with fixed work budget
+        ga::Budget b_rec(10);
+        cbo.run(b_rec);
+        CHECK(cbo.evaluations >= 22 && cbo.has_best() &&
+              cbo.gp_fit_attempts == cbo.gp_fits + cbo.gp_fit_aborts + cbo.gp_fit_failures());
+    }
+
+    // =========================================================================
+    // 7. R2-D05: SA-MOEA/D non-surrogate candidate-generation deadline checkpoint (non-vacuous live expiry inside trial loop!)
+    // =========================================================================
+    {
+        struct Mo64 {
+            mutable std::uint64_t calls = 0;
+            std::size_t size() const noexcept { return 64; }
+            std::size_t num_objectives() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+                ++calls;
+                double s = 0.0; for (std::size_t i = 1; i < x.size; ++i) s += x[i];
+                f[0] = x[0];
+                f[1] = 1.0 + s / 63.0;
+            }
+        };
+        Mo64 prob;
+        ga::surrogate::SurrogateMoeadConfig scfg;
+        scfg.subproblems = 8; scfg.neighborhood = 3; scfg.pre_candidates = 8192;
+        scfg.use_surrogate_screening = false;
+        ga::surrogate::SurrogateMoeaD<Mo64> sm(prob, 2701, scfg);
+        ga::Budget b_init(8);
+        sm.run(b_init);
+        CHECK(sm.evaluations == 8 && prob.calls == 8 && sm.abandoned_steps == 0);
+        // Live tight timed budget MUST enter the candidate-generation loop and abort at trial_mask checkpoint!
+        for (int attempt = 0; attempt < 20 && sm.abandoned_steps == 0; ++attempt) {
+            const double sec = (attempt < 5) ? 0.0001 : ((attempt < 10) ? 0.0003 : 0.001);
+            ga::Budget b_tight(ga::Budget::Clock::now(), sec);
+            sm.run(b_tight);
+        }
+        CHECK(sm.abandoned_steps >= 1);
+        const std::uint64_t evals_before_res = sm.evaluations;
+        // Fixed work resume executes the fallback evaluation cleanly with zero clock reads
+        ga::Budget b_res(4);
+        sm.run(b_res);
+        CHECK(sm.evaluations == evals_before_res + 4 && prob.calls == sm.evaluations && sm.fallback_evals >= 1);
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -7812,6 +8191,7 @@ int main() {
     if (audit_v6_2_r2() != 0) return 1;
     if (audit_v7() != 0) return 1;
     if (audit_v7_r1() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + V7 + V7-R1).\n";
+    if (audit_v7_r2() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + V7 + V7-R1 + V7-R2).\n";
     return 0;
 }

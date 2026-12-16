@@ -767,7 +767,7 @@ def main() -> None:
             raise SystemExit(f'Authentic V6.2 missing-incumbent (score=null) result was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v62_authentic_missing_incumbent_null_score: PASS (R2-E03)')
 
-    # === PART 5: 27 V7 LIVE MUTATIONS + 1 POSITIVE ACCEPTANCE TEST ===
+    # === PART 5: 33 V7 LIVE MUTATIONS + 2 POSITIVE ACCEPTANCE TESTS ===
     # 1. Tampered V7 header on disk
     def mut_v7_hdr(sb: Path):
         p = sb / 'include/ga/constrained.hpp'
@@ -1006,12 +1006,20 @@ def main() -> None:
         p = sb / 'benchmarks/v7/results.json'
         d = json.loads(p.read_text())
         row = d['samo_timed'][0]
-        row['runs'][0]['evaluations'] = 10000
-        row['runs'][0]['real_eval_calls'] = 10000
-        row['runs'][0]['search_ms'] = 0.0
-        row['runs'][0]['eval_ms'] = 0.0
-        row['runs'][0]['overshoot_ms'] = 0.0
+        r0 = row['runs'][0]
+        r0['evaluations'] = 10000
+        r0['real_eval_calls'] = 10000
+        r0['recorded_evaluations'] = 10000
+        r0['started_before_deadline'] = 10000
+        r0['started_after_deadline'] = 0
+        r0['completed_before_deadline'] = 10000
+        r0['completed_after_deadline'] = 0
+        r0['search_ms'] = 0.0
+        r0['eval_ms'] = 0.0
+        r0['overshoot_ms'] = 0.0
         row['mean_evaluations'] = sum(r['evaluations'] for r in row['runs']) / len(row['runs'])
+        row['mean_completed_before_deadline'] = sum(r['completed_before_deadline'] for r in row['runs']) / len(row['runs'])
+        row['total_started_after_deadline'] = sum(r['started_after_deadline'] for r in row['runs'])
         row['mean_overshoot_ms'] = sum(r['overshoot_ms'] for r in row['runs']) / len(row['runs'])
         row['max_overshoot_ms'] = max(r['overshoot_ms'] for r in row['runs'])
         p.write_text(json.dumps(d))
@@ -1024,6 +1032,91 @@ def main() -> None:
         d['samo'][0]['mean_search_ms'] = 0.0001
         p.write_text(json.dumps(d))
     expect_rejected(run_v7_check, 'v7_samo_tampered_mean_search_ms', mut_v7_samo_search_ms)
+
+    # 28. Violated sequential straddling invariant ev - cb - sa > 1 in samo_timed (R2-A03)
+    def mut_v7_samo_straddle(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['samo_timed'][0]['runs'][0]
+        r0['completed_before_deadline'] = max(0, r0['evaluations'] - 3)
+        r0['completed_after_deadline'] = r0['evaluations'] - r0['completed_before_deadline']
+        r0['started_after_deadline'] = 0
+        r0['started_before_deadline'] = r0['evaluations']
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_timed_straddling_violation', mut_v7_samo_straddle)
+
+    # 29. Silent recording truncation in samo all-evaluated front (R2-E02)
+    def mut_v7_samo_trunc(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['samo'][0]['runs'][0]['recording_truncated'] = True
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_recording_truncated', mut_v7_samo_trunc)
+
+    # 30. Inconsistent eval_ms > search_ms timing decomposition (R2-E03)
+    def mut_v7_samo_eval_gt_search(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['samo'][0]['runs'][0]
+        r0['eval_ms'] = float(r0['search_ms']) * 3.0 + 5.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_eval_ms_exceeds_search_ms', mut_v7_samo_eval_gt_search)
+
+    # 31. Causal violation cb > sb (started_after == ev, completed_before == ev) in samo_timed (P1-1)
+    def mut_v7_samo_causal(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        row = d['samo_timed'][0]
+        r0 = row['runs'][0]
+        ev = r0['evaluations']
+        r0['started_before_deadline'] = 0
+        r0['started_after_deadline'] = ev
+        r0['completed_before_deadline'] = ev
+        r0['completed_after_deadline'] = 0
+        row['total_started_after_deadline'] = sum(r['started_after_deadline'] for r in row['runs'])
+        row['mean_completed_before_deadline'] = sum(r['completed_before_deadline'] for r in row['runs']) / len(row['runs'])
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_timed_causal_cb_gt_sb', mut_v7_samo_causal)
+
+    # 32. Forged admissible_pareto strictly dominating post-return all_pareto (P1-2)
+    def mut_v7_samo_adm_dom_all(sb: Path):
+        import math as _m
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        row = d['samo_timed'][0]
+        r0 = row['runs'][0]
+        xs = [[i / 9.0] + [0.0] * 9 for i in range(10)]
+        fs = [[x[0], 1.0 - _m.sqrt(x[0])] for x in xs]
+        r0['admissible_pareto'] = {'x': xs, 'f': fs}
+        r0['admissible_pareto_size'] = 10
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_timed_admissible_exceeds_all', mut_v7_samo_adm_dom_all)
+
+    # 33. Physically impossible completed_before_deadline exceeding deadline spin-wait window (P1-3)
+    def mut_v7_samo_cb_window(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        row = d['samo_timed'][0]  # 100 us, 15 ms budget
+        r0 = row['runs'][0]
+        r0['evaluations'] = 1000
+        r0['real_eval_calls'] = 1000
+        r0['recorded_evaluations'] = 1000
+        r0['started_before_deadline'] = 1000
+        r0['started_after_deadline'] = 0
+        r0['completed_before_deadline'] = 1000
+        r0['completed_after_deadline'] = 0
+        r0['eval_ms'] = 100.0
+        r0['search_ms'] = 105.0
+        r0['build_ms'] = 0.2
+        r0['front_extract_ms'] = 0.2
+        r0['wall_ms'] = 105.5
+        r0['overshoot_ms'] = 90.0
+        row['mean_evaluations'] = sum(r['evaluations'] for r in row['runs']) / len(row['runs'])
+        row['mean_completed_before_deadline'] = sum(r['completed_before_deadline'] for r in row['runs']) / len(row['runs'])
+        row['mean_overshoot_ms'] = sum(r['overshoot_ms'] for r in row['runs']) / len(row['runs'])
+        row['max_overshoot_ms'] = max(r['overshoot_ms'] for r in row['runs'])
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_timed_cb_exceeds_deadline_window', mut_v7_samo_cb_window)
 
     # Positive integrity check 4 (V7): authentically 0/5 feasible constrained solver (null aggregates) MUST BE ACCEPTED!
     with tempfile.TemporaryDirectory() as td_raw:
@@ -1064,7 +1157,62 @@ def main() -> None:
             raise SystemExit(f'Authentic unfavorable V7 infeasible row was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v7_authentic_infeasible_constrained_row: PASS (integrity != forced wins)')
 
-    print('All 106 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 27 V7 live) killed + 4 positive acceptance tests passed under python3 -O.')
+    # Positive integrity check 5 (R2-A03): physically valid samo_timed run with 1 straddling eval & 0 deadline-admissible
+    # points (empty admissible_pareto, null admissible HV/IGD+) MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        row = d['samo_timed'][0]  # zdt1 / 100 us / sa-moead
+        x1 = [0.5] + [0.0] * 9
+        f1 = [0.5, 1.0 - (0.5 ** 0.5)]
+        # 2D HV for single point (0.5, 1 - sqrt(0.5)) vs ref [1.1, 6.0]:
+        hv1 = (1.1 - f1[0]) * (6.0 - f1[1])
+        # Compute exact IGD+ via report.py helpers
+        import sys as _sys
+        _sys.path.insert(0, str(REPO / 'benchmarks/v7'))
+        import report as _v7rep
+        igd1 = float(_v7rep.igd_plus([tuple(f1)], _v7rep.true_pareto_front('zdt1', 200)))
+        for run in row['runs']:
+            run['evaluations'] = 1
+            run['real_eval_calls'] = 1
+            run['recorded_evaluations'] = 1
+            run['recording_truncated'] = False
+            run['started_before_deadline'] = 1
+            run['started_after_deadline'] = 0
+            run['completed_before_deadline'] = 0
+            run['completed_after_deadline'] = 1
+            run['build_ms'] = 0.1
+            run['eval_ms'] = 0.12
+            run['search_ms'] = 15.05
+            run['front_extract_ms'] = 0.05
+            run['wall_ms'] = 15.30
+            run['overshoot_ms'] = 0.05
+            run['admissible_pareto'] = {'x': [], 'f': []}
+            run['admissible_pareto_size'] = 0
+            run['admissible_hv'] = None
+            run['admissible_igd_plus'] = None
+            run['all_pareto'] = {'x': [x1], 'f': [f1]}
+            run['all_pareto_size'] = 1
+            run['all_eval_hv'] = hv1
+            run['all_eval_igd_plus'] = igd1
+        row['admissible_runs'] = 0
+        row['mean_completed_before_deadline'] = 0.0
+        row['total_started_after_deadline'] = 0
+        row['mean_evaluations'] = 1.0
+        row['mean_admissible_hv'] = None
+        row['mean_admissible_igd_plus'] = None
+        row['mean_all_eval_hv'] = hv1
+        row['mean_all_eval_igd_plus'] = igd1
+        row['mean_overshoot_ms'] = 0.05
+        row['max_overshoot_ms'] = 0.05
+        p.write_text(json.dumps(d))
+        r_ok = run_v7_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic V7 zero-admissible samo_timed row was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v7_authentic_samo_timed_zero_admissible: PASS (R2-A03)')
+
+    print('All 112 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 33 V7 live) killed + 5 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':

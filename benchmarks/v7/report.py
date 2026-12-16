@@ -319,6 +319,12 @@ def true_pareto_front(bm: str, n: int = 200) -> List[Tuple[float, ...]]:
                 norm = math.sqrt(w0 * w0 + w1 * w1 + w2 * w2)
                 pts.append((w0 / norm, w1 / norm, w2 / norm))
         return pts
+
+
+def _verify_front_dominated_by(sub_pts: List[Tuple[float, ...]], all_pts: List[Tuple[float, ...]], m_obj: int, label: str) -> None:
+    for a in sub_pts:
+        if not any(all(b[k] <= a[k] + 1e-9 for k in range(m_obj)) for b in all_pts):
+            raise ValueError(f'V7 {label} contains point not weakly dominated by all_pareto')
     raise ValueError(f'unknown MO benchmark: {bm}')
 
 
@@ -622,6 +628,12 @@ def _verify_front(bm: str, m_obj: int, px: Any, pf: Any, max_sz: int) -> List[Tu
     return pts
 
 
+def _verify_front_dominated_by(sub_pts: List[Tuple[float, ...]], all_pts: List[Tuple[float, ...]], m_obj: int, label: str) -> None:
+    for a in sub_pts:
+        if not any(all(b[k] <= a[k] + 1e-9 for k in range(m_obj)) for b in all_pts):
+            raise ValueError(f'V7 {label} contains point not weakly dominated by all_pareto')
+
+
 def _check_samo(res: Dict[str, Any]) -> None:
     rows = res.get('samo')
     if not isinstance(rows, list):
@@ -647,15 +659,32 @@ def _check_samo(res: Dict[str, Any]) -> None:
                     or x.get('evals') != r['evals'] or x.get('evaluations') != r['evals']
                     or x.get('real_eval_calls') != r['evals']):
                 raise ValueError('V7 samo nested run mismatch')
+            if (not nonneg_int(x.get('recorded_evaluations')) or not nonneg_int(x.get('recording_capacity'))
+                    or not isinstance(x.get('recording_truncated'), bool) or x['recording_truncated'] is not False
+                    or x['recorded_evaluations'] != x['real_eval_calls']
+                    or x['recorded_evaluations'] > x['recording_capacity']):
+                raise ValueError('V7 samo recording truncation/count mismatch')
             if x.get('loop_allocations') != 0:
                 raise ValueError('V7 samo non-zero loop allocations')
+            sq = x.get('surrogate_queries')
+            if not nonneg_int(sq):
+                raise ValueError('V7 samo invalid surrogate_queries')
+            if r['solver'] == 'sa-moead':
+                if sq <= 0:
+                    raise ValueError('V7 samo sa-moead must report surrogate_queries > 0')
+            else:
+                if sq != 0:
+                    raise ValueError('V7 samo non-surrogate solver must report surrogate_queries == 0')
             for tk in ('build_ms', 'search_ms', 'eval_ms', 'front_extract_ms', 'wall_ms'):
                 if not (finite_num(x.get(tk)) and float(x[tk]) >= 0.0):
                     raise ValueError(f'V7 samo invalid timing {tk}')
             if float(x['wall_ms']) <= 0.0:
                 raise ValueError('V7 samo wall_ms must be > 0')
-            if float(x['build_ms']) + float(x['search_ms']) + float(x['front_extract_ms']) > float(x['wall_ms']) * 1.05 + 0.5:
-                raise ValueError('V7 samo timing decomposition exceeds wall_ms')
+            if float(x['eval_ms']) > float(x['search_ms']) * 1.05 + 0.5:
+                raise ValueError('V7 samo eval_ms exceeds search_ms')
+            sum_parts = float(x['build_ms']) + float(x['search_ms']) + float(x['front_extract_ms'])
+            if sum_parts > float(x['wall_ms']) * 1.05 + 0.5 or sum_parts < float(x['wall_ms']) * 0.90 - 0.5:
+                raise ValueError('V7 samo timing decomposition inconsistent with wall_ms')
             pts_pop = _verify_front(bm, 2, x.get('pareto_x'), x.get('pareto_f'), max_pop_pf)
             if x.get('pareto_size') != len(pts_pop):
                 raise ValueError('V7 samo pareto_size mismatch')
@@ -665,6 +694,7 @@ def _check_samo(res: Dict[str, Any]) -> None:
             pts_all = _verify_front(bm, 2, ap.get('x'), ap.get('f'), r['evals'])
             if x.get('all_pareto_size') != len(pts_all):
                 raise ValueError('V7 samo all_pareto_size mismatch')
+            _verify_front_dominated_by(pts_pop, pts_all, 2, 'samo pareto_f')
             vhv = hv2d(pts_pop, ref_pt[0], ref_pt[1])
             vigd = igd_plus(pts_pop, tf200_c[bm])
             vahv = hv2d(pts_all, ref_pt[0], ref_pt[1])
@@ -715,7 +745,7 @@ def _check_samo(res: Dict[str, Any]) -> None:
         runs = r.get('runs')
         if not isinstance(runs, list) or [x.get('seed') for x in runs] != V7_MANIFEST['samo_timed_seeds']:
             raise ValueError('V7 samo_timed seeds mismatch')
-        ahvs, aigds, ovs, evs = [], [], [], []
+        adm_hvs, adm_igds, ahvs, aigds, ovs, evs, cbs, sas = [], [], [], [], [], [], [], []
         for x in runs:
             if (x.get('mode') != 'samo-timed' or x.get('benchmark') != bm or x.get('solver') != r['solver']
                     or not near(float(x.get('cost_us', -1)), float(r['cost_us']))
@@ -723,36 +753,110 @@ def _check_samo(res: Dict[str, Any]) -> None:
                     or not nonneg_int(x.get('evaluations')) or not nonneg_int(x.get('real_eval_calls'))
                     or x['evaluations'] != x['real_eval_calls'] or x['evaluations'] < 1):
                 raise ValueError('V7 samo_timed nested run mismatch')
+            if (not nonneg_int(x.get('recorded_evaluations')) or not nonneg_int(x.get('recording_capacity'))
+                    or not isinstance(x.get('recording_truncated'), bool) or x['recording_truncated'] is not False
+                    or x['recorded_evaluations'] != x['real_eval_calls']
+                    or x['recorded_evaluations'] > x['recording_capacity']):
+                raise ValueError('V7 samo_timed recording truncation/count mismatch')
+            sb, sa = x.get('started_before_deadline'), x.get('started_after_deadline')
+            cb, ca = x.get('completed_before_deadline'), x.get('completed_after_deadline')
+            ev_n = x['evaluations']
+            if (not (nonneg_int(sb) and nonneg_int(sa) and nonneg_int(cb) and nonneg_int(ca))
+                    or sb + sa != ev_n or cb + ca != ev_n or cb > ev_n or sa > ev_n):
+                raise ValueError('V7 samo_timed deadline counter invariant violated')
+            if not (0 <= ev_n - cb - sa <= 1):
+                raise ValueError(f'V7 samo_timed sequential causal/straddling invariant violated ({ev_n}-{cb}-{sa})')
             if x.get('loop_allocations') != 0:
                 raise ValueError('V7 samo_timed non-zero loop allocations')
+            sq = x.get('surrogate_queries')
+            if not nonneg_int(sq):
+                raise ValueError('V7 samo_timed invalid surrogate_queries')
+            if r['solver'] == 'sa-moead':
+                if ev_n > V7_MANIFEST['samo_subproblems'] and sq <= 0:
+                    raise ValueError('V7 samo_timed sa-moead must report surrogate_queries > 0 after init')
+            else:
+                if sq != 0:
+                    raise ValueError('V7 samo_timed non-surrogate solver must report surrogate_queries == 0')
             for tk in ('build_ms', 'search_ms', 'eval_ms', 'front_extract_ms', 'wall_ms', 'overshoot_ms'):
                 if not (finite_num(x.get(tk)) and float(x[tk]) >= 0.0):
                     raise ValueError(f'V7 samo_timed invalid timing {tk}')
             if float(x['wall_ms']) <= 0.0:
                 raise ValueError('V7 samo_timed wall_ms must be > 0')
-            phys_ms = float(x['evaluations']) * float(r['cost_us']) / 1000.0
+            if float(x['eval_ms']) > float(x['search_ms']) * 1.05 + 0.5:
+                raise ValueError('V7 samo_timed eval_ms exceeds search_ms')
+            sum_t = float(x['build_ms']) + float(x['search_ms']) + float(x['front_extract_ms'])
+            if sum_t > float(x['wall_ms']) * 1.05 + 0.5 or sum_t < float(x['wall_ms']) * 0.90 - 0.5:
+                raise ValueError('V7 samo_timed timing decomposition inconsistent with wall_ms')
+            c_ms = float(r['cost_us']) / 1000.0
+            budget_ms = exp_sec * 1000.0
+            phys_ms = float(ev_n) * c_ms
             if float(x['search_ms']) < phys_ms * 0.90 or float(x['eval_ms']) < phys_ms * 0.90:
                 raise ValueError('V7 samo_timed physically impossible search_ms/eval_ms below spin-wait lower bound')
-            exp_ov = max(0.0, float(x['search_ms']) - exp_sec * 1000.0)
+            if float(cb) * c_ms > budget_ms * 1.02 + 0.1:
+                raise ValueError('V7 samo_timed completed_before_deadline exceeds physical deadline window')
+            if ca > 0 and float(x['search_ms']) < budget_ms - 1e-6:
+                raise ValueError('V7 samo_timed completed_after_deadline > 0 but search_ms < budget_ms')
+            exp_ov = max(0.0, float(x['search_ms']) - budget_ms)
             if not near(float(x['overshoot_ms']), exp_ov, rtol=1e-5, atol=1e-6):
                 raise ValueError('V7 samo_timed overshoot_ms inconsistent with search_ms')
+            if sa > 0 and float(x['overshoot_ms']) < float(sa) * c_ms * 0.90:
+                raise ValueError('V7 samo_timed overshoot_ms below physical lower bound for started_after_deadline')
             ap = x.get('all_pareto')
             if not isinstance(ap, dict):
                 raise ValueError('V7 samo_timed missing all_pareto')
-            pts_all = _verify_front(bm, 2, ap.get('x'), ap.get('f'), int(x['evaluations']))
+            pts_all = _verify_front(bm, 2, ap.get('x'), ap.get('f'), int(ev_n))
             if x.get('all_pareto_size') != len(pts_all):
                 raise ValueError('V7 samo_timed all_pareto_size mismatch')
             vahv = hv2d(pts_all, ref_pt[0], ref_pt[1])
             vaigd = igd_plus(pts_all, tf200_c[bm])
             if not near(float(x['all_eval_hv']), vahv, rtol=1e-6, atol=1e-8) or not near(float(x['all_eval_igd_plus']), vaigd, rtol=1e-6, atol=1e-8):
                 raise ValueError('V7 samo_timed HV/IGD+ mismatch')
-            ahvs.append(vahv); aigds.append(vaigd); ovs.append(float(x['overshoot_ms'])); evs.append(float(x['evaluations']))
-        if (not near(float(r['mean_evaluations']), statistics.mean(evs))
+            admp = x.get('admissible_pareto')
+            if not isinstance(admp, dict):
+                raise ValueError('V7 samo_timed missing admissible_pareto')
+            if cb == 0:
+                if (admp.get('x') != [] or admp.get('f') != [] or x.get('admissible_pareto_size') != 0
+                        or x.get('admissible_hv') is not None or x.get('admissible_igd_plus') is not None):
+                    raise ValueError('V7 samo_timed expected empty front & null metrics when completed_before_deadline == 0')
+            else:
+                pts_adm = _verify_front(bm, 2, admp.get('x'), admp.get('f'), cb)
+                if x.get('admissible_pareto_size') != len(pts_adm):
+                    raise ValueError('V7 samo_timed admissible_pareto_size mismatch')
+                _verify_front_dominated_by(pts_adm, pts_all, 2, 'samo_timed admissible_pareto')
+                adm_pairs = {(tuple(vx), tuple(vf)) for vx, vf in zip(admp['x'], admp['f'])}
+                all_pairs = {(tuple(vx), tuple(vf)) for vx, vf in zip(ap['x'], ap['f'])}
+                if ca == 0 and adm_pairs != all_pairs:
+                    raise ValueError('V7 samo_timed admissible_pareto must equal all_pareto when completed_after_deadline == 0')
+                if len(all_pairs - adm_pairs) > ca:
+                    raise ValueError('V7 samo_timed all_pareto has more non-admissible points than completed_after_deadline')
+                v_ahv = hv2d(pts_adm, ref_pt[0], ref_pt[1])
+                v_aigd = igd_plus(pts_adm, tf200_c[bm])
+                if v_ahv > vahv + 1e-8 or v_aigd < vaigd - 1e-8:
+                    raise ValueError('V7 samo_timed admissible front dominates post-return all_pareto')
+                if (not finite_num(x.get('admissible_hv')) or not finite_num(x.get('admissible_igd_plus'))
+                        or not near(float(x['admissible_hv']), v_ahv, rtol=1e-6, atol=1e-8)
+                        or not near(float(x['admissible_igd_plus']), v_aigd, rtol=1e-6, atol=1e-8)):
+                    raise ValueError('V7 samo_timed admissible HV/IGD+ mismatch')
+                adm_hvs.append(v_ahv); adm_igds.append(v_aigd)
+            ahvs.append(vahv); aigds.append(vaigd); ovs.append(float(x['overshoot_ms'])); evs.append(float(ev_n))
+            cbs.append(float(cb)); sas.append(int(sa))
+        if (r.get('admissible_runs') != len(adm_hvs)
+                or r.get('total_started_after_deadline') != sum(sas)
+                or not near(float(r['mean_completed_before_deadline']), statistics.mean(cbs))
+                or not near(float(r['mean_evaluations']), statistics.mean(evs))
                 or not near(float(r['mean_all_eval_hv']), statistics.mean(ahvs))
                 or not near(float(r['mean_all_eval_igd_plus']), statistics.mean(aigds))
                 or not near(float(r['mean_overshoot_ms']), statistics.mean(ovs))
                 or not near(float(r['max_overshoot_ms']), max(ovs))):
             raise ValueError('V7 samo_timed aggregates mismatch')
+        if adm_hvs:
+            if (not finite_num(r.get('mean_admissible_hv')) or not finite_num(r.get('mean_admissible_igd_plus'))
+                    or not near(float(r['mean_admissible_hv']), statistics.mean(adm_hvs))
+                    or not near(float(r['mean_admissible_igd_plus']), statistics.mean(adm_igds))):
+                raise ValueError('V7 samo_timed admissible aggregates mismatch')
+        else:
+            if r.get('mean_admissible_hv') is not None or r.get('mean_admissible_igd_plus') is not None:
+                raise ValueError('V7 samo_timed expected null admissible aggregates when admissible_runs == 0')
 
     # Section 3c: 3-objective DTLZ2 (E04)
     r3s = res.get('samo_3obj')
@@ -773,8 +877,30 @@ def _check_samo(res: Dict[str, Any]) -> None:
                     or x.get('solver') != r['solver'] or x.get('evals') != ev3
                     or x.get('evaluations') != ev3 or x.get('real_eval_calls') != ev3 or x.get('loop_allocations') != 0):
                 raise ValueError('V7 samo_3obj nested run mismatch')
-            if not (finite_num(x.get('wall_ms')) and float(x['wall_ms']) > 0.0):
+            if (not nonneg_int(x.get('recorded_evaluations')) or not nonneg_int(x.get('recording_capacity'))
+                    or not isinstance(x.get('recording_truncated'), bool) or x['recording_truncated'] is not False
+                    or x['recorded_evaluations'] != x['real_eval_calls']
+                    or x['recorded_evaluations'] > x['recording_capacity']):
+                raise ValueError('V7 samo_3obj recording truncation/count mismatch')
+            sq = x.get('surrogate_queries')
+            if not nonneg_int(sq):
+                raise ValueError('V7 samo_3obj invalid surrogate_queries')
+            if r['solver'] == 'sa-moead':
+                if sq <= 0:
+                    raise ValueError('V7 samo_3obj sa-moead must report surrogate_queries > 0')
+            else:
+                if sq != 0:
+                    raise ValueError('V7 samo_3obj non-surrogate solver must report surrogate_queries == 0')
+            for tk in ('build_ms', 'search_ms', 'eval_ms', 'front_extract_ms', 'wall_ms'):
+                if not (finite_num(x.get(tk)) and float(x[tk]) >= 0.0):
+                    raise ValueError(f'V7 samo_3obj invalid timing {tk}')
+            if float(x['wall_ms']) <= 0.0:
                 raise ValueError('V7 samo_3obj invalid wall_ms')
+            if float(x['eval_ms']) > float(x['search_ms']) * 1.05 + 0.5:
+                raise ValueError('V7 samo_3obj eval_ms exceeds search_ms')
+            sum3 = float(x['build_ms']) + float(x['search_ms']) + float(x['front_extract_ms'])
+            if sum3 > float(x['wall_ms']) * 1.05 + 0.5 or sum3 < float(x['wall_ms']) * 0.90 - 0.5:
+                raise ValueError('V7 samo_3obj timing decomposition inconsistent with wall_ms')
             pts_pop = _verify_front('dtlz2_3obj', 3, x.get('pareto_x'), x.get('pareto_f'), max_pop3)
             if x.get('pareto_size') != len(pts_pop):
                 raise ValueError('V7 samo_3obj pareto_size mismatch')
@@ -784,6 +910,7 @@ def _check_samo(res: Dict[str, Any]) -> None:
             pts_all = _verify_front('dtlz2_3obj', 3, ap.get('x'), ap.get('f'), ev3)
             if x.get('all_pareto_size') != len(pts_all):
                 raise ValueError('V7 samo_3obj all_pareto_size mismatch')
+            _verify_front_dominated_by(pts_pop, pts_all, 3, 'samo_3obj pareto_f')
             vi = igd_plus(pts_pop, tf3)
             vai = igd_plus(pts_all, tf3)
             if not near(float(x['igd_plus']), vi, rtol=1e-6, atol=1e-8) or not near(float(x['all_eval_igd_plus']), vai, rtol=1e-6, atol=1e-8):
@@ -877,9 +1004,9 @@ def render_report(repo: Path) -> str:
         '',
         '## 2. Parallel `q`-Batch Bayesian Optimization (`BatchBayesOpt`)',
         '',
-        '### 2a. Constant-`q` Parallel Speedup & Bit-Exact Multiset Parity (64 Evals × 6 ms Calibrated `Hartmann6`, 3 Seeds)',
+        '### 2a. Constant-`q` Parallel Speedup & Evaluated-Multiset Parity (64 Evals × 6 ms Calibrated `Hartmann6`, 3 Seeds)',
         '',
-        f'All **{len(res["batch_thread_parity"])}/{len(res["batch_thread_parity"])}** parallel `(q, threads > 1)` vs `(q, threads=1)` seed pairs match **bit-for-bit** on `best_score`, `best_x`, `real_eval_calls`, `batches_completed`, `surrogate_queries`, AND the exact 64-point evaluated multiset fingerprint `eval_set_fp`.',
+        f'All **{len(res["batch_thread_parity"])}/{len(res["batch_thread_parity"])}** parallel `(q, threads > 1)` vs `(q, threads=1)` seed pairs match **bit-for-bit** on `best_score`, `best_x`, `real_eval_calls`, `batches_completed`, `surrogate_queries`, AND the exact 64-point evaluated multiset fingerprint `eval_set_fp` (exact ordered commit trajectory parity is verified independently in `audit_v7_r1()`, R2-E01).',
         '',
         '| `q` | Threads | Median Wall (ms) | IQR (ms) | Speedup (same `q`) | Parallel Eff. | Speedup vs `q=1` | Mean `Hartmann6` |',
         '|---:|---:|---:|---:|---:|---:|---:|---:|',
@@ -930,16 +1057,19 @@ def render_report(repo: Path) -> str:
 
     L += [
         '',
-        '### 3b. Direct Equal-Wall-Clock Break-Even (`T = 150 × eval_cost`, 3 Seeds, 0 Allocs, F05)',
+        '### 3b. Direct Search-Only Equal-Wall-Clock Break-Even (`T = 150 × eval_cost`, Strictly Deadline-Admissible Primary Front, 3 Seeds, 0 Allocs, R2-A03 / R2-E04)',
         '',
-        '| Benchmark | Eval Cost | Wall Budget | Solver | Mean Evals | All-Eval HV | All-Eval IGD+ | Mean / Max Overshoot (ms) |',
-        '|---|---:|---:|---|---:|---:|---:|---:|',
+        'The timer starts after solver construction (`build_ms` reported separately; search-only break-even). Primary HV and IGD+ are computed strictly on evaluations **completed before `T`** (`admissible_pareto`, excluding any straddling evaluation); post-return HV (`all_pareto`) is reported separately.',
+        '',
+        '| Benchmark | Eval Cost | Budget | Solver | Compl / Total | Late Starts | Adm HV (at `T`) | Adm IGD+ (at `T`) | Post-Return HV | Mean / Max Overshoot (ms) |',
+        '|---|---:|---:|---|---:|---:|---:|---:|---:|---:|',
     ]
     for r in res['samo_timed']:
         L.append(
             f'| `{r["benchmark"]}` | {r["cost_us"]} µs | {r["seconds"] * 1000.0:.0f} ms | `{r["solver"]}` | '
-            f'{r["mean_evaluations"]:.1f} | {r["mean_all_eval_hv"]:.4f} | {r["mean_all_eval_igd_plus"]:.4f} | '
-            f'{r["mean_overshoot_ms"]:.2f} / {r["max_overshoot_ms"]:.2f} |'
+            f'{r["mean_completed_before_deadline"]:.1f} / {r["mean_evaluations"]:.1f} | {r["total_started_after_deadline"]} | '
+            f'{fmt_opt(r["mean_admissible_hv"], ".4f")} | {fmt_opt(r["mean_admissible_igd_plus"], ".4f")} | '
+            f'{r["mean_all_eval_hv"]:.4f} | {r["mean_overshoot_ms"]:.2f} / {r["max_overshoot_ms"]:.2f} |'
         )
 
     L += [
@@ -959,9 +1089,9 @@ def render_report(repo: Path) -> str:
         '## Contractual Guarantees & Limitations Documented',
         '',
         '- **Zero hot-loop allocations** verified across `ConstrainedBayesOpt`, `ConstrainedLShade`, `BatchBayesOpt::run()`, and `SurrogateMoeaD` (`M = 2..16`).',
-        r'- **Approximate local diversity penalization (A05)**: `BatchBayesOpt` uses prior-kernel variance deflation `sqrt(max(0, 1 - k(x_c, x_r)^2))` as a fast $O(q \cdot C \cdot d)$ diversity heuristic, distinct from exact conditioned posterior Schur-complement recomputation (verified against a dense Cholesky oracle in `audit_v7_r1()`).',
-        '- **Ask/Tell & Parallel Contracts (A01–A04)**: out-of-bounds observations are rejected before mutation; internal `run()`/`run_parallel()` and external `ask()` modes cannot be mixed while a batch is active; timed `run_parallel()` dispatches at most one parallel wave of `min(remaining, threads)` evaluations per deadline check; failed parallel slots preserve valid peer results in memory for lossless resume.',
-        '- **Scale-invariant multi-objective normalization (A07, E03)**: `SurrogateMoeaD` anchors GP LCB screening at `warped_target_of(ideal_[j])` and normalizes MOEA/D replacement by `(nadir_[j] - ideal_[j])` with Pareto tie-breaking (verified across 200 orders of magnitude `1e-100` vs `1e100`).',
+        r'- **Approximate local diversity penalization (A05, R2-B05)**: `BatchBayesOpt` uses prior-kernel variance deflation `sqrt(max(0, 1 - k(x_c, x_r)^2))` ($O(q \cdot C \cdot d)$ multiplicative updates plus $O(q^2 \cdot C \cdot d)$ intra-batch duplicate checks), distinct from exact conditioned posterior Schur-complement recomputation (verified against a dense Cholesky oracle in `audit_v7_r1()`).',
+        '- **Ask/Tell & Parallel Contracts (A01–A04, R2-A01–A04, R2-B02)**: out-of-bounds observations are rejected before mutation; internal `run()`/`run_parallel()` and external `ask()` modes cannot be mixed while a batch is active; active `ask()` batches enforce strict ordered slot identity (`0..k-1`), accurate post-deduplication LHS cursor rollback on `cancel_ask()`/partial `tell_batch()`, and consistent pure-archive idle warm-start (`tell()` == `tell_batch()`). Timed `run_parallel()` enforces cooperative wave-level deadlines (`<= min(remaining, threads)` slots reserved per check; active-wave preemption bounded by `effective_threads`); failed waves preserve valid peer results for lossless resume (including `Budget(0)` prefix drain).',
+        '- **Scale-invariant multi-objective normalization (A07, E03, R2-D01–D02)**: `SurrogateMoeaD` screens via standardized GP LCB anchored at `warped_target_of(ideal_[j])` (a positive-scale-invariant GP-dispersion heuristic) and normalizes MOEA/D replacement by `(nadir_[j] - ideal_[j])` (nadir over `population U {candidate}`) with Pareto tie-breaking (verified across 200 orders of magnitude `1e-100` vs `1e100`).',
         '- **Constant-constraint plateaus (A06)**: `RankGpModel::log_prob_leq()` applies deterministic saturation (`0.0` / `-1e6`) when all transformed samples are identical; `ConstrainedBayesOpt` detects flat infeasible plateaus and switches to global space-filling latent-uncertainty exploration until feasibility or gradient variation is discovered.',
         '',
     ]

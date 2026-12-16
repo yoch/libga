@@ -473,9 +473,15 @@ struct MoProblem {
     std::size_t m_obj = 2;
     double cost_us = 0.0;
     std::size_t record_cap = 0;
+    bool timed_mode = false;
+    std::chrono::steady_clock::time_point deadline_tp{};
     mutable std::uint64_t real_calls = 0;
+    mutable std::uint64_t started_before_deadline = 0, started_after_deadline = 0;
+    mutable std::uint64_t completed_before_deadline = 0, completed_after_deadline = 0;
+    mutable bool recording_truncated = false;
     mutable double eval_ms_accum = 0.0;
     mutable std::vector<double> rec_x, rec_f;
+    mutable std::vector<std::uint8_t> rec_admissible;
     mutable std::size_t rec_cnt = 0;
 
     using Gene = double;
@@ -489,6 +495,10 @@ struct MoProblem {
     void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
         const auto t0 = std::chrono::steady_clock::now();
         ++real_calls;
+        if (timed_mode) {
+            if (t0 < deadline_tp) ++started_before_deadline;
+            else ++started_after_deadline;
+        }
         if (name == "zdt1") {
             double s = 0.0; for (std::size_t i = 1; i < x.size; ++i) s += x[i];
             const double g = 1.0 + 9.0 * s / double(x.size - 1);
@@ -524,12 +534,22 @@ struct MoProblem {
             const auto target = t0 + std::chrono::nanoseconds(static_cast<long long>(cost_us * 1000.0));
             while (std::chrono::steady_clock::now() < target) {}
         }
+        const auto t1 = std::chrono::steady_clock::now();
+        bool adm = true;
+        if (timed_mode) {
+            adm = (t0 < deadline_tp && t1 < deadline_tp);
+            if (adm) ++completed_before_deadline;
+            else ++completed_after_deadline;
+        }
         if (rec_cnt < record_cap) {
             for (std::size_t d = 0; d < x.size; ++d) rec_x[rec_cnt * x.size + d] = x[d];
             for (std::size_t j = 0; j < m_obj; ++j) rec_f[rec_cnt * m_obj + j] = f[j];
+            rec_admissible[rec_cnt] = adm ? 1 : 0;
             ++rec_cnt;
+        } else {
+            recording_truncated = true;
         }
-        eval_ms_accum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        eval_ms_accum += std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
     void crossover(ga::View<const double> a, ga::View<const double> b, ga::View<double> out,
                    ga::Random& rng, ga::Budget&) const {
@@ -585,9 +605,17 @@ void run_samo_mode(std::string const& bm, std::string const& solver, std::uint64
         throw std::invalid_argument("unknown MO benchmark: " + bm);
     const std::size_t m_obj = (bm == "dtlz2_3obj") ? 3 : 2;
     const std::size_t rec_cap = timed ? std::size_t(50000) : static_cast<std::size_t>(evals);
-    MoProblem prob{bm, m_obj, cost_us, rec_cap, 0, 0.0,
+    MoProblem prob{bm, m_obj, cost_us, rec_cap, timed, std::chrono::steady_clock::time_point{},
+                   0, 0, 0, 0, 0, false, 0.0,
                    std::vector<double>(ga::surrogate::detail::checked_mul(rec_cap, std::size_t(10)), 0.0),
-                   std::vector<double>(ga::surrogate::detail::checked_mul(rec_cap, m_obj), 0.0), 0};
+                   std::vector<double>(ga::surrogate::detail::checked_mul(rec_cap, m_obj), 0.0),
+                   std::vector<std::uint8_t>(rec_cap, 0), 0};
+    auto set_deadline = [&](std::chrono::steady_clock::time_point t_b) {
+        if (timed) {
+            prob.deadline_tp = t_b + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(seconds));
+        }
+    };
 
     std::vector<std::vector<double>> pop_x, pop_f;
     std::uint64_t done_evals = 0, surr_q = 0, loop_allocs = 0;
@@ -602,6 +630,7 @@ void run_samo_mode(std::string const& bm, std::string const& solver, std::uint64
         ga::surrogate::SurrogateMoeaD<MoProblem> opt(prob, seed, cfg);
         const auto t_b = std::chrono::steady_clock::now();
         build_ms = std::chrono::duration<double, std::milli>(t_b - t_start).count();
+        set_deadline(t_b);
         ga::Budget b = timed ? ga::Budget(t_b, seconds) : ga::Budget(evals);
         const auto a0 = ga::alloc::current();
         opt.run(b);
@@ -624,6 +653,7 @@ void run_samo_mode(std::string const& bm, std::string const& solver, std::uint64
         ga::MoeaD<MoProblem> opt(prob, seed, cfg);
         const auto t_b = std::chrono::steady_clock::now();
         build_ms = std::chrono::duration<double, std::milli>(t_b - t_start).count();
+        set_deadline(t_b);
         ga::Budget b = timed ? ga::Budget(t_b, seconds) : ga::Budget(evals);
         const auto a0 = ga::alloc::current();
         opt.run(b);
@@ -645,6 +675,8 @@ void run_samo_mode(std::string const& bm, std::string const& solver, std::uint64
         }
         front_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s).count();
     } else if (solver == "random") {
+        if (timed)
+            throw std::invalid_argument("samo-timed does not support solver=random");
         if (evals == 0 || evals > 1000000ULL)
             throw std::invalid_argument("random MO evals out of supported range [1, 1000000]");
         ga::Random rng(seed);
@@ -669,12 +701,28 @@ void run_samo_mode(std::string const& bm, std::string const& solver, std::uint64
         throw std::invalid_argument("unknown MO solver: " + solver);
     }
 
-    // Extract comparable all-evaluated nondominated front across every solver (E02)
+    // Extract comparable all-evaluated nondominated front (post-return, E02) AND strictly deadline-admissible front (R2-A03)
     const auto t_all = std::chrono::steady_clock::now();
-    std::vector<std::vector<double>> all_x, all_f;
+    std::vector<std::vector<double>> all_x, all_f, adm_x, adm_f;
     for (std::size_t idx : nondominated_indices(prob.rec_f.data(), prob.rec_cnt, m_obj)) {
         all_x.emplace_back(prob.rec_x.data() + idx * 10, prob.rec_x.data() + (idx + 1) * 10);
         all_f.emplace_back(prob.rec_f.data() + idx * m_obj, prob.rec_f.data() + (idx + 1) * m_obj);
+    }
+    if (timed) {
+        std::vector<std::size_t> adm_map;
+        std::vector<double> adm_f_flat;
+        adm_map.reserve(prob.rec_cnt);
+        adm_f_flat.reserve(prob.rec_cnt * m_obj);
+        for (std::size_t idx = 0; idx < prob.rec_cnt; ++idx) {
+            if (!prob.rec_admissible[idx]) continue;
+            adm_map.push_back(idx);
+            for (std::size_t j = 0; j < m_obj; ++j) adm_f_flat.push_back(prob.rec_f[idx * m_obj + j]);
+        }
+        for (std::size_t local_i : nondominated_indices(adm_f_flat.data(), adm_map.size(), m_obj)) {
+            const std::size_t orig = adm_map[local_i];
+            adm_x.emplace_back(prob.rec_x.data() + orig * 10, prob.rec_x.data() + (orig + 1) * 10);
+            adm_f.emplace_back(prob.rec_f.data() + orig * m_obj, prob.rec_f.data() + (orig + 1) * m_obj);
+        }
     }
     front_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all).count();
     const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
@@ -686,13 +734,24 @@ void run_samo_mode(std::string const& bm, std::string const& solver, std::uint64
               << "\",\"evals\":" << evals << ",\"cost_us\":" << cost_us << ",\"seconds\":" << seconds
               << ",\"seed\":" << seed << ",\"evaluations\":" << done_evals
               << ",\"real_eval_calls\":" << prob.real_calls
+              << ",\"recorded_evaluations\":" << prob.rec_cnt
+              << ",\"recording_capacity\":" << prob.record_cap
+              << ",\"recording_truncated\":" << (prob.recording_truncated ? "true" : "false")
               << ",\"surrogate_queries\":" << surr_q
               << ",\"build_ms\":" << build_ms << ",\"search_ms\":" << search_ms
               << ",\"eval_ms\":" << prob.eval_ms_accum << ",\"front_extract_ms\":" << front_ms
               << ",\"wall_ms\":" << wall_ms << ",\"overshoot_ms\":" << overshoot_ms
-              << ",\"loop_allocations\":" << loop_allocs << ",\"pareto_x\":";
-    // Emit pop-final front as pareto_x/pareto_f (and all-evaluated front as all_pareto_x/all_pareto_f)
-    std::cout << "[";
+              << ",\"loop_allocations\":" << loop_allocs;
+    if (timed) {
+        std::cout << ",\"started_before_deadline\":" << prob.started_before_deadline
+                  << ",\"started_after_deadline\":" << prob.started_after_deadline
+                  << ",\"completed_before_deadline\":" << prob.completed_before_deadline
+                  << ",\"completed_after_deadline\":" << prob.completed_after_deadline
+                  << ",\"admissible_pareto\":{\"x\":";
+        emit_front_json(std::cout, adm_x, adm_f);
+        std::cout << "}";
+    }
+    std::cout << ",\"pareto_x\":[";
     for (std::size_t i = 0; i < pop_x.size(); ++i) {
         if (i) std::cout << ',';
         std::cout << '[';
