@@ -1,9 +1,12 @@
 #define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
+#include "ga/batch.hpp"
+#include "ga/constrained.hpp"
 #include "ga/linkage.hpp"
 #include "ga/moqd.hpp"
 #include "ga/real.hpp"
 #include "ga/surrogate.hpp"
+#include "ga/surrogate_mo.hpp"
 #include "problems/assignment.hpp"
 #include "problems/cvrp.hpp"
 #include "problems/gcp.hpp"
@@ -1377,6 +1380,160 @@ static void surrogate_tests() {
     }
 }
 
+static void v7_tests() {
+    // 1. Constrained optimization on CEC G08 (tiny ~0.86% feasible island, known opt ~ -0.095825)
+    struct CecG08Prob {
+        std::size_t size() const noexcept { return 2; }
+        std::size_t num_constraints() const noexcept { return 2; }
+        double lower(std::size_t) const noexcept { return 0.001; }
+        double upper(std::size_t) const noexcept { return 10.0; }
+        double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+            static constexpr double two_pi = 6.2831853071795864769;
+            g[0] = x[0] * x[0] - x[1] + 1.0;
+            g[1] = 1.0 - x[0] + (x[1] - 4.0) * (x[1] - 4.0);
+            const double s0 = std::sin(two_pi * x[0]);
+            return -(s0 * s0 * s0 * std::sin(two_pi * x[1])) / (x[0] * x[0] * x[0] * (x[0] + x[1]));
+        }
+    } g08;
+
+    {
+        ga::constrained::ConstrainedBayesOpt<CecG08Prob> cbo0(g08, 7);
+        ga::Budget b0(0); cbo0.run(b0);
+        CHECK(cbo0.evaluations == 1 && cbo0.has_best() && std::isfinite(cbo0.best_score()));
+
+        ga::constrained::ConstrainedBayesOpt<CecG08Prob> cbo1(g08, 42), cbo2(g08, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b1(120), b2(120);
+        cbo1.run(b1); cbo2.run(b2);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(cbo1.evaluations == 120 && cbo1.has_feasible() && cbo1.best_violation() == 0.0);
+        CHECK(cbo1.best_score() == cbo2.best_score() && cbo1.surrogate_queries == cbo2.surrogate_queries);
+        CHECK(cbo1.best_score() < -0.01);
+    }
+    // Constrained engineering benchmark (Tension/Compression Spring, 3D/4c, opt ~ 0.012665)
+    struct SpringProb {
+        std::size_t size() const noexcept { return 3; }
+        std::size_t num_constraints() const noexcept { return 4; }
+        double lower(std::size_t i) const noexcept { static constexpr double l[3] = {0.05, 0.25, 2.0}; return l[i]; }
+        double upper(std::size_t i) const noexcept { static constexpr double u[3] = {2.0, 1.3, 15.0}; return u[i]; }
+        double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+            const double d = x[0], D = x[1], N = x[2];
+            const double d2 = d * d, d3 = d2 * d, d4 = d2 * d2, D2 = D * D, D3 = D2 * D;
+            g[0] = 1.0 - (D3 * N) / (71785.0 * d4);
+            g[1] = (D <= d + 1e-9) ? (1e6 + (d - D))
+                                   : ((4.0 * D2 - d * D) / (12566.0 * (D * d3 - d4)) + 1.0 / (5108.0 * d2) - 1.0);
+            g[2] = 1.0 - (140.45 * d) / (D2 * N);
+            g[3] = (d + D) / 1.5 - 1.0;
+            return (N + 2.0) * D * d2;
+        }
+    } sp;
+    {
+        ga::constrained::ConstrainedBayesOpt<SpringProb> cbos(sp, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(120); cbos.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(cbos.evaluations == 120 && cbos.has_feasible() && cbos.best_violation() == 0.0 && cbos.best_score() < 0.016);
+    }
+    {
+        ga::constrained::ConstrainedLShadeConfig cfg;
+        cfg.base.init_pop = 20;
+        ga::constrained::ConstrainedLShade<CecG08Prob> cls(g08, 42, cfg);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b(400); cls.run(b);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(cls.evaluations == 400 && cls.has_feasible() && cls.best_violation() == 0.0);
+        CHECK(cls.best_score() < -0.090);
+    }
+
+    // 2. Parallel BatchBayesOpt: zero hot-loop allocs in run(), bit-exact parity with run_parallel(4), Hartmann6 convergence
+    struct Hartmann6Const {
+        std::size_t size() const noexcept { return 6; }
+        double lower(std::size_t) const noexcept { return 0.0; }
+        double upper(std::size_t) const noexcept { return 1.0; }
+        double evaluate(ga::View<const double> x) const noexcept {
+            static constexpr double alpha[4] = {1.0, 1.2, 3.0, 3.2};
+            static constexpr double A[4][6] = {
+                {10.0, 3.0, 17.0, 3.5, 1.7, 8.0},
+                {0.05, 10.0, 17.0, 0.1, 8.0, 14.0},
+                {3.0, 3.5, 1.7, 10.0, 17.0, 8.0},
+                {17.0, 8.0, 0.05, 10.0, 0.1, 14.0}
+            };
+            static constexpr double P[4][6] = {
+                {0.1312, 0.1696, 0.5569, 0.0124, 0.8283, 0.5886},
+                {0.2329, 0.4135, 0.8307, 0.3736, 0.1004, 0.9991},
+                {0.2348, 0.1451, 0.3522, 0.2883, 0.3047, 0.6650},
+                {0.4047, 0.8828, 0.8732, 0.5743, 0.1091, 0.0381}
+            };
+            double outer = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                double inner = 0.0;
+                for (int j = 0; j < 6; ++j) { const double d = x[j] - P[i][j]; inner -= A[i][j] * d * d; }
+                outer -= alpha[i] * std::exp(inner);
+            }
+            return outer;
+        }
+    } h6;
+    {
+        ga::surrogate::BatchBayesOptConfig bcfg;
+        bcfg.batch_size = 4;
+        ga::surrogate::BatchBayesOpt<const Hartmann6Const> b_seq(h6, 42, bcfg), b_par(h6, 42, bcfg);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b1(120), b2(120);
+        b_seq.run(b1);
+        CHECK(ga::alloc::current() == a0);
+        b_par.run_parallel(b2, 4);
+        CHECK(b_seq.evaluations == 120 && b_par.evaluations == 120);
+        CHECK(b_seq.best_score() == b_par.best_score() && b_seq.surrogate_queries == b_par.surrogate_queries);
+        for (std::size_t d = 0; d < 6; ++d) CHECK(b_seq.best()[d] == b_par.best()[d]);
+        CHECK(b_seq.best_score() < -3.10);
+    }
+
+    // 3. SurrogateMoeaD (SA-MOEA/D) on ZDT1 10D at 150 real evaluations
+    struct Zdt1Box10 {
+        std::size_t size() const noexcept { return 10; }
+        std::size_t num_objectives() const noexcept { return 2; }
+        double lower(std::size_t) const noexcept { return 0.0; }
+        double upper(std::size_t) const noexcept { return 1.0; }
+        void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+            double s = 0.0;
+            for (std::size_t i = 1; i < x.size; ++i) s += x[i];
+            const double g = 1.0 + 9.0 * s / double(x.size - 1);
+            f[0] = x[0];
+            f[1] = g * (1.0 - std::sqrt(std::max(0.0, x[0] / g)));
+        }
+    } z1;
+    {
+        ga::surrogate::SurrogateMoeaD<Zdt1Box10> sm0(z1, 7);
+        ga::Budget b0(0); sm0.run(b0);
+        CHECK(sm0.evaluations == 1 && sm0.population_size() == 1);
+
+        ga::surrogate::SurrogateMoeaD<Zdt1Box10> sm1(z1, 42), sm2(z1, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b1(150), b2(150);
+        sm1.run(b1); sm2.run(b2);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(sm1.evaluations == 150 && sm1.surrogate_queries > 500);
+        CHECK(sm1.ideal()[0] == sm2.ideal()[0] && sm1.ideal()[1] == sm2.ideal()[1]);
+        const auto pf = sm1.pareto_indices();
+        CHECK(pf.size() >= 5);
+        CHECK(sm1.ideal()[0] < 0.10 && sm1.ideal()[1] < 1.15);
+        // Verify SA-MOEA/D strictly outperforms unassisted random LHS in 2D hypervolume at 150 evals
+        auto hv2d = [](std::vector<std::pair<double, double>> pts) {
+            std::vector<std::pair<double, double>> f;
+            for (auto const& pt : pts) if (pt.first < 1.1 && pt.second < 6.0) f.push_back(pt);
+            std::sort(f.begin(), f.end());
+            double hv = 0.0, cur_y = 6.0;
+            for (auto const& pt : f) {
+                if (pt.second < cur_y) { hv += (1.1 - pt.first) * (cur_y - pt.second); cur_y = pt.second; }
+            }
+            return hv;
+        };
+        std::vector<std::pair<double, double>> pf_pts;
+        for (std::size_t idx : pf) pf_pts.push_back({sm1.objectives(idx)[0], sm1.objectives(idx)[1]});
+        CHECK(hv2d(pf_pts) > 5.0);
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -1393,7 +1550,8 @@ int main() {
         moqd_tests();
         sparse_tsp_tests();
         surrogate_tests();
-        std::cout << "All V6 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
+        v7_tests();
+        std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
         return 1;

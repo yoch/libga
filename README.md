@@ -1,11 +1,11 @@
 # libga
 
-A **header-only C++17** library for evolutionary, memetic, multi-objective, Quality-Diversity, and surrogate-assisted optimization — with **zero external dependencies** and **10 ready-to-use CLI solvers**.
+A **header-only C++17** library for evolutionary, memetic, constrained, multi-objective, Quality-Diversity, and parallel surrogate-assisted optimization — with **zero external dependencies** and **11 ready-to-use CLI solvers**.
 
 Built for problems where speed, reproducibility, and numerical reliability matter:
 
-- **Zero dependencies, zero hot-loop allocations** — all scratch buffers are preallocated once at construction (automatically verified across all 10 CLI executables).
-- **Deterministic and resumable** — identical seed + work budget produces bit-identical trajectories, even when split across multiple `run()` calls.
+- **Zero dependencies, zero hot-loop allocations** — all scratch buffers are preallocated once at construction (automatically verified across all 11 CLI executables).
+- **Deterministic and resumable** — identical seed + work budget produces bit-identical trajectories, even when split across multiple `run()` calls or parallel worker threads (`BatchBayesOpt::run_parallel`).
 - **Thread-safe by design** — problem data stays immutable (`const Problem`) while each engine or thread operates on its own private `Workspace`.
 
 ---
@@ -37,6 +37,9 @@ ctest --test-dir build --output-on-failure
 
 # Expensive black-box optimization (coupled-oscillator RK4 inverse calibration, 150 evaluations)
 ./build/surrogate --benchmark oscillator8 --solver sa-lshade --work 150 --seed 1 --json
+
+# Constrained engineering optimization (Welded Beam 4D / 7 nonlinear constraints, 120 evaluations)
+./build/constrained --benchmark beam --solver cbo --work 120 --seed 1 --json
 ```
 
 ---
@@ -52,7 +55,10 @@ ctest --test-dir build --output-on-failure
 | Fast continuous black-box optimization (thousands of cheap evaluations) | `ga::real::LShade` or `ga::real::SepCmaEs` | [`include/ga/real.hpp`](include/ga/real.hpp) |
 | Combinatorial optimization via a `[0, 1]^n` random-key decoder | `ga::real::BrkgaProblem` (+ `ga::Engine`) | [`include/ga/real.hpp`](include/ga/real.hpp) |
 | **Expensive** continuous black-box functions (tight budgets: 50–500 real evaluations) | `SurrogateSepCmaEs`, `SurrogateLShade`, or `BayesOpt` | [`include/ga/surrogate.hpp`](include/ga/surrogate.hpp) |
-| Multiple competing objectives (Pareto front approximation) | `ga::MoeaD` (MOEA/D-DE) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
+| **Parallel** expensive black-box optimization (multi-core / Ask-Tell clusters) | `ga::surrogate::BatchBayesOpt` (`q`-BO) | [`include/ga/batch.hpp`](include/ga/batch.hpp) |
+| **Constrained** continuous black-box optimization ($g_k(x) \le 0$) | `ConstrainedBayesOpt` (SCBO) or `ConstrainedLShade` (Deb) | [`include/ga/constrained.hpp`](include/ga/constrained.hpp) |
+| Multiple competing objectives (cheap budgets: thousands of evals) | `ga::MoeaD` (MOEA/D-DE) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
+| **Expensive** multi-objective optimization (100–300 real evals) | `ga::surrogate::SurrogateMoeaD` (SA-MOEA/D) | [`include/ga/surrogate_mo.hpp`](include/ga/surrogate_mo.hpp) |
 | Diverse repertoire of high-performing solutions across a behavior grid | `ga::MapElites` (Quality-Diversity) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
 
 > **Practical rule of thumb for Rank-GP surrogates**: on 150-evaluation benchmarks, total surrogate overhead is roughly **1.1 ms** for `SurrogateSepCmaEs`, **2.1–2.2 ms** for `SurrogateLShade` (amortized refit every 4 evaluations), and **42–44 ms** for `BayesOpt`. Both trace-based break-even estimates and direct wall-clock timed validation (`T = 150 × eval_cost`, calibrated busy-wait objective) show surrogates outperforming non-surrogate baselines across **4/4** benchmarks starting at **100 µs/evaluation** (and on 3/3 tested benchmarks in direct timing even at **10 µs/evaluation**; see [V6.1 Report](docs/REPORT-V6-1.md)).
@@ -74,6 +80,7 @@ Each executable reads a standard instance from `stdin`, prints the best solution
 | `qap` | Quadratic Assignment Problem (QAPLIB) | Generalized $O(1)$ Taillard delta (symmetric & asymmetric) + Robust Tabu + Path Relinking | `./build/qap --work 800000 --seed 1 --json < benchmarks/data/qap-20.txt` |
 | `ranking` | Non-differentiable Ranking Calibration (NDCG@k) | Fair equal-budget comparison across 6 engines (`lshade`, `sepcma`, `brkga`, `bo`, `sa-lshade`, `sa-sepcma`) | `./build/ranking --solver bo --work 200 --seed 1 --json < benchmarks/data/ranking-bm25f-50q.txt` |
 | `surrogate` | Expensive Black-Box Calibration (4 benchmarks + `--stdin` RK4) | Compares `bo`, `sa-lshade`, `sa-sepcma`, `lshade`, `sepcma` | `./build/surrogate --benchmark hartmann6 --solver bo --work 150 --seed 1 --json` |
+| `constrained` | Constrained Engineering Optimization (`spring`, `vessel`, `beam`, `g08`) | `ConstrainedBayesOpt` (SCBO) & `ConstrainedLShade` (Deb feasibility rule) | `./build/constrained --benchmark beam --solver cbo --work 120 --seed 1 --json` |
 | `assignment` | Historical Linear Assignment Problem | Permutation GA (`const`-safe with `Workspace`) | `./build/assignment 200000 291 < benchmarks/data/assignment-pb2.txt` |
 
 <details>
@@ -93,7 +100,7 @@ Each executable reads a standard instance from `stdin`, prints the best solution
 include(FetchContent)
 FetchContent_Declare(libga
   GIT_REPOSITORY https://github.com/yoch/libga.git
-  GIT_TAG        v6.2.0
+  GIT_TAG        v7.0.0
 )
 FetchContent_MakeAvailable(libga) # builds header-only target only (apps/tests off by default)
 target_link_libraries(my_app PRIVATE libga::libga)
@@ -105,7 +112,7 @@ Or install system-wide / into a local prefix:
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --install build --prefix /usr/local
 # Downstream CMakeLists.txt:
-#   find_package(libga 6.2 CONFIG REQUIRED)
+#   find_package(libga 7.0 CONFIG REQUIRED)
 #   target_link_libraries(my_app PRIVATE libga::libga)
 ```
 
@@ -199,15 +206,18 @@ Full reproducible benchmark campaigns and integrity reports live in `docs/`:
 - **PFSP & Graph Coloring (GCP)**: cached-prefix/suffix Taillard DP + exact monotonic early-abort delivers **1.64×–2.06×** higher PFSP kernel throughput vs `--no-swap` (**1.86×–2.34×** vs historical default, cutting Taillard `ta081` 100×20 makespan from 6,321.4 to **6,276.4** with 2-pass cap); incremental GCP conflict tracking achieves **1.46×** higher end-to-end TabuCol throughput on 500-vertex dense graphs (`20.0 → 14.0` conflicts) and up to **9.3×** pure scan speedup at 1% conflict density.
 - **Expensive black-box optimization (150 real evaluations)**: on `oscillator8`, `sa-lshade` reaches **`1.65e-4` MSE** vs. `8.85e-4` for `lshade`; on `ackley10`, `sa-lshade` reaches **1.89** vs. 4.33 for `lshade`; on `rosenbrock10`, `sa-sepcma` reaches **42.1** vs. 318 for `lshade`.
 - **BM25F Ranking calibration (exact 200 real evaluations)**: `bo` (**0.9074**) and `sa-sepcma` (**0.9050**) outperform `sepcma` (0.8771), `lshade` (0.8586), and `brkga` (0.8046); on 5-fold cross-validation (`40 train / 10 held-out test`), black-box `sa-sepcma` (**0.8871**) matches a white-box heuristic coordinate-ascent baseline (`0.8828`, paired diff `+0.0044`, 95% query-level bootstrap CI `[-0.0077, +0.0163]`) on held-out queries from the corpus.
-- **Multi-Objective & Quality-Diversity**: `MoeaD` reaches **98.1%–99.3%** of analytical continuous Pareto Hypervolume on 10D ZDT1–ZDT3 & DTLZ2 (IGD+ `0.0038–0.0055`), and `MapElites` achieves **3.25×** higher QD-score than equal-budget random search on the 6-DOF planar arm.
+- **Constrained black-box optimization (120 real evaluations, 5 seeds)**: `ConstrainedBayesOpt` (SCBO with scale-invariant `bilog_standardized` constraint GPs and underflow-safe `log_prob_leq()`) achieves **5/5 feasible solutions** on all 4 standard engineering benchmarks (`spring` mean **0.01383** vs opt `0.012665`; `vessel` mean **6,236** vs `clshade` 20,648 and static-penalty `lshade-pen` 0/5 feasible; `beam` 7-constraint mean **1.801** vs `clshade` 3.010), while `ConstrainedLShade` wins on high-frequency sinusoidal `g08` (**-0.0840** vs -0.0431).
+- **Parallel `q`-Batch Bayesian Optimization (`BatchBayesOpt`)**: exact 1-point Schur-complement variance-deflation batch diversity + reusable preallocated worker pool delivers **2.00×** (`q=2`), **3.75×** (`q=4`), and **7.04×** (`q=8`) real wall-clock speedup on calibrated 8 ms `Hartmann6` evaluations with **bit-for-bit identical trajectories** between `threads=1` and `threads=4` (0 TSan races).
+- **Surrogate-Assisted Multi-Objective (`SurrogateMoeaD`)**: beats unassisted `MoeaD` and random sampling across **8/8** benchmark×budget combinations (`zdt1`, `zdt2`, `zdt3`, `dtlz2` 10D at 150 & 250 real evaluations), cutting `IGD+` by **2.2×–4.5×** (`dtlz2` 150 evals: `IGD+` **0.0559** vs 0.2423; `zdt2`: **0.3491** vs 1.5648) with only ~12 ms surrogate overhead at 150 evaluations.
+- **Multi-Objective & Quality-Diversity (large budgets)**: `MoeaD` reaches **98.1%–99.3%** of analytical continuous Pareto Hypervolume on 10D ZDT1–ZDT3 & DTLZ2 (IGD+ `0.0038–0.0055`), and `MapElites` achieves **3.25×** higher QD-score than equal-budget random search on the 6-DOF planar arm.
 
-Detailed campaign reports: [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md).
+Detailed campaign reports: [V7](docs/REPORT-V7.md) · [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md).
 
 ---
 
 ## Testing, Sanitizers, and Verification
 
-CI runs 5 Linux configurations on every push and pull request under `-Werror`: Linux GCC Release (including CLI validation, standalone export, `cmake --install` + `find_package(libga)` consumer smoke test, `--verify-git-ref`, and 79 integrity mutations), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
+CI runs 5 Linux configurations on every push and pull request under `-Werror`: Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` consumer smoke test, `--verify-git-ref`, and 98 integrity mutations), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
 
 ```sh
 # 1. Fail-fast AddressSanitizer + UndefinedBehaviorSanitizer build
@@ -216,12 +226,13 @@ cmake --build build-san -j4
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   ctest --test-dir build-san --output-on-failure
 
-# 2. Report & witness integrity checks (headers, apps, tests, corpora, 130 recomputed witnesses)
-python3 -O benchmarks/v6/report.py --check
-python3 -O benchmarks/v6_1/report.py --check
+# 2. Report & witness integrity checks (headers, apps, tests, corpora, independently recomputed witnesses)
+python3 -O benchmarks/v7/report.py --check
 python3 -O benchmarks/v6_2/report.py --verify-git-ref --check
+python3 -O benchmarks/v6_1/report.py --check
+python3 -O benchmarks/v6/report.py --check
 python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check
-python3 -O tests/test_report_integrity.py   # 79 tampering mutations rejected (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2)
+python3 -O tests/test_report_integrity.py   # 98 tampering mutations rejected (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 19 V7)
 ```
 
 ---
@@ -230,12 +241,12 @@ python3 -O tests/test_report_integrity.py   # 79 tampering mutations rejected (3
 
 ```text
 include/
-  ga/           Header-only generic engines (core, real, linkage, moqd, surrogate, alloc_tracker)
+  ga/           Header-only generic engines (core, real, linkage, moqd, surrogate, constrained, batch, surrogate_mo, alloc_tracker)
   problems/     Combinatorial & continuous problem adapters (tsp, cvrp, vrptw, pfsp, gcp, maxsat, qap, ranking, assignment)
-apps/           10 CLI executables
+apps/           11 CLI executables
 tests/          C++ suites (correctness, audit oracles, multi-TU), CLI validator, and integrity mutation tests
-benchmarks/     Frozen corpora, evaluation/reporting scripts, and V1–V6 artifacts
-docs/           Detailed benchmark reports (V1–V6)
+benchmarks/     Frozen corpora, evaluation/reporting scripts, and V1–V7 artifacts
+docs/           Detailed benchmark reports (V1–V7)
 tools/          Single-file C++ bundle export script
 codingame/      Historical single-file TSP exports
 ```
@@ -256,6 +267,7 @@ codingame/      Historical single-file TSP exports
 - **Adaptive timed budgets (`ga::Budget`) & interruptible GP refits**: non-timed `Budget(work)` calls perform zero clock reads (bit-exact trajectories); timed `Budget(start, seconds)` provides **cooperative deadlines** (not hard real-time guarantees against OS preemption or uninterruptible user evaluators) distinguishing fine combinatorial `tick()` polling (adaptive 1/1 to 1/1024) from `evaluation_tick()` (unconditional clock check immediately before `problem_.evaluate()` across all 5 continuous/surrogate engines, with zero phantom ticks on aborted surrogate steps). `RankGpModel::fit(&budget)` checks cancellation across all costly phases (sort/transform, ARD, scaling, Cholesky, triangular solves, pre-commit), preserving prior snapshots on pre-invalidation abort and clearing `ready()` / `active_nugget()` on post-invalidation abort (`M = 2048` aborts cleanly in `~1 ms` vs `~660 ms` full fit). Anti-starvation fallback operates at evaluation level on `BayesOpt` and `SurrogateLShade` (`refit_interval >= 1`), generation-start refit bypass on `SurrogateLShade` (`refit_interval == 0`), and generation level on `SurrogateSepCmaEs` (preserving `eff_chi`), assuming slices long enough for minimal preparation + 1 evaluation.
 - **Sparse TSP**: above 2,000 cities, `Tsp` builds exact k-NN candidate lists via an adaptive three-path builder — $O(N \cdot k)$ exact fast-path on all-coincident inputs (intentionally changing search trajectory while preserving optimal `0.0` length and exact `nb_fp`), contiguous uniform spatial grid with exact squared-distance rejection on balanced low-aspect point clouds, and a flat-array 2D KD-tree fallback (with sorted coincident-leaf early stopping and linear `hypot` fallback on extreme `1e-200`/`1e150` scales) on clustered, collinear, anisotropic, and outlier distributions. Non-coincident fixed-work 5-slice checkpoints, final state, and counters remain bit-identical to V6.1.
 - **Workspace & genome preconditions**: all problem adapters (`Tsp`, `Cvrp`, `Vrptw`, `Pfsp`, `Gcp`, `Qap`, `MaxSat`) validate `Workspace` dimensions and genome lengths at public boundaries (throwing `std::invalid_argument` on mismatch while keeping zero allocations on valid calls), and `Tsp` / `Cvrp` / `Vrptw` bind each `Workspace` via a monotonic `instance_id_` so cross-instance same-dimension reuse automatically resets persistent scratch state (including `Tsp::on_polished()`).
+- **Constrained, Parallel Batch-BO, and SA-MOEA/D (`constrained.hpp`, `batch.hpp`, `surrogate_mo.hpp`)**: inequality convention is strictly `g_k(x) <= 0` feasible; constraint and multi-objective output buffers are pre-filled with `NaN` before each user hook call to catch partial writes. `RankGpModel::log_prob_leq()` requires `TargetTransform::standardized` or `bilog_standardized` (throwing `std::logic_error` on `rank_normal`). `BatchBayesOpt::run_parallel(budget, num_threads)` requires a thread-safe `const` `evaluate()` method, allocates its worker pool once per `run_parallel()` call, commits batch results in deterministic slot order `0..k-1` (bit-identical to `run()` on fixed work budgets), and enforces batch-level cooperative deadlines on timed budgets.
 - **Concurrency & `alloc_tracker`**: `const Problem` prevents accidental writes to ordinary shared state, but cannot guard user `mutable` members or unsynchronized globals. In multi-TU binaries, define `#define GA_ALLOC_TRACKER_IMPLEMENTATION` before `#include "ga/alloc_tracker.hpp"` in **exactly one** translation unit (automatically disabled under ThreadSanitizer; zero-allocation proofs come from Release and ASan+UBSan builds).
 
 </details>

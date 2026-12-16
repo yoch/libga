@@ -381,6 +381,29 @@ if True:
         assert sstats['loop_allocations'] == 0 and sstats['evaluations'] == 140 and sstats['surrogate_queries'] > 0
     result['surrogate_check'] = {'solvers': ['bo', 'sa-lshade', 'sa-sepcma'], 'deterministic': True, 'loop_allocations': 0}
 
+assert (build / 'constrained').exists()
+if True:
+    assert subprocess.run([str(build / 'constrained'), '--benchmark', 'unknown'], capture_output=True, text=True).returncode != 0
+    assert subprocess.run([str(build / 'constrained'), '--solver', 'unknown'], capture_output=True, text=True).returncode != 0
+    for solver, budget_w in [('cbo', '120'), ('clshade', '400')]:
+        c1 = subprocess.run([str(build / 'constrained'), '--benchmark', 'g08', '--solver', solver, '--seed', '42', '--work', budget_w, '--json'],
+                            capture_output=True, text=True, check=True)
+        c2 = subprocess.run([str(build / 'constrained'), '--benchmark', 'g08', '--solver', solver, '--seed', '42', '--work', budget_w, '--json'],
+                            capture_output=True, text=True, check=True)
+        assert c1.stdout == c2.stdout
+        cst = json.loads(c1.stderr)
+        assert cst['loop_allocations'] == 0 and cst['evaluations'] == int(budget_w) and cst['feasible'] is True
+        # Independently verify g08 objective and constraints from printed solution vector
+        clines = c1.stdout.splitlines()
+        rep_sc, rep_feas, rep_viol = float(clines[0].split()[0]), int(clines[0].split()[1]), float(clines[0].split()[2])
+        cx = list(map(float, clines[1].split()))
+        assert len(cx) == 2 and all(0.001 <= v <= 10.0 for v in cx)
+        g0 = cx[0] * cx[0] - cx[1] + 1.0
+        g1 = 1.0 - cx[0] + (cx[1] - 4.0) ** 2
+        ver_f = -(math.sin(2.0 * math.pi * cx[0]) ** 3 * math.sin(2.0 * math.pi * cx[1])) / (cx[0] ** 3 * (cx[0] + cx[1]))
+        assert rep_feas == 1 and rep_viol == 0.0 and g0 <= 1e-12 and g1 <= 1e-12 and abs(ver_f - rep_sc) < 1e-9
+    result['constrained_check'] = {'solvers': ['cbo', 'clshade'], 'benchmark': 'g08', 'deterministic': True, 'loop_allocations': 0}
+
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result, indent=2))

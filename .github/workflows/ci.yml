@@ -111,6 +111,8 @@ jobs:
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v6_1/qual.cpp -o build/v6_1_qual
           python3 -O benchmarks/v6_2/report.py --verify-git-ref --check > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV62_OPT benchmarks/v6_2/qual.cpp -o build/v6_2_qual -pthread
+          python3 -O benchmarks/v7/report.py --check > /dev/null
+          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v7/qual.cpp -o build/v7_qual -pthread
           python3 benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 tests/test_report_integrity.py
@@ -124,12 +126,15 @@ jobs:
           cat > build/consumer/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.16)
           project(libga_consumer LANGUAGES CXX)
-          find_package(libga 6.2 CONFIG REQUIRED)
+          find_package(libga 7.0 CONFIG REQUIRED)
           add_executable(app main.cpp)
           target_link_libraries(app PRIVATE libga::libga)
           EOF
           cat > build/consumer/main.cpp <<'EOF'
+          #include "ga/batch.hpp"
+          #include "ga/constrained.hpp"
           #include "ga/surrogate.hpp"
+          #include "ga/surrogate_mo.hpp"
           struct P {
               std::size_t size() const noexcept { return 2; }
               double lower(std::size_t) const noexcept { return -1.0; }
@@ -138,9 +143,9 @@ jobs:
           };
           int main() {
               P p;
-              ga::surrogate::SurrogateSepCmaEs<P> opt(p, 1);
-              ga::Budget b(10);
-              opt.run(b);
+              ga::surrogate::BatchBayesOpt<const P> opt(p, 1);
+              ga::Budget b(12);
+              opt.run_parallel(b, 2);
               return opt.has_best() ? 0 : 1;
           }
           EOF

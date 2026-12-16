@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unified mutation test suite verifying benchmarks/v6/report.py (live), benchmarks/v4/report.py (--frozen),
-benchmarks/v6_1/report.py (live), and benchmarks/v6_2/report.py (live) catch tampering/staleness even under `python3 -O`."""
+benchmarks/v6_1/report.py (live), benchmarks/v6_2/report.py (live), and benchmarks/v7/report.py (live)
+catch tampering/staleness even under `python3 -O`."""
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -9,7 +10,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 def make_sandbox(td: Path) -> Path:
     sb = td / 'repo'
-    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v6_2', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
+    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v7', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v6_2', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
     (sb / 'tests').mkdir(parents=True, exist_ok=True)
     for tfile in ('validate.py', 'test.cpp', 'audit_test.cpp', 'multitu_a.cpp', 'multitu_b.cpp'):
@@ -33,6 +34,11 @@ def run_v6_2_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProce
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+def run_v7_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess:
+    cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v7/report.py'), '--repo', str(sb), '--check']
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
 def run_v4_frozen_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess:
     cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v4/report.py'), '--repo', str(sb), '--frozen', '--check']
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -52,6 +58,9 @@ def main() -> None:
             r62 = run_v6_2_check(sb, optimize=opt)
             if r62.returncode != 0:
                 raise SystemExit(f'Clean V6.2 baseline failed (optimize={opt}):\n{r62.stderr}')
+            r7 = run_v7_check(sb, optimize=opt)
+            if r7.returncode != 0:
+                raise SystemExit(f'Clean V7 baseline failed (optimize={opt}):\n{r7.stderr}')
             r4 = run_v4_frozen_check(sb, optimize=opt)
             if r4.returncode != 0:
                 raise SystemExit(f'Clean V4 frozen baseline failed (optimize={opt}):\n{r4.stderr}')
@@ -758,7 +767,222 @@ def main() -> None:
             raise SystemExit(f'Authentic V6.2 missing-incumbent (score=null) result was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v62_authentic_missing_incumbent_null_score: PASS (R2-E03)')
 
-    print('All 79 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live) killed + 3 positive acceptance tests passed under python3 -O.')
+    # === PART 5: 14 V7 LIVE MUTATIONS + 1 POSITIVE ACCEPTANCE TEST ===
+    # 1. Tampered V7 header on disk
+    def mut_v7_hdr(sb: Path):
+        p = sb / 'include/ga/constrained.hpp'
+        p.write_text(p.read_text() + '\n// v7 tampered\n')
+    expect_rejected(run_v7_check, 'v7_header_tamper', mut_v7_hdr)
+
+    # 2. Tampered V7 qualification harness source
+    def mut_v7_script(sb: Path):
+        p = sb / 'benchmarks/v7/qual.cpp'
+        p.write_text(p.read_text() + '\n// qual tampered\n')
+    expect_rejected(run_v7_check, 'v7_qual_source_tamper', mut_v7_script)
+
+    # 3. Invalid binary SHA-256
+    def mut_v7_bin(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['binary_sha256'] = 'deadbeef'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_invalid_binary_sha', mut_v7_bin)
+
+    # 4. Tampered constrained witness best_x (caught by pure-Python oracle)
+    def mut_v7_cons_witness(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['constrained'][0]['runs'][0]['best_x'][0] += 0.05
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_constrained_witness_tamper', mut_v7_cons_witness)
+
+    # 5. Dishonest feasible flag on infeasible constrained run
+    def mut_v7_cons_feas(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        for row in d['constrained']:
+            if row['benchmark'] == 'vessel' and row['solver'] == 'lshade-pen':
+                row['runs'][0]['feasible'] = True
+                row['feasible_runs'] = 1
+                row['feasible_mean_score'] = row['runs'][0]['best_score']
+                row['feasible_median_score'] = row['runs'][0]['best_score']
+                row['feasible_best_score'] = row['runs'][0]['best_score']
+                break
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_constrained_dishonest_feasible', mut_v7_cons_feas)
+
+    # 6. Non-zero hot-loop allocations on constrained run
+    def mut_v7_cons_alloc(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['constrained'][0]['runs'][0]['loop_allocations'] = 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_constrained_nonzero_allocs', mut_v7_cons_alloc)
+
+    # 7. Wrong evaluation budget on constrained run
+    def mut_v7_cons_evals(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['constrained'][0]['runs'][0]['evaluations'] = 119
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_constrained_wrong_evals', mut_v7_cons_evals)
+
+    # 8. Altered constrained feasible_mean_score inconsistent with raw runs
+    def mut_v7_cons_mean(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['constrained'][0]['feasible_mean_score'] -= 0.002
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_constrained_altered_mean', mut_v7_cons_mean)
+
+    # 9. Broken bit-exact thread parity between (q=4, t=1) and (q=4, t=4)
+    def mut_v7_batch_parity(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        for row in d['batch_speedup']:
+            if row['q'] == 4 and row['threads'] == 4:
+                row['runs'][0]['surrogate_queries'] += 1
+                break
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_batch_broken_thread_parity', mut_v7_batch_parity)
+
+    # 10. Altered batch wall-clock speedup inconsistent with median_wall_ms
+    def mut_v7_batch_spd(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['batch_speedup'][-1]['speedup_vs_q1'] += 0.5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_batch_altered_speedup', mut_v7_batch_spd)
+
+    # 11. Tampered oscillator8 RK4 witness in batch_efficiency
+    def mut_v7_osc_witness(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        for row in d['batch_efficiency']:
+            if row['benchmark'] == 'oscillator8' and row['q'] == 2:
+                row['runs'][0]['best_x'][0] = 0.55
+                break
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_batch_oscillator8_witness_tamper', mut_v7_osc_witness)
+
+    # 12. Tampered SA-MOEA/D Pareto decision vector
+    def mut_v7_samo_witness(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['samo'][0]['runs'][0]['pareto_x'][0][1] = 0.99
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_pareto_witness_tamper', mut_v7_samo_witness)
+
+    # 13. Dominated point inserted into SA-MOEA/D Pareto front (even with exact matching objective)
+    def mut_v7_samo_dom(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        run = d['samo'][0]['runs'][0]
+        # [0.5, 1.0, ..., 1.0] has f0=0.5, g=10, f1=10*(1-sqrt(0.05))~7.7639 (dominated by existing ZDT1 front!)
+        bad_x = [0.5] + [1.0] * 9
+        bad_f = [0.5, 10.0 * (1.0 - (0.05 ** 0.5))]
+        run['pareto_x'].append(bad_x)
+        run['pareto_f'].append(bad_f)
+        run['pareto_size'] = len(run['pareto_f'])
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_dominated_front_point', mut_v7_samo_dom)
+
+    # 14. Altered SA-MOEA/D aggregate mean_hv inconsistent with recomputed 2D HV
+    def mut_v7_samo_hv(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['samo'][0]['mean_hv'] += 0.25
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_altered_mean_hv', mut_v7_samo_hv)
+
+    # 15. Forged v7_scripts_digest or bad compile flags (Codex #14)
+    def mut_v7_scripts_dig(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['v7_scripts_digest'] = 'a' * 64
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_forged_scripts_digest', mut_v7_scripts_dig)
+
+    # 16. Degenerate all-zero binary SHA-256 (Codex #14)
+    def mut_v7_zero_bin(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['binary_sha256'] = '0' * 64
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_degenerate_zero_binary_sha', mut_v7_zero_bin)
+
+    # 17. Impossible parallel speedup violating physical spin-wait lower bound (Codex #15)
+    def mut_v7_impossible_spd(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        q1_med = d['batch_speedup'][0]['median_wall_ms']
+        row = d['batch_speedup'][-1]  # q=8, threads=8
+        for r in row['runs']:
+            r['wall_ms'] = 1.0
+        row['median_wall_ms'] = 1.0
+        row['iqr_wall_ms'] = 0.0
+        row['speedup_vs_q1'] = q1_med / 1.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_batch_impossible_speedup', mut_v7_impossible_spd)
+
+    # 18. Forged constrained mean_feasible_evals aggregate (Codex #16)
+    def mut_v7_mean_feas_ev(sb: Path):
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        d['constrained'][0]['mean_feasible_evals'] = 10000.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_constrained_forged_mean_feas_evals', mut_v7_mean_feas_ev)
+
+    # 19. Impossible 25-point nondominated ZDT1 front for 24-subproblem SA-MOEA/D (Codex #17)
+    def mut_v7_samo_25pts(sb: Path):
+        import math as _m
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        row = d['samo'][0]  # zdt1 / 150 / sa-moead
+        xs = [[i / 24.0] + [0.0] * 9 for i in range(25)]
+        fs = [[x[0], 1.0 - _m.sqrt(x[0])] for x in xs]
+        row['runs'][0]['pareto_x'] = xs
+        row['runs'][0]['pareto_f'] = fs
+        row['runs'][0]['pareto_size'] = 25
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v7_check, 'v7_samo_impossible_25pt_front', mut_v7_samo_25pts)
+
+    # Positive integrity check 4 (V7): authentically 0/5 feasible constrained solver (null aggregates) MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v7/results.json'
+        d = json.loads(p.read_text())
+        row = d['constrained'][0]  # spring / cbo
+        # Compute exact infeasible spring witness x = [1.5, 0.3, 2.0]
+        dx, Dx, Nx = 1.5, 0.3, 2.0
+        g0 = 1.0 - (Dx ** 3 * Nx) / (71785.0 * dx ** 4)
+        g1 = 1e6 + (dx - Dx)
+        g2 = 1.0 - (140.45 * dx) / (Dx * Dx * Nx)
+        g3 = (dx + Dx) / 1.5 - 1.0
+        gs = [g0, g1, g2, g3]
+        f_val = (Nx + 2.0) * Dx * dx * dx
+        s_v = sum(max(0.0, g) for g in gs)
+        m_v = max([0.0] + gs)
+        for run in row['runs']:
+            run['best_x'] = [dx, Dx, Nx]
+            run['best_g'] = gs
+            run['best_score'] = f_val
+            run['sum_violation'] = s_v
+            run['max_violation'] = m_v
+            run['feasible'] = False
+            run['feasible_evaluations'] = 0
+        row['feasible_runs'] = 0
+        row['feasible_mean_score'] = None
+        row['feasible_median_score'] = None
+        row['feasible_best_score'] = None
+        row['mean_feasible_evals'] = 0.0
+        p.write_text(json.dumps(d))
+        r_ok = run_v7_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic unfavorable V7 infeasible row was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v7_authentic_infeasible_constrained_row: PASS (integrity != forced wins)')
+
+    print('All 98 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 19 V7 live) killed + 4 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':

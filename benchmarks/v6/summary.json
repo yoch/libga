@@ -1,14 +1,14 @@
 {
-  "provenance_headers_digest": "421f346eb4675dc95e39eda7f1620fd06e69cee3a09a45ecaae86ae88bb8fa68",
-  "provenance_sources_digest": "354e3e86d3d61e04c203dcf03c5e263111610c6791603c7ebae67179aadefa8c",
+  "provenance_headers_digest": "a0f6d3f96d7307134707f009de993269b1442af6a19b849afa4685e527567834",
+  "provenance_sources_digest": "2d4005f11c5e8ecf6ae82235c993deda403d89a2840b070f45c1d687e80e1390",
   "tsp_sha256": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
   "binaries_sha256": {
     "tsp": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
     "pfsp": "10e8aac89cc7132ea7a182b2e02650cafa699d92c0fbec8cfc6b3b47e3b39e45",
     "vrptw": "f307687e1133781b77541f8e2d54e27c8d9db235e1648ddb8c7d66a0e18370ee",
     "gcp": "21c79c3a8d3ae3d463a12d4d790f8f720cf74c0685ad0139018345c65078be0d",
-    "ranking": "ac95db668851879eda0aade71d4cadd47351ed753b923d0a1fac949a54ed3ab2",
-    "surrogate": "800bcdc172d36203a7267a6bdc8e30dbde48870de5c257282b2b7bfa078b3956"
+    "ranking": "9c2e9542d93253792fc102e08806b24012efc6af821987520dba657d44898424",
+    "surrogate": "a80bbfcecebb0275864f75444624534207d429bd919c1e4b76fd443b5b6480a0"
   },
   "standalone_bytes": 99503,
   "sparse_tsp": [
@@ -19,9 +19,9 @@
       "seconds": 1.5,
       "seeds": 3,
       "local_mean": 373122.1019777985,
-      "ga_mean": 368042.09998444474,
-      "mean_gain_percent": 1.3614371330008757,
-      "mean_gpx_success": 439,
+      "ga_mean": 368487.5841585974,
+      "mean_gain_percent": 1.242064438465999,
+      "mean_gpx_success": 412,
       "sparse": true,
       "zero_hot_allocations": true
     },
@@ -32,9 +32,9 @@
       "seconds": 2.0,
       "seeds": 3,
       "local_mean": 469456.4557155366,
-      "ga_mean": 466055.5150274962,
-      "mean_gain_percent": 0.7244038657013211,
-      "mean_gpx_success": 309,
+      "ga_mean": 466133.75933680916,
+      "mean_gain_percent": 0.7077317081711961,
+      "mean_gpx_success": 298.6666666666667,
       "sparse": true,
       "zero_hot_allocations": true
     }
@@ -76,9 +76,9 @@
       "full_min_dist": 857.6310549377982,
       "full_mean_routes": 7,
       "feasible_runs": 5,
-      "no_ls_mean_dist": 895.6956789167544,
+      "no_ls_mean_dist": 896.4859582852324,
       "no_ls_feasible_runs": 5,
-      "mean_gain_percent": 4.235876778080692,
+      "mean_gain_percent": 4.319365615081838,
       "zero_hot_allocations": true
     },
     {
@@ -91,9 +91,9 @@
       "full_min_dist": 1517.8069307233773,
       "full_mean_routes": 12,
       "feasible_runs": 5,
-      "no_ls_mean_dist": 1749.061836155119,
+      "no_ls_mean_dist": 1751.1018490589454,
       "no_ls_feasible_runs": 5,
-      "mean_gain_percent": 13.097697770558122,
+      "mean_gain_percent": 13.192993826474131,
       "zero_hot_allocations": true
     }
   ],

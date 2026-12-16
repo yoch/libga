@@ -1,6 +1,6 @@
 # libga V6.2: Adaptive Sparse TSP, Real-Time Deadline Control & Workspace Hardening Qualification
 
-Direct A/B qualification comparing exact **V6.1 baseline** (`36c276ee6f59`) against **V6.2** (`sources_digest: 35d42cb79ef9`) on `macOS-27.2.1-arm64-arm-64bit-Mach-O` (`Apple clang version 21.0.0 (clang-2100.5.3.3)`, `-std=c++17 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror`).
+Direct A/B qualification comparing exact **V6.1 baseline** (`36c276ee6f59`) against **V6.2** (`sources_digest: cc1cf684f5e7`) on `macOS-27.2.1-arm64-arm-64bit-Mach-O` (`Apple clang version 21.0.0 (clang-2100.5.3.3)`, `-std=c++17 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror`).
 All A/B benchmarks execute in **per-repetition / per-seed alternating AB/BA paired order**, retain every individual per-rep and per-seed observation in `benchmarks/v6_2/results.json`, and verify **0 hot-loop allocations**.
 
 ## Equivalence & Contract Classification
@@ -21,15 +21,15 @@ Note (`R2-C03`): `SparseBuildStats` counters are incremented only during one-tim
 
 | Distribution | $N$ | V6.1 Build Median (IQR) | **V6.2 Build Median (IQR)** | Speedup | V6.2 Builder | Max Cell / KD Depth | Exact Dist Evals | Sq-Rejected |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| `uniform` | 2,001 | 1.71 ms (±1.08) | **1.95 ms** (±1.55) | **0.88×** | `uniform_grid` | cell=13 | 71,377 | 94,611 |
-| `uniform` | 4,000 | 2.82 ms (±0.03) | **2.93 ms** (±0.08) | **0.96×** | `uniform_grid` | cell=11 | 144,625 | 198,093 |
-| `uniform` | 8,000 | 6.09 ms (±0.03) | **6.13 ms** (±0.11) | **0.99×** | `uniform_grid` | cell=12 | 289,392 | 411,454 |
-| `uniform` | 15,000 | 11.72 ms (±0.06) | **11.54 ms** (±0.04) | **1.02×** | `uniform_grid` | cell=13 | 538,445 | 795,338 |
-| `clustered` | 15,000 | 37.55 ms (±0.16) | **14.79 ms** (±0.14) | **2.54×** | `kdtree` | depth=11 | 667,660 | 625,029 |
-| `collinear` | 15,000 | 27.22 ms (±0.13) | **6.96 ms** (±0.11) | **3.91×** | `kdtree` | depth=11 | 507,795 | 99,453 |
-| `anisotropic` | 15,000 | 330.06 ms (±3.21) | **8.97 ms** (±0.06) | **36.79×** | `kdtree` | depth=11 | 511,799 | 129,178 |
-| `coincident` | 15,000 | 188.05 ms (±4.94) | **0.22 ms** (±0.02) | **855.56×** | `coincident_fast` | coinc | 0 | 0 |
-| `single_outlier` | 15,000 | 260.47 ms (±1.59) | **14.78 ms** (±0.11) | **17.62×** | `kdtree` | depth=11 | 669,492 | 649,370 |
+| `uniform` | 2,001 | 1.50 ms (±0.03) | **1.57 ms** (±0.09) | **0.95×** | `uniform_grid` | cell=13 | 71,377 | 94,611 |
+| `uniform` | 4,000 | 3.06 ms (±0.07) | **3.15 ms** (±0.03) | **0.97×** | `uniform_grid` | cell=11 | 144,625 | 198,093 |
+| `uniform` | 8,000 | 6.50 ms (±0.16) | **6.53 ms** (±0.17) | **1.00×** | `uniform_grid` | cell=12 | 289,392 | 411,454 |
+| `uniform` | 15,000 | 12.40 ms (±0.38) | **12.13 ms** (±0.56) | **1.02×** | `uniform_grid` | cell=13 | 538,445 | 795,338 |
+| `clustered` | 15,000 | 39.75 ms (±0.30) | **15.83 ms** (±0.06) | **2.51×** | `kdtree` | depth=11 | 667,660 | 625,029 |
+| `collinear` | 15,000 | 28.37 ms (±0.58) | **7.51 ms** (±0.09) | **3.78×** | `kdtree` | depth=11 | 507,795 | 99,453 |
+| `anisotropic` | 15,000 | 343.49 ms (±24.72) | **9.64 ms** (±0.17) | **35.65×** | `kdtree` | depth=11 | 511,799 | 129,178 |
+| `coincident` | 15,000 | 192.49 ms (±9.10) | **0.25 ms** (±0.01) | **759.94×** | `coincident_fast` | coinc | 0 | 0 |
+| `single_outlier` | 15,000 | 269.34 ms (±3.93) | **16.38 ms** (±0.31) | **16.44×** | `kdtree` | depth=11 | 669,492 | 649,370 |
 
 ## 2. Cross-Version Fixed-Work Equivalence & 15,000-City Search vs E2E Quality / Overshoot
 
@@ -48,87 +48,87 @@ Note on overshoot phase decomposition (`G02`): at $N = 15{,}000$ with `0.5 s` bu
 
 | Mode | Distribution | V6.1 Mean Length | **V6.2 Mean Length** | V6.1 Overshoot (Mean / Max) | **V6.2 Overshoot (Mean / Max)** | V6.2 Stop Phase |
 |---|---|---:|---:|---:|---:|---|
-| Search `0.5 s` | `uniform` | 902418.4 | **902418.4** | 0.03 / 0.03 ms | **0.03 / 0.04 ms** | `engine_initialize` |
-| Search `0.5 s` | `clustered` | 132729.1 | **132729.1** | 0.04 / 0.04 ms | **0.03 / 0.03 ms** | `engine_initialize` |
-| Search `0.5 s` | `collinear` | 19995.7 | **19995.7** | 0.03 / 0.03 ms | **0.12 / 0.30 ms** | `engine_initialize` |
-| Search `0.5 s` | `anisotropic` | 3152735.1 | **3152735.1** | 0.03 / 0.04 ms | **0.03 / 0.03 ms** | `engine_initialize` |
-| Search `0.5 s` | `coincident` | 0.0 | **0.0** | 60.87 / 63.32 ms | **0.05 / 0.12 ms** | `evolution_loop` |
-| Search `0.5 s` | `single_outlier` | 28293029.6 | **28293029.6** | 0.03 / 0.04 ms | **0.03 / 0.03 ms** | `engine_initialize` |
-| Total E2E `0.5 s` | `uniform` | 902418.4 | **902418.4** | 0.49 / 0.79 ms | **0.03 / 0.03 ms** | `engine_initialize` |
-| Total E2E `0.5 s` | `clustered` | 132729.1 | **132729.1** | 0.03 / 0.04 ms | **7.33 / 10.19 ms** | `engine_initialize` |
-| Total E2E `0.5 s` | `collinear` | 19995.7 | **19995.7** | 0.03 / 0.04 ms | **2.68 / 7.97 ms** | `engine_initialize` |
-| Total E2E `0.5 s` | `anisotropic` | 3153482.3 | **3152735.1** | 0.92 / 2.68 ms | **1.78 / 5.27 ms** | `engine_initialize` |
-| Total E2E `0.5 s` | `coincident` | 0.0 | **0.0** | 98.67 / 105.26 ms | **0.02 / 0.02 ms** | `evolution_loop` |
-| Total E2E `0.5 s` | `single_outlier` | 28293035.8 | **28293029.6** | 0.03 / 0.03 ms | **0.04 / 0.05 ms** | `engine_initialize` |
+| Search `0.5 s` | `uniform` | 902418.4 | **902418.4** | 0.03 / 0.04 ms | **0.03 / 0.03 ms** | `engine_initialize` |
+| Search `0.5 s` | `clustered` | 132729.1 | **132729.1** | 7.07 / 9.36 ms | **0.03 / 0.04 ms** | `engine_initialize` |
+| Search `0.5 s` | `collinear` | 19995.7 | **19995.7** | 0.06 / 0.08 ms | **0.04 / 0.04 ms** | `engine_initialize` |
+| Search `0.5 s` | `anisotropic` | 3152735.1 | **3152735.1** | 0.04 / 0.04 ms | **0.04 / 0.04 ms** | `engine_initialize` |
+| Search `0.5 s` | `coincident` | 0.0 | **0.0** | 92.84 / 101.73 ms | **0.02 / 0.02 ms** | `evolution_loop` |
+| Search `0.5 s` | `single_outlier` | 28293029.6 | **28293029.6** | 0.03 / 0.04 ms | **0.05 / 0.06 ms** | `engine_initialize` |
+| Total E2E `0.5 s` | `uniform` | 902418.4 | **902418.4** | 0.04 / 0.04 ms | **0.03 / 0.04 ms** | `engine_initialize` |
+| Total E2E `0.5 s` | `clustered` | 132729.1 | **132729.1** | 0.04 / 0.05 ms | **0.35 / 1.00 ms** | `engine_initialize` |
+| Total E2E `0.5 s` | `collinear` | 19995.7 | **19995.7** | 0.14 / 0.23 ms | **0.03 / 0.04 ms** | `engine_initialize` |
+| Total E2E `0.5 s` | `anisotropic` | 3153482.3 | **3152735.1** | 0.04 / 0.04 ms | **0.04 / 0.04 ms** | `engine_initialize` |
+| Total E2E `0.5 s` | `coincident` | 0.0 | **0.0** | 123.07 / 124.76 ms | **0.31 / 0.89 ms** | `evolution_loop` |
+| Total E2E `0.5 s` | `single_outlier` | 28293035.8 | **28293029.6** | 0.03 / 0.04 ms | **0.94 / 2.77 ms** | `engine_initialize` |
 
 ## 3. Direct Timed Surrogate Overshoot & Quality A/B (V6.1 vs V6.2, `T = 150 × c`, 3 Seeds AB/BA)
 
-Scope caveat (`G03`, `R2-E06`): results apply specifically to the 4 tested benchmarks, dimensions (`6–10D`), calibrated synthetic busy-wait costs, 3 seeds, and measurement hardware (`engine construction excluded`; quality measured strictly on incumbents completed before `T`). Observed **0/180** post-deadline evaluation starts in V6.2 (vs **320** in V6.1) is an empirical result for this campaign, not a hard real-time guarantee against OS preemption. Table 3a summarizes across all 4 benchmarks for all 3 cost levels (`100 µs`, `1 ms`, `5 ms`); Table 3b breaks out per-benchmark results at `1 ms` and `5 ms`. Paired score difference `V6.2 − V6.1` is negative when V6.2 achieves a lower (better) minimization score.
+Scope caveat (`G03`, `R2-E06`): results apply specifically to the 4 tested benchmarks, dimensions (`6–10D`), calibrated synthetic busy-wait costs, 3 seeds, and measurement hardware (`engine construction excluded`; quality measured strictly on incumbents completed before `T`). Observed **0/180** post-deadline evaluation starts in V6.2 (vs **262** in V6.1) is an empirical result for this campaign, not a hard real-time guarantee against OS preemption. Table 3a summarizes across all 4 benchmarks for all 3 cost levels (`100 µs`, `1 ms`, `5 ms`); Table 3b breaks out per-benchmark results at `1 ms` and `5 ms`. Paired score difference `V6.2 − V6.1` is negative when V6.2 achieves a lower (better) minimization score.
 
 ### 3a. Summary Across 4 Benchmarks (12 Runs per Cost × Solver)
 
 | Cost $c$ (`T`) | Solver | V6.1 Overshoot Mean / Max (Post-DL Evals) | **V6.2 Overshoot Mean / Max (Post-DL Evals)** |
 |---|---|---:|---:|
-| 100 µs (`15 ms`) | `lshade` | 0.28 / 0.34 ms (30) | **0.03 / 0.05 ms** (0) |
-| 100 µs (`15 ms`) | `sepcma` | 0.12 / 0.34 ms (9) | **0.04 / 0.05 ms** (0) |
-| 100 µs (`15 ms`) | `bo` | 0.17 / 0.33 ms (8) | **0.02 / 0.08 ms** (0) |
-| 100 µs (`15 ms`) | `sa-lshade` | 0.34 / 0.67 ms (30) | **0.02 / 0.07 ms** (0) |
-| 100 µs (`15 ms`) | `sa-sepcma` | 0.90 / 1.10 ms (99) | **0.01 / 0.09 ms** (0) |
-| 1 ms (`150 ms`) | `lshade` | 2.55 / 3.15 ms (30) | **0.08 / 0.18 ms** (0) |
-| 1 ms (`150 ms`) | `sepcma` | 0.82 / 3.04 ms (9) | **0.08 / 0.18 ms** (0) |
-| 1 ms (`150 ms`) | `bo` | 0.66 / 1.35 ms (3) | **0.23 / 0.99 ms** (0) |
-| 1 ms (`150 ms`) | `sa-lshade` | 2.59 / 3.99 ms (25) | **0.31 / 0.96 ms** (0) |
-| 1 ms (`150 ms`) | `sa-sepcma` | 1.86 / 4.16 ms (21) | **0.11 / 0.15 ms** (0) |
-| 5 ms (`750 ms`) | `lshade` | 12.55 / 15.06 ms (30) | **0.05 / 0.07 ms** (0) |
-| 5 ms (`750 ms`) | `sepcma` | 3.81 / 15.05 ms (9) | **0.09 / 0.44 ms** (0) |
-| 5 ms (`750 ms`) | `bo` | 2.47 / 3.13 ms (0) | **2.99 / 4.03 ms** (0) |
-| 5 ms (`750 ms`) | `sa-lshade` | 5.39 / 12.05 ms (8) | **2.12 / 2.34 ms** (0) |
-| 5 ms (`750 ms`) | `sa-sepcma` | 4.87 / 16.18 ms (9) | **1.13 / 1.19 ms** (0) |
+| 100 µs (`15 ms`) | `lshade` | 0.29 / 0.37 ms (30) | **0.04 / 0.07 ms** (0) |
+| 100 µs (`15 ms`) | `sepcma` | 0.12 / 0.34 ms (9) | **0.05 / 0.06 ms** (0) |
+| 100 µs (`15 ms`) | `bo` | 0.22 / 0.36 ms (11) | **0.02 / 0.09 ms** (0) |
+| 100 µs (`15 ms`) | `sa-lshade` | 0.38 / 0.76 ms (32) | **0.05 / 0.09 ms** (0) |
+| 100 µs (`15 ms`) | `sa-sepcma` | 0.39 / 1.10 ms (42) | **0.02 / 0.05 ms** (0) |
+| 1 ms (`150 ms`) | `lshade` | 2.34 / 3.05 ms (27) | **0.05 / 0.06 ms** (0) |
+| 1 ms (`150 ms`) | `sepcma` | 0.80 / 3.04 ms (9) | **0.05 / 0.07 ms** (0) |
+| 1 ms (`150 ms`) | `bo` | 0.73 / 1.13 ms (4) | **0.21 / 0.57 ms** (0) |
+| 1 ms (`150 ms`) | `sa-lshade` | 2.24 / 4.08 ms (21) | **0.22 / 0.67 ms** (0) |
+| 1 ms (`150 ms`) | `sa-sepcma` | 1.94 / 4.26 ms (21) | **0.19 / 0.26 ms** (0) |
+| 5 ms (`750 ms`) | `lshade` | 12.66 / 15.88 ms (30) | **0.09 / 0.15 ms** (0) |
+| 5 ms (`750 ms`) | `sepcma` | 3.85 / 15.12 ms (9) | **0.10 / 0.15 ms** (0) |
+| 5 ms (`750 ms`) | `bo` | 3.42 / 5.50 ms (2) | **1.84 / 4.52 ms** (0) |
+| 5 ms (`750 ms`) | `sa-lshade` | 4.84 / 12.24 ms (6) | **2.44 / 3.43 ms** (0) |
+| 5 ms (`750 ms`) | `sa-sepcma` | 5.03 / 16.38 ms (9) | **1.45 / 3.21 ms** (0) |
 
 ### 3b. Per-Benchmark Breakdown (`1 ms` and `5 ms`)
 
 | Benchmark | Cost $c$ | Solver | V6.1 Overshoot Mean / Max (Post-DL Evals) | **V6.2 Overshoot Mean / Max (Post-DL Evals)** | Paired Score Diff `V6.2 − V6.1` |
 |---|---:|---|---:|---:|---:|
-| `hartmann6` | 1 ms | `lshade` | 3.03 / 3.03 ms (9) | **0.08 / 0.18 ms** (0) | +0 |
-| `hartmann6` | 1 ms | `sepcma` | 3.04 / 3.04 ms (9) | **0.04 / 0.05 ms** (0) | +0 |
-| `hartmann6` | 1 ms | `bo` | 1.17 / 1.35 ms (3) | **0.00 / 0.00 ms** (0) | +0 |
-| `hartmann6` | 1 ms | `sa-lshade` | 2.13 / 2.19 ms (6) | **0.10 / 0.11 ms** (0) | +0 |
-| `hartmann6` | 1 ms | `sa-sepcma` | 4.14 / 4.16 ms (12) | **0.14 / 0.15 ms** (0) | +0 |
-| `hartmann6` | 5 ms | `lshade` | 15.05 / 15.06 ms (9) | **0.06 / 0.07 ms** (0) | +0 |
-| `hartmann6` | 5 ms | `sepcma` | 15.04 / 15.05 ms (9) | **0.18 / 0.44 ms** (0) | +0 |
-| `hartmann6` | 5 ms | `bo` | 2.12 / 2.35 ms (0) | **2.68 / 2.86 ms** (0) | +0 |
-| `hartmann6` | 5 ms | `sa-lshade` | 2.15 / 2.21 ms (0) | **2.16 / 2.19 ms** (0) | +0 |
-| `hartmann6` | 5 ms | `sa-sepcma` | 16.16 / 16.18 ms (9) | **1.17 / 1.19 ms** (0) | +0 |
-| `oscillator8` | 1 ms | `lshade` | 3.07 / 3.15 ms (9) | **0.06 / 0.11 ms** (0) | +0 |
-| `oscillator8` | 1 ms | `sepcma` | 0.13 / 0.18 ms (0) | **0.10 / 0.14 ms** (0) | +0 |
-| `oscillator8` | 1 ms | `bo` | 0.82 / 0.87 ms (0) | **0.34 / 0.99 ms** (0) | +0 |
-| `oscillator8` | 1 ms | `sa-lshade` | 3.98 / 3.99 ms (9) | **0.63 / 0.96 ms** (0) | +0 |
-| `oscillator8` | 1 ms | `sa-sepcma` | 1.09 / 1.14 ms (3) | **0.08 / 0.09 ms** (0) | +0 |
-| `oscillator8` | 5 ms | `lshade` | 15.04 / 15.05 ms (9) | **0.04 / 0.05 ms** (0) | +0 |
-| `oscillator8` | 5 ms | `sepcma` | 0.05 / 0.06 ms (0) | **0.06 / 0.06 ms** (0) | +0 |
-| `oscillator8` | 5 ms | `bo` | 1.74 / 1.89 ms (0) | **2.79 / 4.03 ms** (0) | +0 |
-| `oscillator8` | 5 ms | `sa-lshade` | 12.01 / 12.05 ms (6) | **1.94 / 1.95 ms** (0) | +0 |
-| `oscillator8` | 5 ms | `sa-sepcma` | 1.07 / 1.08 ms (0) | **1.08 / 1.08 ms** (0) | +0 |
-| `ackley10` | 1 ms | `lshade` | 2.05 / 2.05 ms (6) | **0.12 / 0.17 ms** (0) | +0 |
-| `ackley10` | 1 ms | `sepcma` | 0.06 / 0.06 ms (0) | **0.10 / 0.18 ms** (0) | +0 |
-| `ackley10` | 1 ms | `bo` | 0.41 / 0.51 ms (0) | **0.27 / 0.29 ms** (0) | +0 |
-| `ackley10` | 1 ms | `sa-lshade` | 2.09 / 2.22 ms (5) | **0.37 / 0.94 ms** (0) | +0 |
-| `ackley10` | 1 ms | `sa-sepcma` | 1.10 / 1.11 ms (3) | **0.11 / 0.12 ms** (0) | +0 |
-| `ackley10` | 5 ms | `lshade` | 10.07 / 10.08 ms (6) | **0.06 / 0.07 ms** (0) | +0 |
-| `ackley10` | 5 ms | `sepcma` | 0.07 / 0.08 ms (0) | **0.08 / 0.09 ms** (0) | +0 |
-| `ackley10` | 5 ms | `bo` | 3.05 / 3.13 ms (0) | **3.34 / 3.55 ms** (0) | +0 |
-| `ackley10` | 5 ms | `sa-lshade` | 2.17 / 2.24 ms (0) | **2.14 / 2.26 ms** (0) | +0 |
-| `ackley10` | 5 ms | `sa-sepcma` | 1.11 / 1.11 ms (0) | **1.14 / 1.15 ms** (0) | +0 |
-| `rosenbrock10` | 1 ms | `lshade` | 2.07 / 2.14 ms (6) | **0.05 / 0.10 ms** (0) | +0 |
-| `rosenbrock10` | 1 ms | `sepcma` | 0.07 / 0.08 ms (0) | **0.08 / 0.13 ms** (0) | +0 |
-| `rosenbrock10` | 1 ms | `bo` | 0.23 / 0.36 ms (0) | **0.31 / 0.37 ms** (0) | +0 |
-| `rosenbrock10` | 1 ms | `sa-lshade` | 2.18 / 2.28 ms (5) | **0.13 / 0.20 ms** (0) | +0 |
-| `rosenbrock10` | 1 ms | `sa-sepcma` | 1.11 / 1.13 ms (3) | **0.11 / 0.12 ms** (0) | +0 |
-| `rosenbrock10` | 5 ms | `lshade` | 10.05 / 10.05 ms (6) | **0.05 / 0.06 ms** (0) | +0 |
-| `rosenbrock10` | 5 ms | `sepcma` | 0.06 / 0.07 ms (0) | **0.06 / 0.07 ms** (0) | +0 |
-| `rosenbrock10` | 5 ms | `bo` | 2.96 / 3.05 ms (0) | **3.16 / 3.21 ms** (0) | +0 |
-| `rosenbrock10` | 5 ms | `sa-lshade` | 5.22 / 11.26 ms (2) | **2.25 / 2.34 ms** (0) | -1.238 |
-| `rosenbrock10` | 5 ms | `sa-sepcma` | 1.14 / 1.18 ms (0) | **1.14 / 1.15 ms** (0) | +0 |
+| `hartmann6` | 1 ms | `lshade` | 2.19 / 3.03 ms (6) | **0.05 / 0.06 ms** (0) | +0 |
+| `hartmann6` | 1 ms | `sepcma` | 3.04 / 3.04 ms (9) | **0.05 / 0.06 ms** (0) | +0 |
+| `hartmann6` | 1 ms | `bo` | 1.04 / 1.13 ms (2) | **0.00 / 0.01 ms** (0) | +0 |
+| `hartmann6` | 1 ms | `sa-lshade` | 2.45 / 2.76 ms (6) | **0.21 / 0.29 ms** (0) | +0.002635 |
+| `hartmann6` | 1 ms | `sa-sepcma` | 4.24 / 4.26 ms (12) | **0.23 / 0.26 ms** (0) | +0 |
+| `hartmann6` | 5 ms | `lshade` | 15.12 / 15.13 ms (9) | **0.10 / 0.15 ms** (0) | +0 |
+| `hartmann6` | 5 ms | `sepcma` | 15.09 / 15.12 ms (9) | **0.08 / 0.09 ms** (0) | +0 |
+| `hartmann6` | 5 ms | `bo` | 4.47 / 4.64 ms (0) | **2.94 / 4.52 ms** (0) | +0 |
+| `hartmann6` | 5 ms | `sa-lshade` | 2.44 / 2.50 ms (0) | **2.37 / 2.53 ms** (0) | +0 |
+| `hartmann6` | 5 ms | `sa-sepcma` | 16.34 / 16.38 ms (9) | **1.95 / 3.21 ms** (0) | +0 |
+| `oscillator8` | 1 ms | `lshade` | 3.04 / 3.05 ms (9) | **0.05 / 0.06 ms** (0) | +0 |
+| `oscillator8` | 1 ms | `sepcma` | 0.05 / 0.05 ms (0) | **0.05 / 0.05 ms** (0) | +0 |
+| `oscillator8` | 1 ms | `bo` | 1.03 / 1.09 ms (2) | **0.01 / 0.01 ms** (0) | +0 |
+| `oscillator8` | 1 ms | `sa-lshade` | 1.37 / 4.08 ms (3) | **0.03 / 0.05 ms** (0) | +0 |
+| `oscillator8` | 1 ms | `sa-sepcma` | 1.13 / 1.15 ms (3) | **0.14 / 0.15 ms** (0) | +0 |
+| `oscillator8` | 5 ms | `lshade` | 15.35 / 15.88 ms (9) | **0.09 / 0.15 ms** (0) | +0 |
+| `oscillator8` | 5 ms | `sepcma` | 0.13 / 0.19 ms (0) | **0.12 / 0.14 ms** (0) | +0 |
+| `oscillator8` | 5 ms | `bo` | 4.36 / 4.92 ms (0) | **2.94 / 4.41 ms** (0) | +0 |
+| `oscillator8` | 5 ms | `sa-lshade` | 12.19 / 12.24 ms (6) | **2.16 / 2.29 ms** (0) | +0 |
+| `oscillator8` | 5 ms | `sa-sepcma` | 1.27 / 1.29 ms (0) | **1.29 / 1.35 ms** (0) | +0 |
+| `ackley10` | 1 ms | `lshade` | 2.07 / 2.08 ms (6) | **0.06 / 0.06 ms** (0) | +0 |
+| `ackley10` | 1 ms | `sepcma` | 0.07 / 0.09 ms (0) | **0.06 / 0.07 ms** (0) | +0 |
+| `ackley10` | 1 ms | `bo` | 0.46 / 0.61 ms (0) | **0.54 / 0.57 ms** (0) | +0 |
+| `ackley10` | 1 ms | `sa-lshade` | 2.78 / 3.90 ms (6) | **0.33 / 0.67 ms** (0) | +0 |
+| `ackley10` | 1 ms | `sa-sepcma` | 1.23 / 1.35 ms (3) | **0.20 / 0.20 ms** (0) | +0 |
+| `ackley10` | 5 ms | `lshade` | 10.09 / 10.11 ms (6) | **0.09 / 0.10 ms** (0) | +0 |
+| `ackley10` | 5 ms | `sepcma` | 0.10 / 0.11 ms (0) | **0.12 / 0.15 ms** (0) | +0 |
+| `ackley10` | 5 ms | `bo` | 3.90 / 5.50 ms (2) | **0.54 / 1.15 ms** (0) | +0 |
+| `ackley10` | 5 ms | `sa-lshade` | 2.33 / 2.54 ms (0) | **2.77 / 3.43 ms** (0) | +0 |
+| `ackley10` | 5 ms | `sa-sepcma` | 1.29 / 1.35 ms (0) | **1.36 / 1.53 ms** (0) | +0 |
+| `rosenbrock10` | 1 ms | `lshade` | 2.04 / 2.05 ms (6) | **0.05 / 0.06 ms** (0) | +0 |
+| `rosenbrock10` | 1 ms | `sepcma` | 0.05 / 0.06 ms (0) | **0.05 / 0.06 ms** (0) | +0 |
+| `rosenbrock10` | 1 ms | `bo` | 0.39 / 0.42 ms (0) | **0.30 / 0.50 ms** (0) | +0 |
+| `rosenbrock10` | 1 ms | `sa-lshade` | 2.36 / 2.42 ms (6) | **0.31 / 0.44 ms** (0) | +0 |
+| `rosenbrock10` | 1 ms | `sa-sepcma` | 1.18 / 1.19 ms (3) | **0.19 / 0.20 ms** (0) | +0 |
+| `rosenbrock10` | 5 ms | `lshade` | 10.08 / 10.09 ms (6) | **0.07 / 0.08 ms** (0) | +0 |
+| `rosenbrock10` | 5 ms | `sepcma` | 0.08 / 0.08 ms (0) | **0.10 / 0.13 ms** (0) | +0 |
+| `rosenbrock10` | 5 ms | `bo` | 0.96 / 1.92 ms (0) | **0.93 / 2.25 ms** (0) | +0 |
+| `rosenbrock10` | 5 ms | `sa-lshade` | 2.41 / 2.48 ms (0) | **2.46 / 2.60 ms** (0) | +0 |
+| `rosenbrock10` | 5 ms | `sa-sepcma` | 1.23 / 1.28 ms (0) | **1.22 / 1.23 ms** (0) | +0 |
 
 ## 4. Intra-Loop Fast-to-Slow Bimodal Transition (`A01`: 260 Fast Evals → 3 ms Evals, `35 ms` Budget, 3 Seeds AB/BA)
 
@@ -136,31 +136,31 @@ Inside a single `run()` loop (`init_pop = 300` / `lambda = 300`, zero `reset_pol
 
 | Solver | V6.1 Overshoot Mean / Max (Post-DL Evals) | **V6.2 Overshoot Mean / Max (Post-DL Evals)** |
 |---|---:|---:|
-| `lshade` | 85.02 / 85.03 ms (84) | **1.02 / 1.02 ms** (0) |
-| `sepcma` | 85.06 / 85.06 ms (84) | **1.04 / 1.05 ms** (0) |
-| `bo` | 85.26 / 85.27 ms (84) | **1.22 / 1.23 ms** (0) |
-| `sa-lshade` | 85.24 / 85.24 ms (84) | **1.20 / 1.21 ms** (0) |
-| `sa-sepcma` | 85.30 / 85.31 ms (84) | **1.24 / 1.25 ms** (0) |
+| `lshade` | 85.03 / 85.04 ms (84) | **1.02 / 1.02 ms** (0) |
+| `sepcma` | 85.06 / 85.07 ms (84) | **1.05 / 1.05 ms** (0) |
+| `bo` | 85.28 / 85.29 ms (84) | **1.23 / 1.24 ms** (0) |
+| `sa-lshade` | 85.26 / 85.27 ms (84) | **1.21 / 1.22 ms** (0) |
+| `sa-sepcma` | 85.32 / 85.34 ms (84) | **1.26 / 1.26 ms** (0) |
 
 ## 5. Interruptible Rank-GP Fit Across All Costly Phases (`A02a`, `R2-A02`, `R2-E05`, `1 ms` Deadline Across $M = 96..2048$)
 
 | Archive Size $M$ | Full `fit()` (ms) | Timed `1 ms` `fit(&budget)` (ms) | Aborted | `ready()` After Abort | Recovery Oracle Max Err | Clean Recovery |
 |---:|---:|---:|:---:|:---:|---:|:---:|
-| 96 | 0.07 | **0.06** | NO | `true` | 0.00e+00 | PASS |
-| 256 | 0.94 | **0.93** | NO | `true` | 0.00e+00 | PASS |
-| 512 | 8.00 | **1.04** | YES | `false` | 0.00e+00 | PASS |
-| 1024 | 71.84 | **1.01** | YES | `false` | 0.00e+00 | PASS |
-| 2048 | 655.99 | **1.03** | YES | `false` | 0.00e+00 | PASS |
+| 96 | 0.07 | **0.07** | NO | `true` | 0.00e+00 | PASS |
+| 256 | 1.00 | **0.99** | NO | `true` | 0.00e+00 | PASS |
+| 512 | 8.50 | **1.05** | YES | `false` | 0.00e+00 | PASS |
+| 1024 | 76.24 | **1.03** | YES | `false` | 0.00e+00 | PASS |
+| 2048 | 701.02 | **1.02** | YES | `false` | 0.00e+00 | PASS |
 
 ## 6. Workspace Precondition Validator Overhead (`F04`, 5-Rep AB/BA Median ns/op on Small Kernels)
 
 | Micro-Kernel | V6.1 Median (ns/op) | V6.2 Median (ns/op) | Ratio `V6.2 / V6.1` |
 |---|---:|---:|---:|
-| `tsp_n20_eval_dist` | 21.0 | 23.7 | 1.128× |
-| `gcp_v15_eval_hash` | 38.4 | 29.4 | 0.766× |
-| `pfsp_10x4_eval_hash` | 18.7 | 17.4 | 0.933× |
-| `qap_n12_eval_delta` | 70.0 | 54.3 | 0.776× |
-| `maxsat_v30_eval_hash` | 89.5 | 97.9 | 1.094× |
+| `tsp_n20_eval_dist` | 21.4 | 23.3 | 1.088× |
+| `gcp_v15_eval_hash` | 37.1 | 31.3 | 0.845× |
+| `pfsp_10x4_eval_hash` | 20.9 | 18.2 | 0.868× |
+| `qap_n12_eval_delta` | 74.2 | 57.7 | 0.777× |
+| `maxsat_v30_eval_hash` | 94.3 | 110.7 | 1.174× |
 
 ## Reproduce V6.2 Qualification
 
