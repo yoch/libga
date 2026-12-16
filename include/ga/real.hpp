@@ -272,6 +272,7 @@ public:
                                                      : -std::numeric_limits<double>::infinity()) {}
 
     void run(Budget& budget) {
+        budget.reset_poll();
         const std::size_t min_p = std::min(max_pop_, std::max<std::size_t>(4, cfg_.min_pop));
         // Resumable population initialization within box bounds (overflow-safe for arbitrary finite lo <= hi).
         for (std::size_t i = initialized_; i < max_pop_; ++i) {
@@ -858,6 +859,7 @@ public:
     }
 
     void run(Budget& budget) {
+        budget.reset_poll();
         if (!initialized_) {
             core_.init_state(rng_);
             initialized_ = true;

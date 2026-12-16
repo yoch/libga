@@ -2,15 +2,15 @@
   "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
   "machine": "arm64",
   "compiler": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
-  "compile_flags": "Release -std=c++17 -O3 -Werror",
-  "tsp_sha256": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",
+  "compile_flags": "-std=c++17 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror",
+  "tsp_sha256": "d42825cabd795e5fcd5dd3a9d0cb1c7cee69be2489303896ca89d307a107c55d",
   "binaries_sha256": {
-    "tsp": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",
-    "pfsp": "e9573e5e6db6bb5e03ce7053cd35a2db31b71099057bf2a850b98f4cc0af5404",
-    "vrptw": "1c03c2ddcaa3cf7200f20dc2ae727cc950e9c64cebd4d2b18255703d61138170",
-    "gcp": "283b9f4dea2a83ba3775bfdf64239cb0b98528651a5fc573317995875fde3294",
-    "ranking": "16bfc6d3d4a12f0b28b623741192ecbcf5220cd15b4d38e6459a8ed0673e7036",
-    "surrogate": "0cc6c165475e3f3739f5e6585e5e9fe19015487eea8bb5a6a11430a3143766b4"
+    "tsp": "d42825cabd795e5fcd5dd3a9d0cb1c7cee69be2489303896ca89d307a107c55d",
+    "pfsp": "fcd7b7342c828f7790f4ed08dfa1f83da44b29ac3042c05760f70302a1d0befd",
+    "vrptw": "d151179a0037aecb9e02006b6e9d662f215a8fd56404cc6899e0b9c42af26658",
+    "gcp": "4a6d742f0c0df903fe4aa7cf55f0aa06c6ad517ffc1ddeff75f1b8d437b16f19",
+    "ranking": "01064385810aeb8f066f8fd0c9aaf42912127fa4bf6cd0ca195400a50ec7dbae",
+    "surrogate": "b526e07207eb9d6401fbf70f2cee2ec9002f6b22f628dba27926f969f5ad4a95"
   },
   "corpus_sha256": {
     "benchmarks/data/pfsp-50x10.txt": "129f70d9a289002366d52e3c45581182fe131b6cd661b928665667ac64c3ceee",
@@ -22,24 +22,24 @@
     "benchmarks/data/ranking-bm25f-50q.txt": "6b44543d0bba6f1604d1b108fd836f31c9b90b19a61348e81f21d69e95d6c3e8",
     "benchmarks/v2/data/final-1-uniform-300.txt": "0e5d99b2583b8806c6cfc02b070ef85604f7cc0f40cf4135e65b32c133b07e08"
   },
-  "standalone_sha256": "3939c194ba156dbbf6d1bc1470df7cef1502606892c621c26846fb53dc621109",
-  "headers_digest": "4874f32d53cc825df9aa82c7b238e913ce2a69fddba6b30b64129453e280ff79",
+  "standalone_sha256": "014fe9381a0ac174c323146fe97f8076d0e598f846f983e6f96468ff9a0904b9",
+  "headers_digest": "b7d79376f0d1a858e3755b4e01aea1f62afb5afab5446c7d34d312e43505501f",
   "headers_sha256": {
     "include/ga/alloc_tracker.hpp": "36316a9b6e3027995f03db84c1927894d2e0f0d4cf4ef166c51c64f548ec36bb",
-    "include/ga/core.hpp": "525d07c53a609ec1dc0a8cdfc588b9893e1efd068adc2bd8f0a907c229229f7f",
+    "include/ga/core.hpp": "26154df44db16b00139a53b82ce1244481dbad8b3ecbeb5ff4cd2b94ad453811",
     "include/ga/linkage.hpp": "2ae59f06d3d706da3d56431db68e0ba4e324a14c0cf164694b73a89b28070536",
     "include/ga/moqd.hpp": "9436910f22c494f483f0e33924e57b97123ce7c5576f1f7b6c7f424c370dfe4e",
-    "include/ga/real.hpp": "44fd9d24dbdcb53836e6fbf5d809f1459d0b789fbdf53f0b58b314cb23379bfa",
-    "include/ga/surrogate.hpp": "121c4848c172d8c082e92aff84ad1be439660b1710ca623ec3f9905e288a7c2e",
+    "include/ga/real.hpp": "33e81ee147627948509ba153499639cfd2bfb5f2bd04bfd7659e7dac35e6844e",
+    "include/ga/surrogate.hpp": "a7add3f4fb41567bc250f3252fe36ba7e450f246cff24daed717f8d491093c71",
     "include/problems/assignment.hpp": "312a58e6b207b7c9ca10a910d3beed3709f18ea55eca737d211434e708ab7023",
-    "include/problems/cvrp.hpp": "c26acdad1750e23a9bb1ceb0f448ebc74b7ef54212454f6348a6c068b4d16d7f",
-    "include/problems/gcp.hpp": "6ac3547b94c22586d142e38f7658de7c31f7b92d5f10a58ea1fe87241e1aef7d",
+    "include/problems/cvrp.hpp": "3c7485bc3110a0b3db4517f9879914c07e36aa918adfbc95eb9d8f61ff9a66b7",
+    "include/problems/gcp.hpp": "76ee6940e4facff444ef144dfc71228fed6f1f52fcf5a6430f4a7983efb8561b",
     "include/problems/historical_tsp.hpp": "510fe1987690f6ad4001e12f62db45118127d78cfb11ba64e0c555d9561826a2",
-    "include/problems/maxsat.hpp": "a048c5f05ad80e78ae10e04847a2da3389898bd61d35287c99e6cb12ad9088b9",
-    "include/problems/pfsp.hpp": "1b57d9747646f8b428e7b369a541fffa0acbb453c2130feda09bd7b30ddf947f",
-    "include/problems/qap.hpp": "fb75e45bf19822aff304df65d2fae668539317703272c4d5469cf7a0a4d99b2d",
+    "include/problems/maxsat.hpp": "6bc9d5deeaddfe5c2c81cf0c652b7d51589d897869b6965bf8cf910fa48d69dd",
+    "include/problems/pfsp.hpp": "ebfb11b8711eea52fbb78e59c6687fd487f78a64747e038fbd72b49df92d6f6e",
+    "include/problems/qap.hpp": "c16a2051642d5862cbec3f565bf22af0eb22f403ac2c98590b56a48612e281ab",
     "include/problems/ranking.hpp": "648c304ff8acc00608a8d1add6272842bf99a682921a0fbd12068a14a3f6405f",
-    "include/problems/tsp.hpp": "a5f3fa491a7081ce90b19646a0baac34178f81192baa394085f55ca85f7a680a",
+    "include/problems/tsp.hpp": "e9b9a6f50393d3091b3b12e0cd4d3fc3cdf7d045cf36ee3196da0a6998f47037",
     "include/problems/vrptw.hpp": "ae2b6460ae861852ff640e1eaffeecc9b4b1c1a89df08a4b9e8af966b5efef05"
   },
   "apps_digest": "cf89dbc5a1841f6ceb3f53b2562c903dd597352e579addd64c5f6028ad892963",
@@ -63,12 +63,12 @@
     "tests/validate.py": "733f4a495ca625f9c1b61a5ac4c9ec38ea3da1d3cdf19dfcbe331483c95781b0",
     "tools/export_codingame.py": "877099a703f0c84ca051f9d2752ec90483246018bcb4b98e503bbd7082e44a61"
   },
-  "tests_digest": "d4e51a3146e31b8dfb79bd25056607205d465672e92f3f26facf8672c4bc9990",
+  "tests_digest": "3b2b56247621e33aef66e4ab330a9be6c3c530fe808ca14ad1c23f242b1c8eee",
   "tests_sha256": {
     "tests/test.cpp": "c68d5f6264c4740373a60bf779e3b5003f63b430e8ee808623d9889b3ce5e9c3",
-    "tests/audit_test.cpp": "c48e306e9a8c8f993af661ba87ca8617809baa1250cd0aeb410b6394cd8bbd89",
+    "tests/audit_test.cpp": "bfd209ac6028199bdd27547892907cdc848f7fd734b331d832f7eae399d9ca5f",
     "tests/multitu_a.cpp": "66ffcbfcefa982285fe88b0c2e4eb203a2eb510b6135ef3f8c0780ae086bee49",
     "tests/multitu_b.cpp": "297fd03229ccbe765da232070673bdf325c1da29b633f8a8991bb6f5083e3be7"
   },
-  "sources_digest": "b0b69de1cb806cc828ae5d22e1ba988dd090eab9c483a9b5c0ec8cc8374a2a34"
+  "sources_digest": "5c146a67ed5048deaf59d61eb41d07d5ab6cb5ad10aa1752960b19f3aa6b52c0"
 }

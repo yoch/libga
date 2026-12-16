@@ -41,17 +41,20 @@ public:
         std::vector<int> best_x;
         std::vector<int> sz_a, sz_b, used_a, used_b, relabel, relabel_b;
         std::vector<std::uint32_t> assigned;
+        int problem_n = 0, problem_k = 0;
         std::uint32_t stamp = 1;
         std::uint64_t gpx_calls = 0, tabu_moves = 0;
 
         Workspace(int n, int k) :
-            adj_col(std::size_t(n) * k, 0),
+            adj_col(std::size_t(n >= 1 && n <= 10000 && k >= 2 && k <= 1000
+                                    ? n : throw std::invalid_argument("Gcp::Workspace requires n in 1..10000 and k in 2..1000")) * k, 0),
             tabu(std::size_t(n) * k, 0),
             conf_verts(n, 0),
             conf_pos(n, -1),
             best_x(n, 0),
             sz_a(k, 0), sz_b(k, 0), used_a(k, 0), used_b(k, 0),
-            relabel(k, -1), relabel_b(k, -1), assigned(n, 0) {}
+            relabel(k, -1), relabel_b(k, -1), assigned(n, 0),
+            problem_n(n), problem_k(k) {}
     };
 
 private:
@@ -64,6 +67,17 @@ private:
             !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
             throw std::invalid_argument("GCP requires n in 1..10000, num_colors in 2..1000 and bounded valid config");
         return n;
+    }
+    void validate_ws(Workspace const& ws, const char* ctx) const {
+        if (ws.problem_n != n_ || ws.problem_k != k_ ||
+            ws.adj_col.size() != std::size_t(n_) * std::size_t(k_) ||
+            ws.conf_pos.size() != std::size_t(n_) ||
+            ws.relabel.size() != std::size_t(k_))
+            throw std::invalid_argument(ctx);
+    }
+    void validate_genes(ga::ConstGenes x, const char* ctx) const {
+        if (x.size != static_cast<std::size_t>(n_))
+            throw std::invalid_argument(ctx);
     }
 
     std::uint32_t next_stamp(Workspace& ws) const noexcept {
@@ -108,7 +122,9 @@ public:
     }
 
     // Breaks K! color-label symmetry in O(n + k) so identical color partitions map to the exact same canonical genome.
-    void canonicalize(ga::Genes x, Workspace& ws) const noexcept {
+    void canonicalize(ga::Genes x, Workspace& ws) const {
+        validate_ws(ws, "Gcp::canonicalize incompatible Workspace");
+        validate_genes(ga::readonly(x), "Gcp::canonicalize genome dimension mismatch");
         std::fill(ws.relabel.begin(), ws.relabel.end(), -1);
         int next_c = 0;
         for (int v = 0; v < n_; ++v) {
@@ -117,9 +133,11 @@ public:
             x[v] = ws.relabel[c];
         }
     }
-    void canonicalize(ga::Genes x) noexcept { canonicalize(x, default_ws_); }
+    void canonicalize(ga::Genes x) { canonicalize(x, default_ws_); }
 
     void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
+        validate_ws(ws, "Gcp::initialize incompatible Workspace");
+        validate_genes(ga::readonly(x), "Gcp::initialize genome dimension mismatch");
         if (ordinal % 4 == 3) {
             for (int v = 0; v < n_; ++v) x[v] = int(rng.index(k_));
             canonicalize(x, ws);
@@ -154,7 +172,8 @@ public:
     }
     void initialize(ga::Genes x, ga::Random& rng, std::size_t ord) { initialize(x, default_ws_, rng, ord); }
 
-    double evaluate(ga::ConstGenes x) const noexcept {
+    double evaluate(ga::ConstGenes x) const {
+        validate_genes(x, "Gcp::evaluate genome dimension mismatch");
         int conflicts = 0;
         for (int v = 0; v < n_; ++v) {
             const int cv = x[v];
@@ -165,10 +184,15 @@ public:
         }
         return double(conflicts);
     }
-    double evaluate(ga::ConstGenes x, Workspace&) const noexcept { return evaluate(x); }
+    double evaluate(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Gcp::evaluate incompatible Workspace");
+        return evaluate(x);
+    }
 
     // Canonical color-partition-invariant Zobrist hash (even on uncanonicalized inputs).
-    std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const noexcept {
+    std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Gcp::hash incompatible Workspace");
+        validate_genes(x, "Gcp::hash genome dimension mismatch");
         std::fill(ws.relabel.begin(), ws.relabel.end(), -1);
         int next_c = 0;
         std::uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
@@ -179,9 +203,12 @@ public:
         }
         return h ? h : 1;
     }
-    std::uint64_t hash(ga::ConstGenes x) noexcept { return hash(x, default_ws_); }
+    std::uint64_t hash(ga::ConstGenes x) { return hash(x, default_ws_); }
 
-    bool same(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const noexcept {
+    bool same(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const {
+        validate_ws(ws, "Gcp::same incompatible Workspace");
+        validate_genes(a, "Gcp::same genome a dimension mismatch");
+        validate_genes(b, "Gcp::same genome b dimension mismatch");
         std::fill(ws.relabel.begin(), ws.relabel.end(), -1);
         std::fill(ws.relabel_b.begin(), ws.relabel_b.end(), -1);
         int na = 0, nb = 0;
@@ -193,11 +220,15 @@ public:
         }
         return true;
     }
-    bool same(ga::ConstGenes a, ga::ConstGenes b) noexcept { return same(a, b, default_ws_); }
+    bool same(ga::ConstGenes a, ga::ConstGenes b) { return same(a, b, default_ws_); }
 
     // Greedy Partition Crossover (GPX, Galinier & Hao 1999):
     // Alternates picking the largest remaining color class from Parent A and Parent B, preserving independent sets.
     void gpx_crossover(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng) const {
+        validate_ws(ws, "Gcp::gpx_crossover incompatible Workspace");
+        validate_genes(a, "Gcp::gpx_crossover genome a dimension mismatch");
+        validate_genes(b, "Gcp::gpx_crossover genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Gcp::gpx_crossover output genome dimension mismatch");
         ++ws.gpx_calls;
         std::fill(ws.sz_a.begin(), ws.sz_a.end(), 0);
         std::fill(ws.sz_b.begin(), ws.sz_b.end(), 0);
@@ -255,6 +286,10 @@ public:
     }
 
     void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget&) const {
+        validate_ws(ws, "Gcp::recombine incompatible Workspace");
+        validate_genes(a, "Gcp::recombine genome a dimension mismatch");
+        validate_genes(b, "Gcp::recombine genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Gcp::recombine output genome dimension mismatch");
         if (config_.use_gpx) {
             gpx_crossover(a, b, out, ws, rng);
         } else {
@@ -273,6 +308,8 @@ public:
     template<class MoveObserver>
     void improve_observed(ga::Genes x, double& score, Workspace& ws, ga::Random& rng, ga::Budget& budget,
                           MoveObserver&& on_move) const {
+        validate_ws(ws, "Gcp::improve incompatible Workspace");
+        validate_genes(ga::readonly(x), "Gcp::improve genome dimension mismatch");
         if (!config_.local_search || budget.stopped()) {
             canonicalize(x, ws);
             score = evaluate(ga::readonly(x));

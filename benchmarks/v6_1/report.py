@@ -779,7 +779,7 @@ def verify_and_render(repo: Path, check_only: bool = False) -> dict:
     lines += [
         '',
         '## 5. Sparse TSP Scaling & Adversarial Distributions (2,000 to 15,000 Cities)', '',
-        'Each row runs in an isolated process (`0.5 s` search budget, `k = 24` neighbors, 0 hot-loop allocations) for exact per-process peak RSS (reported in binary **MiB**). End-to-end time separates `build_ms` (spatial grid / candidate graph), `engine_init_ms`, and `search_ms`. Note: on `coincident` points at $N=15,000$, all tour lengths are identically `0.0` while the uniform spatial grid hits its worst-case single-cell scan (adaptive grid / coincident fast-path is intentionally scoped to a future PR).', '',
+        'Each row runs in an isolated process (`0.5 s` search budget, `k = 24` neighbors, 0 hot-loop allocations) for exact per-process peak RSS (reported in binary **MiB**). End-to-end time separates `build_ms` (adaptive spatial grid / flat 2D KD-tree / exact coincident fast-path), `engine_init_ms`, and `search_ms`.', '',
         '| Distribution | Cities ($N$) | Mode | Build (ms) | Engine Init (ms) | 1st Tour (ms) | Search (ms) | Total E2E (ms) | Best Length | Overshoot (ms) | Peak RSS (MiB) |',
         '|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]

@@ -520,6 +520,7 @@ public:
     }
 
     void run(Budget& budget) {
+        budget.reset_poll();
         if (!lhs_built_) {
             gp_.reset(problem_);
             for (std::size_t d = 0; d < n_; ++d) {
@@ -562,6 +563,7 @@ public:
                 ++gp_fit_attempts;
                 if (gp_.fit()) ++gp_fits;
                 improved_since_fit_ = false;
+                if (budget.deadline_expired()) return;
             }
             if (gp_.ready()) {
                 gp_snapshot_age_sum += gp_.samples_since_fit();
@@ -573,6 +575,7 @@ public:
             bool have_win = false;
 
             for (std::size_t c = 0; c < cfg_.candidates_per_step; ++c) {
+                if ((c & 31) == 31 && budget.deadline_expired()) return;
                 const bool local_tr = (c < (cfg_.candidates_per_step * 3) / 4);
                 if (local_tr) {
                     std::size_t changed = 0;
@@ -608,6 +611,7 @@ public:
                 }
             }
 
+            if (budget.deadline_expired()) return;
             const double sc = problem_.evaluate({win_cand_.data(), n_});
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite BayesOpt candidate fitness");
             ++evaluations;
@@ -760,6 +764,7 @@ public:
     }
 
     void run(Budget& budget) {
+        budget.reset_poll();
         if (!gp_ready_init_) {
             gp_.reset(problem_);
             gp_ready_init_ = true;
@@ -797,6 +802,7 @@ public:
                     ++gp_fit_attempts;
                     if (gp_.fit()) ++gp_fits;
                     improved_since_fit_ = false;
+                    if (budget.deadline_expired()) break;
                 }
                 std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
                 std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
@@ -821,6 +827,7 @@ public:
                         ++gp_fit_attempts;
                         if (gp_.fit()) ++gp_fits;
                         improved_since_fit_ = false;
+                        if (budget.deadline_expired()) break;
                     }
                 }
                 const auto xi = indiv(pop_, i);
@@ -835,7 +842,12 @@ public:
                 double best_lcb = std::numeric_limits<double>::infinity();
                 bool have_win = false;
 
+                bool aborted_screen = false;
                 for (std::size_t tc = 0; tc < n_trials; ++tc) {
+                    if ((tc & 31) == 31 && budget.deadline_expired()) {
+                        aborted_screen = true;
+                        break;
+                    }
                     const std::size_t r_mem = rng_.index(mem_f_.size());
                     double F = 0.0;
                     for (int tries = 0; tries < 64 && F <= 0.0; ++tries) F = rng_.cauchy(mem_f_[r_mem], 0.1);
@@ -890,6 +902,7 @@ public:
                     }
                 }
 
+                if (aborted_screen || budget.deadline_expired()) break;
                 const double f_trial = problem_.evaluate({win_trial_.data(), n_});
                 if (!std::isfinite(f_trial)) throw std::domain_error("nonfinite SurrogateLShade trial fitness");
                 ++evaluations;
@@ -1060,6 +1073,7 @@ public:
     }
 
     void run(Budget& budget) {
+        budget.reset_poll();
         if (!initialized_) {
             gp_.reset(problem_);
             core_.init_state(rng_);
@@ -1074,13 +1088,21 @@ public:
                     if (gp_.fit()) {
                         gen_used_surr_ = true;
                         ++gp_fits;
+                    }
+                    if (evaluations > 0 && budget.deadline_expired()) break;
+                    if (gen_used_surr_) {
                         gp_snapshot_age_sum += gp_.samples_since_fit();
                         ++gp_screen_steps;
                     }
                 }
                 const std::size_t draw_cnt = gen_used_surr_ ? pool_sz_ : core_.lambda_;
 
+                bool aborted = false;
                 for (std::size_t p = 0; p < draw_cnt; ++p) {
+                    if (evaluations > 0 && (p & 31) == 31 && budget.deadline_expired()) {
+                        aborted = true;
+                        break;
+                    }
                     double* up = pool_u_.data() + p * core_.n_;
                     double* xp = pool_samples_.data() + p * core_.n_;
                     core_.sample_point(rng_, up, xp);
@@ -1090,6 +1112,7 @@ public:
                     }
                     pool_order_[p] = p;
                 }
+                if (aborted) break;
 
                 if (gen_used_surr_) {
                     std::partial_sort(pool_order_.begin(), pool_order_.begin() + (core_.lambda_ - 1),
@@ -1101,6 +1124,7 @@ public:
                 }
                 pool_drawn_ = true;
                 gen_cursor_ = 0;
+                if (evaluations > 0 && budget.deadline_expired()) break;
             }
 
             for (; gen_cursor_ < core_.lambda_; ++gen_cursor_) {

@@ -37,16 +37,19 @@ public:
         std::vector<int> heads, tails, full_heads, full_tails, comp;
         std::vector<int> seq, pos_of, order, removed;
         std::vector<std::uint32_t> seen;
+        int problem_n = 0, problem_m = 0;
         std::uint32_t stamp = 1;
         std::uint64_t insert_evals = 0, local_moves = 0, ig_kicks = 0;
 
         Workspace(int n, int m) :
-            heads(std::size_t(n + 2) * m, 0),
+            heads(std::size_t((n >= 1 && n <= 2000 && m >= 1 && m <= 500
+                                   ? n : throw std::invalid_argument("Pfsp::Workspace requires n in 1..2000 and m in 1..500")) + 2) * m, 0),
             tails(std::size_t(n + 2) * m, 0),
             full_heads(std::size_t(n + 2) * m, 0),
             full_tails(std::size_t(n + 2) * m, 0),
             comp(m, 0),
-            seq(n + 1, 0), pos_of(n, 0), order(n, 0), removed(n, 0), seen(n, 0) {}
+            seq(n + 1, 0), pos_of(n, 0), order(n, 0), removed(n, 0), seen(n, 0),
+            problem_n(n), problem_m(m) {}
     };
 
 private:
@@ -58,6 +61,18 @@ private:
             !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
             throw std::invalid_argument("invalid PFSP dimensions or configuration");
         return n;
+    }
+    void validate_ws(Workspace const& ws, const char* ctx) const {
+        if (ws.problem_n != n_ || ws.problem_m != m_ ||
+            ws.heads.size() != std::size_t(n_ + 2) * std::size_t(m_) ||
+            ws.tails.size() != std::size_t(n_ + 2) * std::size_t(m_) ||
+            ws.comp.size() != std::size_t(m_) ||
+            ws.seen.size() != std::size_t(n_))
+            throw std::invalid_argument(ctx);
+    }
+    void validate_genes(ga::ConstGenes x, const char* ctx) const {
+        if (x.size != static_cast<std::size_t>(n_))
+            throw std::invalid_argument(ctx);
     }
 
     std::uint32_t next_stamp(Workspace& ws) const noexcept {
@@ -167,6 +182,7 @@ public:
     int num_machines() const noexcept { return m_; }
 
     bool valid(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Pfsp::valid incompatible Workspace");
         if (x.size != std::size_t(n_)) return false;
         const std::uint32_t st = next_stamp(ws);
         for (int u : x) {
@@ -177,8 +193,11 @@ public:
     }
     bool valid(ga::ConstGenes x) { return valid(x, default_ws_); }
 
-    int makespan(const int* perm, int len, Workspace& ws) const noexcept {
-        if (len <= 0) return 0;
+    int makespan(const int* perm, int len, Workspace& ws) const {
+        validate_ws(ws, "Pfsp::makespan incompatible Workspace");
+        if (len < 0 || len > n_ || (len > 0 && perm == nullptr))
+            throw std::invalid_argument("Pfsp::makespan invalid length or pointer");
+        if (len == 0) return 0;
         std::fill(ws.comp.begin(), ws.comp.end(), 0);
         for (int i = 0; i < len; ++i) {
             const int* pj = job_row(perm[i]);
@@ -190,16 +209,23 @@ public:
         return ws.comp[m_ - 1];
     }
 
-    int insert_best_position(ga::Genes seq_out, int current_len, int job, Workspace& ws) const noexcept {
+    int insert_best_position(ga::Genes seq_out, int current_len, int job, Workspace& ws) const {
+        validate_ws(ws, "Pfsp::insert_best_position incompatible Workspace");
+        if (current_len < 0 || current_len >= n_ || seq_out.size <= static_cast<std::size_t>(current_len) ||
+            job < 0 || job >= n_)
+            throw std::invalid_argument("Pfsp::insert_best_position invalid length, buffer or job");
         return taillard_best_insert(seq_out.data, current_len, job, ws);
     }
 
-    double evaluate(ga::ConstGenes x, Workspace& ws) const noexcept {
+    double evaluate(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Pfsp::evaluate incompatible Workspace");
+        validate_genes(x, "Pfsp::evaluate genome dimension mismatch");
         return double(makespan(x.data, n_, ws));
     }
-    double evaluate(ga::ConstGenes x) noexcept { return evaluate(x, default_ws_); }
+    double evaluate(ga::ConstGenes x) { return evaluate(x, default_ws_); }
 
-    std::uint64_t hash(ga::ConstGenes x) const noexcept {
+    std::uint64_t hash(ga::ConstGenes x) const {
+        validate_genes(x, "Pfsp::hash genome dimension mismatch");
         std::uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
         for (int i = 0; i < n_; ++i)
             h ^= ga::mix64((static_cast<std::uint64_t>(i) << 32) | static_cast<std::uint32_t>(x[i]));
@@ -207,6 +233,8 @@ public:
     }
 
     void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
+        validate_ws(ws, "Pfsp::initialize incompatible Workspace");
+        validate_genes(ga::readonly(x), "Pfsp::initialize genome dimension mismatch");
         if (ordinal % 6 == 5) {
             std::iota(x.begin(), x.end(), 0);
             rng.shuffle(x.data, x.size);
@@ -229,6 +257,10 @@ public:
     void initialize(ga::Genes x, ga::Random& rng, std::size_t ord) { initialize(x, default_ws_, rng, ord); }
 
     void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        validate_ws(ws, "Pfsp::recombine incompatible Workspace");
+        validate_genes(a, "Pfsp::recombine genome a dimension mismatch");
+        validate_genes(b, "Pfsp::recombine genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Pfsp::recombine output genome dimension mismatch");
         if (n_ < 3) { ga::copy(a, out); return; }
 
         if (config_.sjox_crossover && (rng.next() & 1) == 0) {
@@ -286,6 +318,8 @@ public:
     template<class ProbeObserver>
     void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
                           ProbeObserver&& on_probe) const {
+        validate_ws(ws, "Pfsp::improve incompatible Workspace");
+        validate_genes(ga::readonly(x), "Pfsp::improve genome dimension mismatch");
         if (!config_.local_search || n_ < 2 || budget.stopped()) {
             cost = double(makespan(x.data, n_, ws));
             return;

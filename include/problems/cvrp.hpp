@@ -65,13 +65,15 @@ public:
         std::vector<int> temp, order, aux_a, aux_b;
         std::vector<std::uint32_t> seen;
         std::vector<std::array<int, 2>> edge_adj;
+        int problem_n = 0;
         int num_routes = 0;
         std::uint32_t stamp = 1;
         double penalty_cap = 0.0;
         std::uint64_t split_calls = 0, local_moves = 0, swap_star_moves = 0, two_opt_star_moves = 0, penalty_repairs = 0;
 
         explicit Workspace(int n) :
-            pref_q(n + 1, 0), pref_d(n + 2, 0.0), pref_d_lo(n + 2, 0.0),
+            pref_q((n >= 1 && n <= 3000 ? n : throw std::invalid_argument("Cvrp::Workspace requires n in 1..3000")) + 1, 0),
+            pref_d(n + 2, 0.0), pref_d_lo(n + 2, 0.0),
             dp_v(n + 1, 0.0), dp_v_lo(n + 1, 0.0),
             g_cache(n + 1, 0.0), g_cache_lo(n + 1, 0.0), r_angle(n + 1, 0.0),
             dp_pred(n + 1, 0), deque_idx(n + 2, 0),
@@ -83,7 +85,7 @@ public:
             srex_nodes(std::max(1, n), 0), srex_start(n + 1, 0), srex_len(n + 1, 0),
             srex_ord(n + 1, 0), srex_angle(n + 1, 0.0),
             temp(n + 1, 0), order(n, 0), aux_a(n + 1, 0), aux_b(n + 1, 0), seen(n + 1, 0),
-            edge_adj(n + 1, {-1, -1}) {}
+            edge_adj(n + 1, {-1, -1}), problem_n(n) {}
     };
 
 private:
@@ -94,6 +96,18 @@ private:
             std::abs(depot_x) > 1e100 || std::abs(depot_y) > 1e100)
             throw std::invalid_argument("invalid CVRP size, capacity or depot coordinates");
         return int(sz);
+    }
+    void validate_ws(Workspace const& ws, const char* ctx) const {
+        if (ws.problem_n != n_ ||
+            ws.pref_q.size() != static_cast<std::size_t>(n_ + 1) ||
+            ws.dp_pred.size() != static_cast<std::size_t>(n_ + 1) ||
+            ws.seen.size() != static_cast<std::size_t>(n_ + 1) ||
+            ws.edge_adj.size() != static_cast<std::size_t>(n_ + 1))
+            throw std::invalid_argument(ctx);
+    }
+    void validate_genes(ga::ConstGenes x, const char* ctx) const {
+        if (x.size != static_cast<std::size_t>(n_))
+            throw std::invalid_argument(ctx);
     }
 
     std::uint32_t next_stamp(Workspace& ws) const noexcept {
@@ -190,6 +204,7 @@ public:
     double distance_at(int a, int b) const noexcept { return dist_[std::size_t(a) * (n_ + 1) + b]; }
 
     bool valid(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Cvrp::valid incompatible Workspace");
         if (x.size != std::size_t(n_)) return false;
         const std::uint32_t st = next_stamp(ws);
         for (int u : x) {
@@ -223,7 +238,9 @@ public:
 
     // Exact O(n) Prins/Vidal Split decoder via monotonic double-ended queue with full 106-bit Dekker
     // Double-Double arithmetic for pref_d, dp_v, and g_cache (eliminates cancellation on extreme coordinate ratios).
-    double split_cost(ga::ConstGenes x, Workspace& ws, bool record_pred = false) const noexcept {
+    double split_cost(ga::ConstGenes x, Workspace& ws, bool record_pred = false) const {
+        validate_ws(ws, "Cvrp::split_cost incompatible Workspace");
+        validate_genes(x, "Cvrp::split_cost genome dimension mismatch");
         ++ws.split_calls;
         ws.pref_q[0] = 0;
         ws.pref_d[1] = 0.0;
@@ -271,7 +288,7 @@ public:
     }
 
     // Materialize explicit routes into ws from dp_pred after split_cost(..., true).
-    double decode_routes(ga::ConstGenes x, Workspace& ws) const noexcept {
+    double decode_routes(ga::ConstGenes x, Workspace& ws) const {
         const double cost = split_cost(x, ws, true);
         int r_cnt = 0;
         int cur = n_;
@@ -302,10 +319,10 @@ public:
         return cost;
     }
 
-    double evaluate(ga::ConstGenes x, Workspace& ws) const noexcept { return split_cost(x, ws, false); }
-    double evaluate(ga::ConstGenes x) noexcept { return split_cost(x, default_ws_, false); }
+    double evaluate(ga::ConstGenes x, Workspace& ws) const { return split_cost(x, ws, false); }
+    double evaluate(ga::ConstGenes x) { return split_cost(x, default_ws_, false); }
 
-    std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const noexcept {
+    std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const {
         (void)decode_routes(x, ws);
         std::uint64_t h = 0;
         for (int r = 0; r < ws.num_routes; ++r) {
@@ -326,10 +343,12 @@ public:
         }
         return h ? h : 1;
     }
-    std::uint64_t hash(ga::ConstGenes x) noexcept { return hash(x, default_ws_); }
+    std::uint64_t hash(ga::ConstGenes x) { return hash(x, default_ws_); }
 
     // Sweep + randomized nearest-neighbor initialization around depot.
     void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
+        validate_ws(ws, "Cvrp::initialize incompatible Workspace");
+        validate_genes(ga::readonly(x), "Cvrp::initialize genome dimension mismatch");
         for (int i = 0; i < n_; ++i) x[i] = i + 1;
         if (n_ <= 2) return;
         if (ordinal % 4 == 0) {
@@ -376,6 +395,10 @@ public:
     // Selective Route Exchange (SREX, Nagata & Bräysy 2009 / Vidal HGS-CVRP) alternating with Giant-Tour OX:
     // Exchanges a spatially contiguous angular sector of k routes between parents A and B minimizing customer mismatch.
     void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget&) const {
+        validate_ws(ws, "Cvrp::recombine incompatible Workspace");
+        validate_genes(a, "Cvrp::recombine genome a dimension mismatch");
+        validate_genes(b, "Cvrp::recombine genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Cvrp::recombine output genome dimension mismatch");
         if (n_ < 3) { ga::copy(a, out); return; }
         int out_p = 0;
 
@@ -514,6 +537,8 @@ public:
     template<class MoveObserver>
     void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
                           MoveObserver&& on_move) const {
+        validate_ws(ws, "Cvrp::improve incompatible Workspace");
+        validate_genes(ga::readonly(x), "Cvrp::improve genome dimension mismatch");
         if (n_ < 2) return;
         const double initial_cost = decode_routes(ga::readonly(x), ws);
         double best_feasible_cost = initial_cost;
@@ -924,7 +949,10 @@ public:
 
     // Exact normalized broken-pairs distance over all 2*n incident route endpoints (including depot 0).
     // Symmetric, invariant to route ordering/reversal, in [0, 1], and == 0.0 iff decoded route multisets match.
-    double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const noexcept {
+    double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const {
+        validate_ws(ws, "Cvrp::distance incompatible Workspace");
+        validate_genes(a, "Cvrp::distance genome a dimension mismatch");
+        validate_genes(b, "Cvrp::distance genome b dimension mismatch");
         if (n_ < 1) return 0.0;
         decode_routes(a, ws);
         for (int u = 1; u <= n_; ++u) ws.edge_adj[u] = {0, 0};

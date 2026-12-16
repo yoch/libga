@@ -5320,6 +5320,485 @@ static int audit_v6_1_hardening() {
     return 0;
 }
 
+// =========================================================================
+// V6.2 Audit: Adaptive Sparse TSP KD-Tree & Coincident Fast-Path,
+// Adaptive Timed Budget & Surrogate Deadline Guards, Problem Workspace Hardening
+// =========================================================================
+static int audit_v6_2() {
+    auto expect_invalid = [](auto&& fn) -> bool {
+        try { fn(); return false; } catch (std::invalid_argument const&) { return true; }
+    };
+
+    // 1. Adaptive sparse TSP exact k-NN oracle across ALL 3 paths (coincident, uniform grid, KD-tree)
+    //    including partial coincident blocks, extreme 1e-200 / 1e150 scales, and subnormal-squared cluster in wide box.
+    {
+        const int N = 2005;
+        const int K = 16;
+        auto make_pts = [&](int mode) {
+            ga::Random r(9001 + static_cast<std::uint64_t>(mode));
+            std::vector<problems::Point> pts(static_cast<std::size_t>(N));
+            if (mode == 0) { // uniform (well-balanced spatial grid path)
+                for (int i = 0; i < N; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 10000.0, r.unit() * 10000.0};
+            } else if (mode == 1) { // clustered (KD-tree via cell imbalance)
+                double cx[6], cy[6];
+                for (int c = 0; c < 6; ++c) { cx[c] = r.unit() * 10000.0; cy[c] = r.unit() * 10000.0; }
+                for (int i = 0; i < N; ++i) {
+                    const int c = i % 6;
+                    pts[static_cast<std::size_t>(i)] = {cx[c] + r.normal() * 25.0, cy[c] + r.normal() * 25.0};
+                }
+            } else if (mode == 2) { // collinear (KD-tree via lo_span == 0)
+                for (int i = 0; i < N; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 10000.0, 42.0};
+            } else if (mode == 3) { // anisotropic (KD-tree via aspect > 4)
+                for (int i = 0; i < N; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 1e6, r.unit() * 1.0};
+            } else if (mode == 4) { // all coincident (O(N*k) exact fast-path)
+                for (int i = 0; i < N; ++i) pts[static_cast<std::size_t>(i)] = {500.0, 500.0};
+            } else if (mode == 5) { // single outlier (KD-tree via cell collapse)
+                for (int i = 0; i < N - 1; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 100.0, r.unit() * 100.0};
+                pts[static_cast<std::size_t>(N - 1)] = {1e7, 1e7};
+            } else if (mode == 6) { // partial coincident (KD-tree sorted coincident leaf)
+                for (int i = 0; i < N / 2; ++i) pts[static_cast<std::size_t>(i)] = {333.0, 777.0};
+                for (int i = N / 2; i < N; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 1000.0, r.unit() * 1000.0};
+            } else if (mode == 7) { // tiny 1e-200 scale (KD-tree linear fallback)
+                for (int i = 0; i < N; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 1e-200, r.unit() * 1e-200};
+            } else if (mode == 8) { // huge 1e150 scale (KD-tree linear fallback)
+                for (int i = 0; i < N; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 1e150, r.unit() * 1e150};
+            } else { // tiny 1e-162 cluster inside wide [0, 1000] box (tests subnormal b*b guard inside use_sq=true!)
+                for (int i = 0; i < 60; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 1e-162, r.unit() * 1e-162};
+                for (int i = 60; i < N; ++i) pts[static_cast<std::size_t>(i)] = {r.unit() * 1000.0, r.unit() * 1000.0};
+            }
+            return pts;
+        };
+
+        auto oracle_dist = [](problems::Point a, problems::Point b, bool idist) {
+            const double d = std::hypot(a.x - b.x, a.y - b.y);
+            return idist ? std::floor(d + 0.5) : d;
+        };
+
+        std::vector<int> probe_verts = {0, 1, 2, 15, 16, 25, 59, 60, N / 2 - 1, N / 2, N - 2, N - 1};
+        for (int u = 100; u < N; u += 137) probe_verts.push_back(u);
+
+        for (bool idist : {false, true}) {
+            for (int mode = 0; mode <= 9; ++mode) {
+                auto pts = make_pts(mode);
+                problems::TspConfig cfg;
+                cfg.neighbours = K;
+                const problems::Tsp tsp(pts, idist, cfg);
+                CHECK(tsp.is_sparse());
+                CHECK(tsp.num_neighbours() == K);
+
+                std::vector<std::pair<double, int>> row(static_cast<std::size_t>(N - 1));
+                for (int u : probe_verts) {
+                    std::size_t m = 0;
+                    for (int v = 0; v < N; ++v) {
+                        if (v == u) continue;
+                        row[m++] = {oracle_dist(pts[static_cast<std::size_t>(u)], pts[static_cast<std::size_t>(v)], idist), v};
+                    }
+                    std::partial_sort(row.begin(), row.begin() + K, row.end());
+                    for (int q = 0; q < K; ++q) {
+                        const int got_v = tsp.neighbour_city(u, q);
+                        const double got_d = tsp.neighbour_dist(u, q);
+                        CHECK(got_v != u);
+                        CHECK(got_v == row[static_cast<std::size_t>(q)].second);
+                        CHECK(got_d == tsp.distance_at(u, got_v));
+                        const double ref_d = row[static_cast<std::size_t>(q)].first;
+                        if (idist && ref_d < 9007199254740992.0) {
+                            CHECK(got_d == ref_d);
+                        } else {
+                            CHECK(std::abs(got_d - ref_d) <= 1e-13 * std::max(ref_d, std::numeric_limits<double>::min()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. All-coincident sparse TSP fast-path: valid normalized tours, cost 0.0, zero hot-loop allocations
+    {
+        const int N = 2010;
+        std::vector<problems::Point> pts(static_cast<std::size_t>(N), {500.0, 500.0});
+        problems::TspConfig cfg;
+        cfg.neighbours = 24;
+        const problems::Tsp tsp(pts, false, cfg);
+        CHECK(tsp.is_sparse());
+        auto ws = tsp.make_workspace();
+        ga::Random rng(12345);
+        std::vector<int> t0(static_cast<std::size_t>(N)), t1(static_cast<std::size_t>(N));
+        tsp.initialize({t0.data(), t0.size()}, ws, rng, 0);
+        tsp.initialize({t1.data(), t1.size()}, ws, rng, 1);
+        CHECK(tsp.valid({t0.data(), t0.size()}, ws) && tsp.valid({t1.data(), t1.size()}, ws));
+        CHECK(t0[0] == 0 && t1[0] == 0);
+        CHECK(!std::equal(t0.begin(), t0.end(), t1.begin()));
+        CHECK(tsp.evaluate({t0.data(), t0.size()}) == 0.0);
+        double cost = 123.0;
+        ga::Budget b_imp(1000);
+        tsp.improve({t1.data(), t1.size()}, cost, ws, rng, b_imp);
+        CHECK(cost == 0.0 && tsp.valid({t1.data(), t1.size()}, ws));
+
+        ga::Config gcfg;
+        gcfg.population = 12;
+        ga::Engine<const problems::Tsp> eng(tsp, 77, gcfg);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b_time(ga::Budget::Clock::now(), 0.015);
+        eng.run(b_time);
+        const auto loop_allocs = ga::alloc::current() - a0;
+        CHECK(loop_allocs == 0);
+        CHECK(eng.best_score() == 0.0);
+        CHECK(tsp.valid(eng.best(), ws));
+    }
+
+    // 3. Adaptive timed ga::Budget & Surrogate Deadline Guards
+    {
+        // 3a. Non-timed work budget invariance across chunked vs continuous runs
+        struct Sphere6 {
+            std::size_t size() const noexcept { return 6; }
+            double lower(std::size_t) const noexcept { return -5.0; }
+            double upper(std::size_t) const noexcept { return 5.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 0.0;
+                for (double v : x) s += v * v;
+                return s;
+            }
+        } sp;
+
+        {
+            ga::surrogate::BayesOpt<Sphere6> a(sp, 42), b(sp, 42);
+            ga::Budget ba(32);
+            a.run(ba);
+            for (int k = 0; k < 32; ++k) { ga::Budget bb(1); b.run(bb); }
+            CHECK(a.evaluations == 32 && b.evaluations == 32);
+            CHECK(a.best_score() == b.best_score());
+            CHECK(a.gp_fits == b.gp_fits && a.surrogate_queries == b.surrogate_queries);
+        }
+        {
+            ga::surrogate::SurrogateLShadeConfig cfg;
+            cfg.base.init_pop = 12; cfg.base.lpsr_evaluations = 40;
+            ga::surrogate::SurrogateLShade<Sphere6> a(sp, 42, cfg), b(sp, 42, cfg);
+            ga::Budget ba(36);
+            a.run(ba);
+            for (int k = 0; k < 36; ++k) { ga::Budget bb(1); b.run(bb); }
+            CHECK(a.evaluations == 36 && b.evaluations == 36);
+            CHECK(a.best_score() == b.best_score());
+            CHECK(a.gp_fits == b.gp_fits && a.surrogate_queries == b.surrogate_queries);
+        }
+        {
+            ga::surrogate::SurrogateSepCmaEs<Sphere6> a(sp, 42), b(sp, 42);
+            ga::Budget ba(36);
+            a.run(ba);
+            for (int k = 0; k < 36; ++k) { ga::Budget bb(1); b.run(bb); }
+            CHECK(a.evaluations == 36 && b.evaluations == 36);
+            CHECK(a.best_score() == b.best_score());
+            CHECK(a.gp_fits == b.gp_fits && a.surrogate_queries == b.surrogate_queries);
+        }
+
+        // 3b. Timed adaptive polling stops tightly on slow 3 ms/eval objectives (even mid-init!)
+        struct SlowSphere6 {
+            double delay_s;
+            std::size_t size() const noexcept { return 6; }
+            double lower(std::size_t) const noexcept { return -5.0; }
+            double upper(std::size_t) const noexcept { return 5.0; }
+            double evaluate(ga::View<const double> x) const {
+                const auto t0 = ga::Budget::Clock::now();
+                double s = 0.0;
+                for (double v : x) s += v * v;
+                const auto tgt = t0 + std::chrono::duration_cast<ga::Budget::Clock::duration>(
+                    std::chrono::duration<double>(delay_s));
+                while (ga::Budget::Clock::now() < tgt) {}
+                return s;
+            }
+        } slow{0.003};
+
+        // Init-phase interruption: LShade with init_pop = 24 and 15 ms timed budget must NOT run all 24 evals (~72 ms)!
+        {
+            ga::real::LShadeConfig cfg;
+            cfg.init_pop = 24;
+            ga::real::LShade<SlowSphere6> opt(slow, 11, cfg);
+            const auto t0 = ga::Budget::Clock::now();
+            ga::Budget bt(t0, 0.015);
+            opt.run(bt);
+            const double wall_ms = std::chrono::duration<double, std::milli>(ga::Budget::Clock::now() - t0).count();
+            CHECK(opt.has_best() && std::isfinite(opt.best_score()));
+            CHECK(opt.evaluations >= 1 && opt.evaluations < 12);
+            CHECK(wall_ms < 45.0);
+        }
+
+        // All 5 engines under 30 ms timed budget at 3 ms/eval (old 1024-tick budget overshot by 30-50 ms!)
+        auto check_timed_engine = [&](auto& opt, const double budget_s) -> int {
+            const auto t0 = ga::Budget::Clock::now();
+            ga::Budget bt(t0, budget_s);
+            opt.run(bt);
+            const double wall_ms = std::chrono::duration<double, std::milli>(ga::Budget::Clock::now() - t0).count();
+            CHECK(opt.has_best() && std::isfinite(opt.best_score()));
+            CHECK(opt.evaluations >= 1 && opt.evaluations <= 14);
+            CHECK(wall_ms < budget_s * 1000.0 + 30.0);
+            // Resuming with a fresh small work budget stays completely consistent
+            const auto prev_ev = opt.evaluations;
+            ga::Budget bw(2);
+            opt.run(bw);
+            CHECK(opt.evaluations == prev_ev + 2 && std::isfinite(opt.best_score()));
+            return 0;
+        };
+        {
+            ga::real::LShadeConfig cfg; cfg.init_pop = 8; cfg.lpsr_evaluations = 50;
+            ga::real::LShade<SlowSphere6> opt(slow, 21, cfg);
+            CHECK(check_timed_engine(opt, 0.030) == 0);
+        }
+        {
+            ga::real::SepCmaEs<SlowSphere6> opt(slow, 22);
+            CHECK(check_timed_engine(opt, 0.030) == 0);
+        }
+        {
+            ga::surrogate::BayesOptConfig cfg; cfg.init_samples = 6; cfg.candidates_per_step = 64;
+            ga::surrogate::BayesOpt<SlowSphere6> opt(slow, 23, cfg);
+            CHECK(check_timed_engine(opt, 0.030) == 0);
+        }
+        {
+            ga::surrogate::SurrogateLShadeConfig cfg; cfg.base.init_pop = 8; cfg.base.lpsr_evaluations = 50;
+            ga::surrogate::SurrogateLShade<SlowSphere6> opt(slow, 24, cfg);
+            CHECK(check_timed_engine(opt, 0.030) == 0);
+        }
+        {
+            ga::surrogate::SurrogateSepCmaEs<SlowSphere6> opt(slow, 25);
+            CHECK(check_timed_engine(opt, 0.030) == 0);
+        }
+
+        // 3c. Budget::slice() & absorb() semantics
+        {
+            ga::Budget parent(ga::Budget::Clock::now(), 0.2);
+            auto s0 = parent.slice(100, 0.0);
+            CHECK(s0.stopped() && !s0.tick());
+            auto s1 = parent.slice(5, 0.1);
+            int ticks = 0;
+            while (s1.tick()) ++ticks;
+            CHECK(ticks == 5 && s1.stopped());
+            parent.absorb(s1);
+            CHECK(parent.work == 5 && !parent.stopped());
+
+            ga::Budget sat(std::numeric_limits<std::uint64_t>::max());
+            sat.work = std::numeric_limits<std::uint64_t>::max() - 2;
+            ga::Budget ch(10);
+            while (ch.tick()) {}
+            sat.absorb(ch);
+            CHECK(sat.work == std::numeric_limits<std::uint64_t>::max() && sat.stopped());
+        }
+
+        // 3d. Timed slice(1) must make forward progress past initialization on BayesOpt & SurrogateLShade
+        {
+            ga::surrogate::BayesOptConfig bcfg;
+            bcfg.init_samples = 6; bcfg.candidates_per_step = 32;
+            ga::surrogate::BayesOpt<Sphere6> bo(sp, 91, bcfg);
+            ga::Budget parent(ga::Budget::Clock::now(), 5.0);
+            for (int step = 0; step < 12; ++step) {
+                auto sl = parent.slice(1);
+                bo.run(sl);
+                parent.absorb(sl);
+            }
+            CHECK(bo.evaluations == 12 && bo.has_best() && std::isfinite(bo.best_score()));
+
+            ga::surrogate::SurrogateLShadeConfig scfg;
+            scfg.base.init_pop = 6; scfg.base.lpsr_evaluations = 20; scfg.pre_candidates = 8;
+            ga::surrogate::SurrogateLShade<Sphere6> sal(sp, 92, scfg);
+            ga::Budget parent2(ga::Budget::Clock::now(), 5.0);
+            for (int step = 0; step < 12; ++step) {
+                auto sl = parent2.slice(1);
+                sal.run(sl);
+                parent2.absorb(sl);
+            }
+            CHECK(sal.evaluations == 12 && sal.has_best() && std::isfinite(sal.best_score()));
+        }
+
+        // 3e. Reusing a timed Budget after fast ticks (mask == 1023) & absorb() into slow evals must still stop promptly
+        {
+            const auto t0 = ga::Budget::Clock::now();
+            ga::Budget b_reuse(t0, 0.025);
+            for (int k = 0; k < 5000; ++k) CHECK(b_reuse.tick());
+            auto sl = b_reuse.slice(2000);
+            while (sl.tick()) {}
+            b_reuse.absorb(sl);
+            ga::real::LShadeConfig cfg; cfg.init_pop = 24;
+            ga::real::LShade<SlowSphere6> opt(slow, 93, cfg);
+            opt.run(b_reuse);
+            const double wall_ms = std::chrono::duration<double, std::milli>(ga::Budget::Clock::now() - t0).count();
+            CHECK(opt.has_best() && opt.evaluations >= 1 && opt.evaluations < 15);
+            CHECK(wall_ms < 55.0);
+        }
+
+        // 3f. SurrogateLShade with very large pre_candidates respects timed deadline inside trial screening and resumes cleanly
+        {
+            ga::surrogate::SurrogateLShadeConfig scfg;
+            scfg.base.init_pop = 8; scfg.base.lpsr_evaluations = 100; scfg.pre_candidates = 2048;
+            ga::surrogate::SurrogateLShade<SlowSphere6> sal(slow, 94, scfg);
+            ga::Budget b_init(8);
+            sal.run(b_init);
+            CHECK(sal.evaluations == 8);
+            const auto t0 = ga::Budget::Clock::now();
+            ga::Budget bt(t0, 0.015);
+            sal.run(bt);
+            const double wall_ms = std::chrono::duration<double, std::milli>(ga::Budget::Clock::now() - t0).count();
+            CHECK(wall_ms < 45.0);
+            const auto ev_after = sal.evaluations;
+            ga::Budget bw(2);
+            sal.run(bw);
+            CHECK(sal.evaluations == ev_after + 2 && std::isfinite(sal.best_score()));
+        }
+    }
+
+    // 4. Hardened Workspace & genome dimension preconditions across all 6 problem adapters
+    {
+        ga::Random rng(777);
+        ga::Budget b(20);
+        double dummy = 0.0;
+
+        // 4a. TSP
+        {
+            CHECK(expect_invalid([] { problems::Tsp::Workspace w(0); (void)w; }));
+            CHECK(expect_invalid([] { problems::Tsp::Workspace w(-3); (void)w; }));
+            CHECK(expect_invalid([] { problems::Tsp::Workspace w(problems::Tsp::MAX_CITIES + 1); (void)w; }));
+            std::vector<problems::Point> pts = {{0,0},{1,0},{1,1},{0,1},{0.5,2}};
+            problems::Tsp tsp(pts);
+            auto ws_ok = tsp.make_workspace();
+            problems::Tsp::Workspace ws_bad(4);
+            int g5[5] = {0,1,2,3,4}, g4[4] = {0,1,2,3}, out5[5] = {0,1,2,3,4}, out4[4] = {0,1,2,3};
+            CHECK(expect_invalid([&] { (void)tsp.valid({g5, 5}, ws_bad); }));
+            CHECK(expect_invalid([&] { tsp.initialize({g5, 5}, ws_bad, rng, 0); }));
+            CHECK(expect_invalid([&] { tsp.initialize({g4, 4}, ws_ok, rng, 0); }));
+            CHECK(expect_invalid([&] { tsp.improve({g5, 5}, dummy, ws_bad, rng, b); }));
+            CHECK(expect_invalid([&] { tsp.improve({g4, 4}, dummy, ws_ok, rng, b); }));
+            CHECK(expect_invalid([&] { tsp.crossover({g5, 5}, {g5, 5}, {out5, 5}, ws_bad, rng, b); }));
+            CHECK(expect_invalid([&] { tsp.crossover({g4, 4}, {g5, 5}, {out5, 5}, ws_ok, rng, b); }));
+            CHECK(expect_invalid([&] { tsp.crossover({g5, 5}, {g5, 5}, {out4, 4}, ws_ok, rng, b); }));
+            CHECK(expect_invalid([&] { tsp.mutate({g5, 5}, ws_bad, rng); }));
+            CHECK(expect_invalid([&] { tsp.mutate({g4, 4}, ws_ok, rng); }));
+            CHECK(expect_invalid([&] { (void)tsp.distance({g5, 5}, {g5, 5}, ws_bad); }));
+            CHECK(expect_invalid([&] { (void)tsp.distance({g4, 4}, {g5, 5}, ws_ok); }));
+            CHECK(expect_invalid([&] { (void)tsp.evaluate({g4, 4}); }));
+            CHECK(expect_invalid([&] { (void)tsp.evaluate({g5, 5}, ws_bad); }));
+            CHECK(expect_invalid([&] { (void)tsp.hash({g4, 4}); }));
+            CHECK(expect_invalid([&] { (void)tsp.same({g4, 4}, {g5, 5}); }));
+            CHECK(expect_invalid([&] { (void)tsp.same({g5, 5}, {g4, 4}); }));
+            ga::Budget b0(0);
+            CHECK(expect_invalid([&] { tsp.recombine({g5, 5}, {g5, 5}, {out4, 4}, ws_ok, rng, b0); }));
+            CHECK(expect_invalid([&] { tsp.recombine({g5, 5}, {g5, 5}, {out5, 5}, ws_bad, rng, b0); }));
+            CHECK(expect_invalid([&] { (void)tsp.gpx2({g5, 5}, {g5, 5}, {out4, 4}, ws_ok, &b0); }));
+            CHECK(expect_invalid([&] { tsp.ox({g5, 5}, {g5, 5}, {out4, 4}, ws_ok, rng); }));
+            CHECK(expect_invalid([&] { tsp.eax({g5, 5}, {g5, 5}, {out4, 4}, ws_ok, rng, b0); }));
+            std::vector<std::array<int, 2>> cov(5, {0, 1});
+            CHECK(expect_invalid([&] { (void)tsp.repair_cover(cov, {out4, 4}, b0); }));
+            CHECK(tsp.valid({g5, 5}, ws_ok) && tsp.distance({g5, 5}, {g5, 5}, ws_ok) == 0.0);
+        }
+
+        // 4b. CVRP
+        {
+            CHECK(expect_invalid([] { problems::Cvrp::Workspace w(0); (void)w; }));
+            CHECK(expect_invalid([] { problems::Cvrp::Workspace w(3001); (void)w; }));
+            std::vector<problems::CvrpCustomer> cs = {{1,0,2},{0,1,2},{-1,0,2},{0,-1,2}};
+            problems::Cvrp cvrp(0.0, 0.0, cs, 5);
+            auto ws_ok = cvrp.make_workspace();
+            problems::Cvrp::Workspace ws_bad(3);
+            int g4[4] = {1,2,3,4}, g3[3] = {1,2,3}, out4[4] = {1,2,3,4};
+            CHECK(expect_invalid([&] { (void)cvrp.valid({g4, 4}, ws_bad); }));
+            CHECK(expect_invalid([&] { (void)cvrp.evaluate({g4, 4}, ws_bad); }));
+            CHECK(expect_invalid([&] { (void)cvrp.evaluate({g3, 3}, ws_ok); }));
+            CHECK(expect_invalid([&] { (void)cvrp.hash({g4, 4}, ws_bad); }));
+            CHECK(expect_invalid([&] { (void)cvrp.distance({g4, 4}, {g4, 4}, ws_bad); }));
+            CHECK(expect_invalid([&] { (void)cvrp.distance({g3, 3}, {g4, 4}, ws_ok); }));
+            CHECK(expect_invalid([&] { cvrp.initialize({g4, 4}, ws_bad, rng, 0); }));
+            CHECK(expect_invalid([&] { cvrp.recombine({g4, 4}, {g4, 4}, {out4, 4}, ws_bad, rng, b); }));
+            CHECK(expect_invalid([&] { cvrp.improve({g4, 4}, dummy, ws_bad, rng, b); }));
+            CHECK(cvrp.valid({g4, 4}, ws_ok) && std::isfinite(cvrp.evaluate({g4, 4}, ws_ok)));
+        }
+
+        // 4c. PFSP
+        {
+            CHECK(expect_invalid([] { problems::Pfsp::Workspace w(0, 3); (void)w; }));
+            CHECK(expect_invalid([] { problems::Pfsp::Workspace w(4, 0); (void)w; }));
+            std::vector<int> P = {2,3,4, 1,5,2, 3,2,1, 4,1,3};
+            problems::Pfsp pfsp(4, 3, P);
+            auto ws_ok = pfsp.make_workspace();
+            problems::Pfsp::Workspace ws_bad_n(3, 3), ws_bad_m(4, 2);
+            int g4[4] = {0,1,2,3}, g3[3] = {0,1,2}, out4[4] = {0,1,2,3};
+            CHECK(expect_invalid([&] { (void)pfsp.valid({g4, 4}, ws_bad_n); }));
+            CHECK(expect_invalid([&] { (void)pfsp.evaluate({g4, 4}, ws_bad_m); }));
+            CHECK(expect_invalid([&] { (void)pfsp.evaluate({g3, 3}, ws_ok); }));
+            CHECK(expect_invalid([&] { (void)pfsp.hash({g3, 3}); }));
+            CHECK(expect_invalid([&] { (void)pfsp.makespan(g4, 5, ws_ok); }));
+            CHECK(expect_invalid([&] { (void)pfsp.insert_best_position({out4, 3}, 3, 0, ws_ok); }));
+            CHECK(expect_invalid([&] { pfsp.initialize({g4, 4}, ws_bad_n, rng, 0); }));
+            CHECK(expect_invalid([&] { pfsp.recombine({g4, 4}, {g4, 4}, {out4, 4}, ws_bad_m, rng, b); }));
+            CHECK(expect_invalid([&] { pfsp.improve({g4, 4}, dummy, ws_bad_n, rng, b); }));
+            CHECK(pfsp.valid({g4, 4}, ws_ok) && pfsp.evaluate({g4, 4}, ws_ok) > 0.0);
+        }
+
+        // 4d. GCP
+        {
+            CHECK(expect_invalid([] { problems::Gcp::Workspace w(0, 3); (void)w; }));
+            CHECK(expect_invalid([] { problems::Gcp::Workspace w(4, 1); (void)w; }));
+            problems::Gcp gcp(4, 3, {{0,1},{1,2},{2,3},{3,0}});
+            auto ws_ok = gcp.make_workspace();
+            problems::Gcp::Workspace ws_bad_n(3, 3), ws_bad_k(4, 2);
+            int g4[4] = {0,1,0,1}, g3[3] = {0,1,0}, out4[4] = {0,0,0,0};
+            CHECK(expect_invalid([&] { gcp.canonicalize({g4, 4}, ws_bad_k); }));
+            CHECK(expect_invalid([&] { gcp.canonicalize({g3, 3}, ws_ok); }));
+            CHECK(expect_invalid([&] { gcp.initialize({g4, 4}, ws_bad_n, rng, 0); }));
+            CHECK(expect_invalid([&] { (void)gcp.evaluate({g4, 4}, ws_bad_k); }));
+            CHECK(expect_invalid([&] { (void)gcp.evaluate({g3, 3}); }));
+            CHECK(expect_invalid([&] { (void)gcp.hash({g4, 4}, ws_bad_n); }));
+            CHECK(expect_invalid([&] { (void)gcp.same({g4, 4}, {g4, 4}, ws_bad_k); }));
+            CHECK(expect_invalid([&] { gcp.recombine({g4, 4}, {g4, 4}, {out4, 4}, ws_bad_n, rng, b); }));
+            CHECK(expect_invalid([&] { gcp.improve({g4, 4}, dummy, ws_bad_k, rng, b); }));
+            CHECK(gcp.valid({g4, 4}) && gcp.evaluate({g4, 4}, ws_ok) == 0.0);
+        }
+
+        // 4e. QAP
+        {
+            CHECK(expect_invalid([] { problems::Qap::Workspace w(0); (void)w; }));
+            CHECK(expect_invalid([] { problems::Qap::Workspace w(1001); (void)w; }));
+            std::vector<double> F = {0,1,2, 1,0,3, 2,3,0};
+            std::vector<double> D = {0,2,1, 2,0,4, 1,4,0};
+            problems::Qap qap(3, F, D);
+            auto ws_ok = qap.make_workspace();
+            problems::Qap::Workspace ws_bad(4);
+            int g3[3] = {0,1,2}, g2[2] = {0,1}, out3[3] = {0,1,2};
+            CHECK(expect_invalid([&] { (void)qap.valid({g3, 3}, ws_bad); }));
+            CHECK(expect_invalid([&] { qap.initialize({g3, 3}, ws_bad, rng, 0); }));
+            CHECK(expect_invalid([&] { (void)qap.evaluate({g3, 3}, ws_bad); }));
+            CHECK(expect_invalid([&] { (void)qap.evaluate({g2, 2}); }));
+            CHECK(expect_invalid([&] { (void)qap.swap_delta({g3, 3}, 0, 3); }));
+            CHECK(expect_invalid([&] { (void)qap.hash({g2, 2}); }));
+            CHECK(expect_invalid([&] { qap.recombine({g3, 3}, {g3, 3}, {out3, 3}, ws_bad, rng, b); }));
+            CHECK(expect_invalid([&] { qap.improve({g3, 3}, dummy, ws_bad, rng, b); }));
+            CHECK(qap.valid({g3, 3}, ws_ok) && std::isfinite(qap.evaluate({g3, 3}, ws_ok)));
+        }
+
+        // 4f. MaxSat
+        {
+            CHECK(expect_invalid([] { problems::MaxSat::Workspace w(0, 1); (void)w; }));
+            CHECK(expect_invalid([] { problems::MaxSat::Workspace w(3, 0); (void)w; }));
+            std::vector<problems::WeightedClause> cls = {
+                problems::WeightedClause::make_hard({1, 2}),
+                problems::WeightedClause::make_soft_int(5, {-1, 3}),
+                problems::WeightedClause::make_soft_int(3, {-2, -3})
+            };
+            problems::MaxSat ms(3, cls);
+            auto ws_ok = ms.make_workspace();
+            problems::MaxSat::Workspace ws_bad_n(4, 3), ws_bad_m(3, 2);
+            int g3[3] = {1,0,1}, g2[2] = {1,0}, out3[3] = {0,0,0};
+            problems::MaxSatCost msc{};
+            CHECK(expect_invalid([&] { ms.initialize({g3, 3}, ws_bad_n, rng, 0); }));
+            CHECK(expect_invalid([&] { (void)ms.evaluate({g3, 3}, ws_bad_m); }));
+            CHECK(expect_invalid([&] { (void)ms.evaluate({g2, 2}); }));
+            CHECK(expect_invalid([&] { (void)ms.hash({g2, 2}); }));
+            CHECK(expect_invalid([&] { (void)ms.partition_crossover_exact({g3, 3}, {g3, 3}, {out3, 3}, ws_bad_n); }));
+            CHECK(expect_invalid([&] { ms.recombine({g3, 3}, {g3, 3}, {out3, 3}, ws_bad_m, rng, b); }));
+            CHECK(expect_invalid([&] { (void)ms.init_local_state({g3, 3}, ws_bad_n); }));
+            CHECK(expect_invalid([&] { ms.apply_flip({g3, 3}, 3, ws_ok); }));
+            CHECK(expect_invalid([&] { ms.improve({g3, 3}, msc, ws_bad_m, rng, b); }));
+            CHECK(ms.valid({g3, 3}) && ms.evaluate({g3, 3}, ws_ok).feasible());
+        }
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -5337,6 +5816,7 @@ int main() {
     if (audit_v5_v6_r3() != 0) return 1;
     if (audit_v6_1_perf() != 0) return 1;
     if (audit_v6_1_hardening() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + Hardening).\n";
+    if (audit_v6_2() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + Hardening + V6.2).\n";
     return 0;
 }
