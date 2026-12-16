@@ -394,6 +394,9 @@ public:
 
     // Thread-safe const posterior (mean, latent_std) using explicit QueryScratch. Zero allocations on valid inputs.
     // Latent GP variance: k(x, x) - k_*^T (K + sigma_n^2 I)^{-1} k_* = max(0, 1.0 - ||v||^2) in [0, 1].
+    // Immutability guarantee: repeated calls on the same compiled call path yield bit-exact results across
+    // archive evictions until fit()/reset(); distinct compiled call sites (e.g., inlined vs out-of-line
+    // threads under -O3 FP contraction) are numerically equivalent up to a few ULPs.
     void predict(View<const double> x, double& mean_out, double& std_out, QueryScratch& q) const {
         if (q.u_q.size() != d_ || q.k_q.size() != cap_ || q.v_q.size() != cap_)
             throw std::invalid_argument("RankGpModel::predict incompatible QueryScratch");

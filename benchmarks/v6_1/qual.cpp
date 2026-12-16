@@ -3,6 +3,8 @@
 #include "ga/surrogate.hpp"
 #define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
+#include "problems/gcp.hpp"
+#include "problems/pfsp.hpp"
 #include "problems/ranking.hpp"
 #include "problems/tsp.hpp"
 #include <algorithm>
@@ -23,7 +25,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr double PI = 3.14159265358979323846;
 
-double peak_rss_mb() {
+double peak_rss_mib() {
     struct rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
 #ifdef __APPLE__
@@ -34,7 +36,7 @@ double peak_rss_mb() {
 }
 
 // =========================================================================
-// 1. TSP Sparse Scaling & Adversarial Qualification (R2-PERF-04)
+// 1. TSP Sparse Scaling & Adversarial Qualification (H02, H03)
 // =========================================================================
 std::vector<problems::Point> make_tsp_dist(const std::string& dist, int n, std::uint64_t seed) {
     ga::Random rng(seed);
@@ -91,34 +93,42 @@ int cmd_tsp(int argc, char** argv) {
     gcfg.crowding = true;
     gcfg.renewal = true;
     gcfg.stagnation = 450;
+    auto te0 = Clock::now();
     ga::Engine<const problems::Tsp> eng(tsp, 701, gcfg);
+    auto te1 = Clock::now();
+    const double engine_init_ms = std::chrono::duration<double, std::milli>(te1 - te0).count();
+
     const auto a0 = ga::alloc::current();
     auto t4 = Clock::now();
     ga::Budget b(t4, secs);
     eng.run(b);
     auto t5 = Clock::now();
     const auto loop_allocs = ga::alloc::current() - a0;
-    const double run_s = std::chrono::duration<double>(t5 - t4).count();
-    const double overshoot_ms = std::max(0.0, (run_s - secs) * 1000.0);
+    const double search_ms = std::chrono::duration<double, std::milli>(t5 - t4).count();
+    const double overshoot_ms = std::max(0.0, search_ms - secs * 1000.0);
+    const double total_e2e_ms = build_ms + engine_init_ms + search_ms;
 
-    std::cout << std::setprecision(10)
+    std::cout << std::setprecision(12)
               << "{\"distribution\":\"" << dist << "\""
               << ",\"n\":" << n
               << ",\"sparse\":" << (tsp.is_sparse() ? "true" : "false")
               << ",\"seconds\":" << secs
               << ",\"build_ms\":" << build_ms
               << ",\"first_tour_ms\":" << first_tour_ms
+              << ",\"engine_init_ms\":" << engine_init_ms
+              << ",\"search_ms\":" << search_ms
+              << ",\"total_e2e_ms\":" << total_e2e_ms
               << ",\"init_length\":" << init_len
               << ",\"best_length\":" << eng.best_score()
               << ",\"children\":" << eng.stats.children
               << ",\"overshoot_ms\":" << overshoot_ms
-              << ",\"rss_mb\":" << peak_rss_mb()
+              << ",\"rss_mib\":" << peak_rss_mib()
               << ",\"loop_allocations\":" << loop_allocs << "}\n";
     return 0;
 }
 
 // =========================================================================
-// 2. Surrogate Refit Ablation & 10us-100ms Rentability Curves (R2-PERF-01/02)
+// 2. Surrogate Refit Ablation, Trace-Estimated & Direct-Timed Rentability (A04, B04)
 // =========================================================================
 struct Hartmann6D {
     std::size_t size() const noexcept { return 6; }
@@ -228,6 +238,7 @@ struct TraceProb {
 
     explicit TraceProb(Prob& p, std::size_t reserve_n) : inner(p), t0(Clock::now()),
         best_hist(reserve_n, 0.0), overhead_hist(reserve_n, 0.0) {}
+    void reset_clock() noexcept { t0 = Clock::now(); }
     std::size_t size() const noexcept { return inner.size(); }
     double lower(std::size_t d) const noexcept { return inner.lower(d); }
     double upper(std::size_t d) const noexcept { return inner.upper(d); }
@@ -247,51 +258,123 @@ struct TraceProb {
     }
 };
 
+// Direct calibrated wall-clock delay wrapper: pads each real evaluation to at least target_ns nanoseconds.
 template<class Prob>
-void emit_surrogate_bench_json(const char* name, Prob& prob, bool first_bench) {
+struct TimedDelayProb {
+    Prob& inner;
+    std::chrono::nanoseconds target_dur;
+    Clock::time_point run_start{};
+    double deadline_s = 0.0;
+    double obj_sec = 0.0;
+    std::uint64_t evals_total = 0;
+    std::uint64_t evals_before_deadline = 0;
+    double best_before_deadline = std::numeric_limits<double>::infinity();
+    bool has_incumbent_before_deadline = false;
+
+    TimedDelayProb(Prob& p, double target_s)
+        : inner(p), target_dur(static_cast<std::int64_t>(std::llround(target_s * 1e9))) {}
+    void start_run(Clock::time_point t0, double T) noexcept {
+        run_start = t0;
+        deadline_s = T;
+    }
+    std::size_t size() const noexcept { return inner.size(); }
+    double lower(std::size_t d) const noexcept { return inner.lower(d); }
+    double upper(std::size_t d) const noexcept { return inner.upper(d); }
+    double evaluate(ga::View<const double> x) noexcept {
+        const auto a = Clock::now();
+        const double sc = inner.evaluate(x);
+        while (Clock::now() - a < target_dur) { /* calibrated busy-wait */ }
+        const auto b = Clock::now();
+        obj_sec += std::chrono::duration<double>(b - a).count();
+        ++evals_total;
+        const double elapsed = std::chrono::duration<double>(b - run_start).count();
+        if (elapsed <= deadline_s) {
+            ++evals_before_deadline;
+            if (!has_incumbent_before_deadline || sc < best_before_deadline) {
+                best_before_deadline = sc;
+                has_incumbent_before_deadline = true;
+            }
+        }
+        return sc;
+    }
+};
+
+template<class Prob>
+void emit_surrogate_bench_json(const char* name, Prob& prob, bool first_bench, bool include_10us_direct) {
     if (!first_bench) std::cout << ",";
     std::cout << "\"" << name << "\":{\"refit_ablation\":[";
     struct Policy { const char* engine; const char* tag; std::size_t k; bool on_imp; };
     const Policy policies[] = {
         {"sa-lshade", "K=1", 1, false},
+        {"sa-lshade", "K=2", 2, false},
         {"sa-lshade", "K=2+imp", 2, true},
+        {"sa-lshade", "K=4", 4, false},
         {"sa-lshade", "K=4+imp", 4, true},
+        {"sa-lshade", "K=8", 8, false},
         {"sa-lshade", "K=8+imp", 8, true},
+        {"sa-lshade", "per-gen", 0, false},
         {"sa-lshade", "per-gen+imp", 0, true},
         {"bo", "K=1", 1, false},
+        {"bo", "K=4", 4, false},
         {"bo", "K=4+imp", 4, true},
     };
     bool first_p = true;
+    double native_eval_us_sum = 0.0;
+    int native_eval_samples = 0;
     for (auto const& pol : policies) {
-        double sc_sum = 0.0, ovh_sum = 0.0, fits_sum = 0.0;
+        double sc_sum = 0.0, ovh_sum = 0.0, fits_sum = 0.0, att_sum = 0.0, fail_sum = 0.0, age_sum = 0.0;
         std::uint64_t alloc_sum = 0;
+        struct AbRun {
+            std::uint64_t seed;
+            double score, ovh_ms, mean_age;
+            std::uint64_t fits, attempts, failures, queries, allocs;
+        };
+        std::vector<AbRun> runs;
         for (std::uint64_t sd = 601; sd <= 605; ++sd) {
             TraceProb<Prob> tp(prob, 150);
             ga::Budget b(150);
+            AbRun r{sd, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0};
             if (std::string(pol.engine) == "sa-lshade") {
                 ga::surrogate::SurrogateLShadeConfig cfg;
                 cfg.base.init_pop = std::max<std::size_t>(12, 2 * prob.size());
+                cfg.base.lpsr_evaluations = 150;
                 cfg.pre_candidates = 5;
                 cfg.refit_interval = pol.k;
                 cfg.refit_on_improvement = pol.on_imp;
                 ga::surrogate::SurrogateLShade<TraceProb<Prob>> opt(tp, sd, cfg);
+                tp.reset_clock();
                 const auto a0 = ga::alloc::current();
                 opt.run(b);
-                alloc_sum += ga::alloc::current() - a0;
-                sc_sum += opt.best_score();
-                fits_sum += double(opt.gp_fits);
+                r.allocs = ga::alloc::current() - a0;
+                r.score = opt.best_score();
+                r.fits = opt.gp_fits;
+                r.attempts = opt.gp_fit_attempts;
+                r.failures = opt.gp_fit_failures();
+                r.queries = opt.surrogate_queries;
+                r.mean_age = opt.gp_screen_steps ? double(opt.gp_snapshot_age_sum) / double(opt.gp_screen_steps) : 0.0;
             } else {
                 ga::surrogate::BayesOptConfig cfg;
                 cfg.refit_interval = pol.k;
                 cfg.refit_on_improvement = pol.on_imp;
                 ga::surrogate::BayesOpt<TraceProb<Prob>> opt(tp, sd, cfg);
+                tp.reset_clock();
                 const auto a0 = ga::alloc::current();
                 opt.run(b);
-                alloc_sum += ga::alloc::current() - a0;
-                sc_sum += opt.best_score();
-                fits_sum += double(opt.gp_fits);
+                r.allocs = ga::alloc::current() - a0;
+                r.score = opt.best_score();
+                r.fits = opt.gp_fits;
+                r.attempts = opt.gp_fit_attempts;
+                r.failures = opt.gp_fit_failures();
+                r.queries = opt.surrogate_queries;
+                r.mean_age = opt.gp_screen_steps ? double(opt.gp_snapshot_age_sum) / double(opt.gp_screen_steps) : 0.0;
             }
-            ovh_sum += tp.overhead_hist[149] * 1000.0;
+            r.ovh_ms = tp.overhead_hist[149] * 1000.0;
+            native_eval_us_sum += (tp.real_eval_sec / 150.0) * 1e6;
+            ++native_eval_samples;
+            sc_sum += r.score; ovh_sum += r.ovh_ms; fits_sum += double(r.fits);
+            att_sum += double(r.attempts); fail_sum += double(r.failures); age_sum += r.mean_age;
+            alloc_sum += r.allocs;
+            runs.push_back(r);
         }
         if (!first_p) std::cout << ",";
         first_p = false;
@@ -299,9 +382,23 @@ void emit_surrogate_bench_json(const char* name, Prob& prob, bool first_bench) {
                   << ",\"mean_score\":" << (sc_sum / 5.0)
                   << ",\"mean_overhead_ms\":" << (ovh_sum / 5.0)
                   << ",\"mean_gp_fits\":" << (fits_sum / 5.0)
-                  << ",\"loop_allocations\":" << alloc_sum << "}";
+                  << ",\"mean_gp_fit_attempts\":" << (att_sum / 5.0)
+                  << ",\"mean_gp_fit_failures\":" << (fail_sum / 5.0)
+                  << ",\"mean_snapshot_age\":" << (age_sum / 5.0)
+                  << ",\"loop_allocations\":" << alloc_sum << ",\"runs\":[";
+        for (std::size_t ri = 0; ri < runs.size(); ++ri) {
+            if (ri) std::cout << ",";
+            auto const& r = runs[ri];
+            std::cout << "{\"seed\":" << r.seed << ",\"score\":" << r.score
+                      << ",\"overhead_ms\":" << r.ovh_ms << ",\"gp_fits\":" << r.fits
+                      << ",\"gp_fit_attempts\":" << r.attempts << ",\"gp_fit_failures\":" << r.failures
+                      << ",\"surrogate_queries\":" << r.queries << ",\"mean_snapshot_age\":" << r.mean_age
+                      << ",\"loop_allocations\":" << r.allocs << "}";
+        }
+        std::cout << "]}";
     }
-    std::cout << "],\"rentability\":[";
+    const double native_eval_us = native_eval_samples ? (native_eval_us_sum / double(native_eval_samples)) : 0.0;
+    std::cout << "],\"native_eval_us\":" << native_eval_us << ",\"rentability_trace_estimated\":[";
 
     const double costs_s[5] = {1e-5, 1e-4, 1e-3, 1e-2, 1e-1};
     const char* cost_lbl[5] = {"10us", "100us", "1ms", "10ms", "100ms"};
@@ -315,20 +412,21 @@ void emit_surrogate_bench_json(const char* name, Prob& prob, bool first_bench) {
             TraceProb<Prob> tp(prob, max_e);
             ga::Budget b(max_e);
             if (s == 0) {
-                ga::real::LShadeConfig c; c.init_pop = std::max<std::size_t>(14, 3 * prob.size());
-                ga::real::LShade<TraceProb<Prob>> opt(tp, sd, c); opt.run(b);
+                ga::real::LShadeConfig c; c.init_pop = std::max<std::size_t>(14, 3 * prob.size()); c.lpsr_evaluations = 150;
+                ga::real::LShade<TraceProb<Prob>> opt(tp, sd, c); tp.reset_clock(); opt.run(b);
             } else if (s == 1) {
-                ga::real::SepCmaEs<TraceProb<Prob>> opt(tp, sd); opt.run(b);
+                ga::real::SepCmaEs<TraceProb<Prob>> opt(tp, sd); tp.reset_clock(); opt.run(b);
             } else if (s == 2) {
-                ga::surrogate::BayesOpt<TraceProb<Prob>> opt(tp, sd); opt.run(b);
+                ga::surrogate::BayesOpt<TraceProb<Prob>> opt(tp, sd); tp.reset_clock(); opt.run(b);
             } else if (s == 3) {
                 ga::surrogate::SurrogateLShadeConfig c;
                 c.base.init_pop = std::max<std::size_t>(12, 2 * prob.size());
-                c.pre_candidates = 5; // default refit_interval = 4, refit_on_improvement = true
-                ga::surrogate::SurrogateLShade<TraceProb<Prob>> opt(tp, sd, c); opt.run(b);
+                c.base.lpsr_evaluations = 150;
+                c.pre_candidates = 5;
+                ga::surrogate::SurrogateLShade<TraceProb<Prob>> opt(tp, sd, c); tp.reset_clock(); opt.run(b);
             } else {
                 ga::surrogate::SurrogateSepCmaConfig c; c.oversample_factor = 4;
-                ga::surrogate::SurrogateSepCmaEs<TraceProb<Prob>> opt(tp, sd, c); opt.run(b);
+                ga::surrogate::SurrogateSepCmaEs<TraceProb<Prob>> opt(tp, sd, c); tp.reset_clock(); opt.run(b);
             }
             traces[s][si] = {std::move(tp.best_hist), std::move(tp.overhead_hist)};
         }
@@ -338,49 +436,253 @@ void emit_surrogate_bench_json(const char* name, Prob& prob, bool first_bench) {
         const double c = costs_s[ci];
         const double T = 150.0 * c;
         double mean_sc[5] = {}, mean_ev[5] = {};
+        int no_inc[5] = {};
+        std::vector<double> seed_sc[5];
+        std::vector<std::size_t> seed_ev[5];
         for (int s = 0; s < 5; ++s) {
             for (int si = 0; si < 5; ++si) {
                 const auto& tr = traces[s][si];
-                std::size_t k = 0;
-                while (k + 1 < tr.best.size() && tr.ovh[k + 1] + double(k + 2) * c <= T) ++k;
-                mean_sc[s] += tr.best[k];
-                mean_ev[s] += double(k + 1);
+                // A04 fix: explicitly check admissibility of evaluation 0 (ovh[0] + c <= T) instead of assuming k=0 always fits!
+                std::size_t completed = 0;
+                for (std::size_t idx = 0; idx < tr.best.size(); ++idx) {
+                    if (tr.ovh[idx] + double(idx + 1) * c <= T) completed = idx + 1;
+                    else break;
+                }
+                seed_ev[s].push_back(completed);
+                if (completed == 0) {
+                    ++no_inc[s];
+                    seed_sc[s].push_back(std::numeric_limits<double>::quiet_NaN());
+                } else {
+                    const double scv = tr.best[completed - 1];
+                    seed_sc[s].push_back(scv);
+                    mean_sc[s] += scv;
+                }
+                mean_ev[s] += double(completed);
             }
-            mean_sc[s] /= 5.0;
             mean_ev[s] /= 5.0;
+            mean_sc[s] = (no_inc[s] == 0) ? (mean_sc[s] / 5.0) : std::numeric_limits<double>::infinity();
         }
-        int win = 0;
-        for (int s = 1; s < 5; ++s) if (mean_sc[s] < mean_sc[win]) win = s;
+        int win = -1;
+        for (int s = 0; s < 5; ++s) {
+            if (no_inc[s] == 0 && (win < 0 || mean_sc[s] < mean_sc[win])) win = s;
+        }
         if (ci) std::cout << ",";
-        std::cout << "{\"eval_cost\":\"" << cost_lbl[ci] << "\",\"budget_ms\":" << (T * 1000.0)
-                  << ",\"winner\":\"" << solvers[win] << "\",\"scores\":{";
+        std::cout << "{\"eval_cost\":\"" << cost_lbl[ci] << "\",\"eval_cost_us\":" << (c * 1e6)
+                  << ",\"budget_ms\":" << (T * 1000.0)
+                  << ",\"physically_below_native_cost\":" << ((c * 1e6 < native_eval_us) ? "true" : "false")
+                  << ",\"winner\":\"" << (win >= 0 ? solvers[win] : "none") << "\",\"scores\":{";
         for (int s = 0; s < 5; ++s) {
             if (s) std::cout << ",";
-            std::cout << "\"" << solvers[s] << "\":" << mean_sc[s];
+            std::cout << "\"" << solvers[s] << "\":";
+            if (no_inc[s] > 0) std::cout << "null";
+            else std::cout << mean_sc[s];
         }
         std::cout << "},\"evals\":{";
         for (int s = 0; s < 5; ++s) {
             if (s) std::cout << ",";
             std::cout << "\"" << solvers[s] << "\":" << mean_ev[s];
         }
+        std::cout << "},\"no_incumbent_seeds\":{";
+        for (int s = 0; s < 5; ++s) {
+            if (s) std::cout << ",";
+            std::cout << "\"" << solvers[s] << "\":" << no_inc[s];
+        }
+        std::cout << "},\"seed_scores\":{";
+        for (int s = 0; s < 5; ++s) {
+            if (s) std::cout << ",";
+            std::cout << "\"" << solvers[s] << "\":[";
+            for (int si = 0; si < 5; ++si) {
+                if (si) std::cout << ",";
+                if (!std::isfinite(seed_sc[s][std::size_t(si)])) std::cout << "null";
+                else std::cout << seed_sc[s][std::size_t(si)];
+            }
+            std::cout << "]";
+        }
         std::cout << "}}";
+    }
+
+    // Direct wall-clock validation with calibrated busy-wait objective cost & real timed ga::Budget (A04)!
+    std::cout << "],\"rentability_direct_timed\":[";
+    const double d_costs_s[4] = {1e-5, 1e-4, 1e-3, 5e-3};
+    const char* d_cost_lbl[4] = {"10us", "100us", "1ms", "5ms"};
+    bool first_dc = true;
+    for (int ci = 0; ci < 4; ++ci) {
+        if (ci == 0 && !include_10us_direct) continue;
+        const double c = d_costs_s[ci];
+        const double T = 150.0 * c;
+        struct DirRun {
+            int s;
+            std::uint64_t seed;
+            bool has_inc;
+            double score, score_final, wall_ms, obj_ms, ovh_ms, overshoot_ms;
+            std::uint64_t evals_deadline, evals_total, gp_fits, queries, allocs;
+        };
+        std::vector<DirRun> druns;
+        double mean_sc[5] = {}, mean_ev[5] = {}, mean_ovsh[5] = {}, mean_obj[5] = {}, mean_ovh[5] = {};
+        int no_inc[5] = {};
+        for (int s = 0; s < 5; ++s) {
+            for (std::uint64_t sd = 601; sd <= 603; ++sd) {
+                TimedDelayProb<Prob> dp(prob, c);
+                DirRun dr{s, sd, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0};
+                if (s == 0) {
+                    ga::real::LShadeConfig cfg; cfg.init_pop = std::max<std::size_t>(14, 3 * prob.size()); cfg.lpsr_evaluations = 150;
+                    ga::real::LShade<TimedDelayProb<Prob>> opt(dp, sd, cfg);
+                    const auto a0 = ga::alloc::current();
+                    const auto t0 = Clock::now();
+                    dp.start_run(t0, T);
+                    ga::Budget b(t0, T);
+                    opt.run(b);
+                    const auto t1 = Clock::now();
+                    dr.allocs = ga::alloc::current() - a0;
+                    dr.wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    dr.score_final = opt.best_score();
+                } else if (s == 1) {
+                    ga::real::SepCmaEs<TimedDelayProb<Prob>> opt(dp, sd);
+                    const auto a0 = ga::alloc::current();
+                    const auto t0 = Clock::now();
+                    dp.start_run(t0, T);
+                    ga::Budget b(t0, T);
+                    opt.run(b);
+                    const auto t1 = Clock::now();
+                    dr.allocs = ga::alloc::current() - a0;
+                    dr.wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    dr.score_final = opt.best_score();
+                } else if (s == 2) {
+                    ga::surrogate::BayesOpt<TimedDelayProb<Prob>> opt(dp, sd);
+                    const auto a0 = ga::alloc::current();
+                    const auto t0 = Clock::now();
+                    dp.start_run(t0, T);
+                    ga::Budget b(t0, T);
+                    opt.run(b);
+                    const auto t1 = Clock::now();
+                    dr.allocs = ga::alloc::current() - a0;
+                    dr.wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    dr.score_final = opt.best_score();
+                    dr.gp_fits = opt.gp_fits;
+                    dr.queries = opt.surrogate_queries;
+                } else if (s == 3) {
+                    ga::surrogate::SurrogateLShadeConfig cfg;
+                    cfg.base.init_pop = std::max<std::size_t>(12, 2 * prob.size());
+                    cfg.base.lpsr_evaluations = 150;
+                    cfg.pre_candidates = 5;
+                    ga::surrogate::SurrogateLShade<TimedDelayProb<Prob>> opt(dp, sd, cfg);
+                    const auto a0 = ga::alloc::current();
+                    const auto t0 = Clock::now();
+                    dp.start_run(t0, T);
+                    ga::Budget b(t0, T);
+                    opt.run(b);
+                    const auto t1 = Clock::now();
+                    dr.allocs = ga::alloc::current() - a0;
+                    dr.wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    dr.score_final = opt.best_score();
+                    dr.gp_fits = opt.gp_fits;
+                    dr.queries = opt.surrogate_queries;
+                } else {
+                    ga::surrogate::SurrogateSepCmaConfig cfg; cfg.oversample_factor = 4;
+                    ga::surrogate::SurrogateSepCmaEs<TimedDelayProb<Prob>> opt(dp, sd, cfg);
+                    const auto a0 = ga::alloc::current();
+                    const auto t0 = Clock::now();
+                    dp.start_run(t0, T);
+                    ga::Budget b(t0, T);
+                    opt.run(b);
+                    const auto t1 = Clock::now();
+                    dr.allocs = ga::alloc::current() - a0;
+                    dr.wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    dr.score_final = opt.best_score();
+                    dr.gp_fits = opt.gp_fits;
+                    dr.queries = opt.surrogate_queries;
+                }
+                dr.has_inc = dp.has_incumbent_before_deadline;
+                dr.score = dr.has_inc ? dp.best_before_deadline : std::numeric_limits<double>::quiet_NaN();
+                dr.evals_deadline = dp.evals_before_deadline;
+                dr.evals_total = dp.evals_total;
+                dr.obj_ms = dp.obj_sec * 1000.0;
+                dr.ovh_ms = std::max(0.0, dr.wall_ms - dr.obj_ms);
+                dr.overshoot_ms = std::max(0.0, dr.wall_ms - T * 1000.0);
+                if (!dr.has_inc) ++no_inc[s];
+                else mean_sc[s] += dr.score;
+                mean_ev[s] += double(dr.evals_deadline);
+                mean_ovsh[s] += dr.overshoot_ms;
+                mean_obj[s] += dr.obj_ms;
+                mean_ovh[s] += dr.ovh_ms;
+                druns.push_back(dr);
+            }
+            mean_ev[s] /= 3.0; mean_ovsh[s] /= 3.0; mean_obj[s] /= 3.0; mean_ovh[s] /= 3.0;
+            mean_sc[s] = (no_inc[s] == 0) ? (mean_sc[s] / 3.0) : std::numeric_limits<double>::infinity();
+        }
+        int win = -1;
+        for (int s = 0; s < 5; ++s) {
+            if (no_inc[s] == 0 && (win < 0 || mean_sc[s] < mean_sc[win])) win = s;
+        }
+        if (!first_dc) std::cout << ",";
+        first_dc = false;
+        std::cout << "{\"eval_cost\":\"" << d_cost_lbl[ci] << "\",\"eval_cost_us\":" << (c * 1e6)
+                  << ",\"budget_ms\":" << (T * 1000.0)
+                  << ",\"seeds\":3,\"engine_construction_excluded\":true"
+                  << ",\"winner\":\"" << (win >= 0 ? solvers[win] : "none") << "\",\"scores\":{";
+        for (int s = 0; s < 5; ++s) {
+            if (s) std::cout << ",";
+            std::cout << "\"" << solvers[s] << "\":";
+            if (no_inc[s] > 0) std::cout << "null";
+            else std::cout << mean_sc[s];
+        }
+        std::cout << "},\"evals_before_deadline\":{";
+        for (int s = 0; s < 5; ++s) {
+            if (s) std::cout << ",";
+            std::cout << "\"" << solvers[s] << "\":" << mean_ev[s];
+        }
+        std::cout << "},\"mean_overshoot_ms\":{";
+        for (int s = 0; s < 5; ++s) {
+            if (s) std::cout << ",";
+            std::cout << "\"" << solvers[s] << "\":" << mean_ovsh[s];
+        }
+        std::cout << "},\"mean_obj_ms\":{";
+        for (int s = 0; s < 5; ++s) {
+            if (s) std::cout << ",";
+            std::cout << "\"" << solvers[s] << "\":" << mean_obj[s];
+        }
+        std::cout << "},\"mean_overhead_ms\":{";
+        for (int s = 0; s < 5; ++s) {
+            if (s) std::cout << ",";
+            std::cout << "\"" << solvers[s] << "\":" << mean_ovh[s];
+        }
+        std::cout << "},\"runs\":[";
+        for (std::size_t ri = 0; ri < druns.size(); ++ri) {
+            if (ri) std::cout << ",";
+            auto const& r = druns[ri];
+            std::cout << "{\"solver\":\"" << solvers[r.s] << "\",\"seed\":" << r.seed
+                      << ",\"has_incumbent\":" << (r.has_inc ? "true" : "false")
+                      << ",\"score\":";
+            if (!r.has_inc) std::cout << "null"; else std::cout << r.score;
+            std::cout << ",\"score_final\":" << r.score_final
+                      << ",\"evals_before_deadline\":" << r.evals_deadline
+                      << ",\"evals_total\":" << r.evals_total
+                      << ",\"wall_ms\":" << r.wall_ms
+                      << ",\"obj_ms\":" << r.obj_ms
+                      << ",\"overhead_ms\":" << r.ovh_ms
+                      << ",\"overshoot_ms\":" << r.overshoot_ms
+                      << ",\"gp_fits\":" << r.gp_fits
+                      << ",\"surrogate_queries\":" << r.queries
+                      << ",\"loop_allocations\":" << r.allocs << "}";
+        }
+        std::cout << "]}";
     }
     std::cout << "]}";
 }
 
 int cmd_surrogate() {
     Hartmann6D h6; Oscillator8D o8; Ackley10D a10; Rosenbrock10D r10;
-    std::cout << std::setprecision(10) << "{";
-    emit_surrogate_bench_json("hartmann6", h6, true);
-    emit_surrogate_bench_json("oscillator8", o8, false);
-    emit_surrogate_bench_json("ackley10", a10, false);
-    emit_surrogate_bench_json("rosenbrock10", r10, false);
+    std::cout << std::setprecision(12) << "{";
+    emit_surrogate_bench_json("hartmann6", h6, true, true);
+    emit_surrogate_bench_json("oscillator8", o8, false, false);
+    emit_surrogate_bench_json("ackley10", a10, false, true);
+    emit_surrogate_bench_json("rosenbrock10", r10, false, true);
     std::cout << "}\n";
     return 0;
 }
 
 // =========================================================================
-// 3. MOEA/D & MAP-Elites Algorithmic Quality Qualification (R2-EXP-01)
+// 3. MOEA/D & MAP-Elites Algorithmic Quality Qualification (F01, F02, F04)
 // =========================================================================
 double hypervolume_2d(std::vector<std::array<double, 2>> pts, double ref0, double ref1) {
     std::vector<std::array<double, 2>> filt;
@@ -471,17 +773,16 @@ struct ContinuousMoProblem {
     }
 };
 
-std::vector<std::array<double, 2>> true_pareto_front(MoBench kind) {
+std::vector<std::array<double, 2>> true_pareto_front(MoBench kind, int M = 1000) {
     std::vector<std::array<double, 2>> pts;
-    const int M = 1000;
     if (kind == MoBench::zdt1) {
         for (int i = 0; i < M; ++i) { double t = double(i) / (M - 1); pts.push_back({t, 1.0 - std::sqrt(t)}); }
     } else if (kind == MoBench::zdt2) {
         for (int i = 0; i < M; ++i) { double t = double(i) / (M - 1); pts.push_back({t, 1.0 - t * t}); }
     } else if (kind == MoBench::zdt3) {
         std::vector<std::array<double, 2>> raw;
-        for (int i = 0; i < 4000; ++i) {
-            double t = double(i) / 3999.0;
+        for (int i = 0; i < M; ++i) {
+            double t = double(i) / double(M - 1);
             raw.push_back({t, 1.0 - std::sqrt(t) - t * std::sin(10.0 * PI * t)});
         }
         double min_y = 1e9;
@@ -493,6 +794,29 @@ std::vector<std::array<double, 2>> true_pareto_front(MoBench kind) {
         }
     }
     return pts;
+}
+
+// Exact analytical continuous Pareto HV at ref=(1.1, 1.1) for ZDT1/ZDT2/DTLZ2; high-res discretization with error bound for ZDT3 (F01).
+void reference_hv_info(MoBench kind, double& ref_hv, const char*& hv_kind, double& disc_err) {
+    if (kind == MoBench::zdt1) {
+        ref_hv = 1.1 * 1.1 - (1.0 / 3.0);
+        hv_kind = "analytical";
+        disc_err = 0.0;
+    } else if (kind == MoBench::zdt2) {
+        ref_hv = 1.1 * 1.1 - (2.0 / 3.0);
+        hv_kind = "analytical";
+        disc_err = 0.0;
+    } else if (kind == MoBench::dtlz2) {
+        ref_hv = 1.1 * 1.1 - (PI / 4.0);
+        hv_kind = "analytical";
+        disc_err = 0.0;
+    } else {
+        const double hv_4k = hypervolume_2d(true_pareto_front(MoBench::zdt3, 4000), 1.1, 1.1);
+        const double hv_40k = hypervolume_2d(true_pareto_front(MoBench::zdt3, 40000), 1.1, 1.1);
+        ref_hv = hv_40k;
+        hv_kind = "discretized_40000";
+        disc_err = std::abs(hv_40k - hv_4k);
+    }
 }
 
 struct PlanarArmQd {
@@ -552,25 +876,58 @@ struct DiscreteExhaustiveQd {
     }
 };
 
+template<class Prob, class Archive>
+void verify_map_elites_archive(Prob const& prob, Archive const& me, std::size_t bins_per_dim) {
+    const std::size_t total = me.capacity();
+    std::size_t recomputed_filled = 0;
+    double recomputed_qd = 0.0;
+    double d_chk[2] = {0.0, 0.0};
+    for (std::size_t c = 0; c < total; ++c) {
+        if (!me.cell_occupied(c)) continue;
+        ++recomputed_filled;
+        const double f_chk = prob.evaluate(me.cell_genome(c), {d_chk, 2});
+        const std::size_t b0 = std::min(bins_per_dim - 1, static_cast<std::size_t>(std::floor(ga::real::clamp_box(d_chk[0], 0.0, 1.0) * double(bins_per_dim))));
+        const std::size_t b1 = std::min(bins_per_dim - 1, static_cast<std::size_t>(std::floor(ga::real::clamp_box(d_chk[1], 0.0, 1.0) * double(bins_per_dim))));
+        const std::size_t idx = b0 * bins_per_dim + b1;
+        if (idx != c) throw std::runtime_error("MAP-Elites archive verification failed: cell index mismatch");
+        if (std::abs(f_chk - me.cell_fitness(c)) > 1e-12) throw std::runtime_error("MAP-Elites archive verification failed: fitness mismatch");
+        recomputed_qd += std::max(0.0, f_chk);
+    }
+    if (recomputed_filled != me.filled_cells())
+        throw std::runtime_error("MAP-Elites archive verification failed: filled cell count mismatch");
+    if (std::abs(recomputed_qd - me.qd_score(0.0)) > 1e-10)
+        throw std::runtime_error("MAP-Elites archive verification failed: QD-score mismatch");
+}
+
 int cmd_moqd() {
-    std::cout << std::setprecision(10) << "{\"moead\":[";
+    std::cout << std::setprecision(12)
+              << "{\"moead_dim\":10,\"moead_eval_note\":\"MOEA/D HV is evaluated on the final population (60); Random retains all evaluated points.\",\"moead\":[";
     const MoBench benches[4] = {MoBench::zdt1, MoBench::zdt2, MoBench::zdt3, MoBench::dtlz2};
     const char* bnames[4] = {"ZDT1", "ZDT2", "ZDT3", "DTLZ2"};
     bool first = true;
     for (int bi = 0; bi < 4; ++bi) {
-        const auto ref_f = true_pareto_front(benches[bi]);
-        const double true_hv = hypervolume_2d(ref_f, 1.1, 1.1);
+        const auto ref_f = true_pareto_front(benches[bi], benches[bi] == MoBench::zdt3 ? 4000 : 1000);
+        double true_hv = 0.0, disc_err = 0.0;
+        const char* hv_kind = "";
+        reference_hv_info(benches[bi], true_hv, hv_kind, disc_err);
         ContinuousMoProblem prob(benches[bi], 10);
         for (std::uint64_t evals : {2000ULL, 6000ULL}) {
             double m_hv = 0, r_hv = 0, m_igd = 0, r_igd = 0, m_f1 = 0, m_f2 = 0;
             std::uint64_t allocs = 0;
+            struct MoRun {
+                std::uint64_t seed, actual_evals, allocs;
+                double m_hv, r_hv, m_igd, r_igd, f1, f2;
+            };
+            std::vector<MoRun> runs;
             for (std::uint64_t sd = 101; sd <= 105; ++sd) {
                 ga::MoeadConfig cfg; cfg.subproblems = 60; cfg.neighborhood = 12; cfg.neighbor_mating_prob = 0.9; cfg.max_replacements = 2;
                 ga::MoeaD<ContinuousMoProblem> eng(prob, sd, cfg);
                 ga::Budget b(evals);
                 const auto a0 = ga::alloc::current();
                 eng.run(b);
-                allocs += ga::alloc::current() - a0;
+                const auto al = ga::alloc::current() - a0;
+                allocs += al;
+                if (eng.evaluations != evals) throw std::runtime_error("MOEA/D evaluation count mismatch");
                 std::vector<std::array<double, 2>> front;
                 double min0 = 1e9, min1 = 1e9;
                 for (std::size_t i = 0; i < eng.population_size(); ++i) {
@@ -578,9 +935,8 @@ int cmd_moqd() {
                     front.push_back({ov[0], ov[1]});
                     min0 = std::min(min0, ov[0]); min1 = std::min(min1, ov[1]);
                 }
-                m_hv += hypervolume_2d(front, 1.1, 1.1);
-                m_igd += igd_plus_2d(ref_f, front);
-                m_f1 += min0; m_f2 += min1;
+                const double hv = hypervolume_2d(front, 1.1, 1.1);
+                const double igd = igd_plus_2d(ref_f, front);
 
                 ga::Random rrng(sd + 10000);
                 std::vector<double> rx(10), ro(2);
@@ -590,34 +946,67 @@ int cmd_moqd() {
                     prob.evaluate_multi({rx.data(), 10}, {ro.data(), 2});
                     rpts.push_back({ro[0], ro[1]});
                 }
-                r_hv += hypervolume_2d(rpts, 1.1, 1.1);
-                r_igd += igd_plus_2d(ref_f, rpts);
+                const double rhv = hypervolume_2d(rpts, 1.1, 1.1);
+                const double rigd = igd_plus_2d(ref_f, rpts);
+                m_hv += hv; r_hv += rhv; m_igd += igd; r_igd += rigd; m_f1 += min0; m_f2 += min1;
+                runs.push_back({sd, eng.evaluations, al, hv, rhv, igd, rigd, min0, min1});
             }
             if (!first) std::cout << ",";
             first = false;
-            std::cout << "{\"benchmark\":\"" << bnames[bi] << "\",\"evals\":" << evals
+            std::cout << "{\"benchmark\":\"" << bnames[bi] << "\",\"dim\":10,\"evals\":" << evals
                       << ",\"moead_hv\":" << (m_hv / 5.0) << ",\"rand_hv\":" << (r_hv / 5.0)
-                      << ",\"true_hv\":" << true_hv
+                      << ",\"true_hv\":" << true_hv << ",\"true_hv_kind\":\"" << hv_kind << "\""
+                      << ",\"true_hv_disc_err\":" << disc_err
                       << ",\"moead_igd_plus\":" << (m_igd / 5.0) << ",\"rand_igd_plus\":" << (r_igd / 5.0)
                       << ",\"ext_f1\":" << (m_f1 / 5.0) << ",\"ext_f2\":" << (m_f2 / 5.0)
-                      << ",\"loop_allocations\":" << allocs << "}";
+                      << ",\"loop_allocations\":" << allocs << ",\"runs\":[";
+            for (std::size_t ri = 0; ri < runs.size(); ++ri) {
+                if (ri) std::cout << ",";
+                auto const& r = runs[ri];
+                std::cout << "{\"seed\":" << r.seed << ",\"actual_evals\":" << r.actual_evals
+                          << ",\"moead_hv\":" << r.m_hv << ",\"rand_hv\":" << r.r_hv
+                          << ",\"moead_igd_plus\":" << r.m_igd << ",\"rand_igd_plus\":" << r.r_igd
+                          << ",\"ext_f1\":" << r.f1 << ",\"ext_f2\":" << r.f2
+                          << ",\"loop_allocations\":" << r.allocs << "}";
+            }
+            std::cout << "]}";
         }
     }
     std::cout << "],\"map_elites\":[";
     bool first_m = true;
     {
         DiscreteExhaustiveQd prob;
+        // Exhaustive enumeration of all 8*8*16 = 1,024 genotypes to prove exact opt_qd empirically (F04)!
+        std::vector<double> exh_best(64, -1e9);
+        std::vector<bool> exh_occ(64, false);
+        int g0[3]; double d0[2];
+        for (int a = 0; a < 8; ++a) for (int b = 0; b < 8; ++b) for (int c = 0; c < 16; ++c) {
+            g0[0] = a; g0[1] = b; g0[2] = c;
+            const double f = prob.evaluate({g0, 3}, {d0, 2});
+            const std::size_t ci = std::size_t(a) * 8 + std::size_t(b);
+            if (!exh_occ[ci] || f > exh_best[ci]) { exh_occ[ci] = true; exh_best[ci] = f; }
+        }
+        double exh_opt_qd = 0.0;
+        std::size_t exh_opt_filled = 0;
+        for (std::size_t c = 0; c < 64; ++c) if (exh_occ[c]) { ++exh_opt_filled; exh_opt_qd += std::max(0.0, exh_best[c]); }
+
         for (std::uint64_t evals : {500ULL, 2000ULL}) {
-            double me_cov = 0, me_qd = 0, rs_cov = 0, rs_qd = 0;
+            double me_cov = 0, me_qd = 0, me_mq = 0, rs_cov = 0, rs_qd = 0;
             std::uint64_t allocs = 0;
+            struct MeRun { std::uint64_t seed, actual_evals, allocs; double mc, mq, mmq, rc, rq; };
+            std::vector<MeRun> runs;
             for (std::uint64_t sd = 201; sd <= 205; ++sd) {
                 ga::MapElites<DiscreteExhaustiveQd, ga::Objective::maximize> me(prob, sd, 8, 64);
                 ga::Budget b(evals);
                 const auto a0 = ga::alloc::current();
                 me.run(b);
-                allocs += ga::alloc::current() - a0;
-                me_cov += me.coverage() * 100.0;
-                me_qd += me.qd_score(0.0);
+                const auto al = ga::alloc::current() - a0;
+                allocs += al;
+                if (me.evaluations != evals) throw std::runtime_error("MAP-Elites evaluation count mismatch");
+                verify_map_elites_archive(prob, me, 8);
+                const double mc = me.coverage() * 100.0;
+                const double mq = me.qd_score(0.0);
+                const double mmq = mq / double(std::max<std::size_t>(1, me.filled_cells()));
 
                 ga::Random rng(sd + 10000);
                 std::vector<double> rf(64, -1e9); std::vector<bool> ro(64, false);
@@ -630,16 +1019,28 @@ int cmd_moqd() {
                 }
                 std::size_t cnt = 0; double rqd = 0;
                 for (std::size_t c = 0; c < 64; ++c) if (ro[c]) { ++cnt; rqd += rf[c]; }
-                rs_cov += double(cnt) / 64.0 * 100.0; rs_qd += rqd;
+                const double rc = double(cnt) / 64.0 * 100.0;
+                me_cov += mc; me_qd += mq; me_mq += mmq; rs_cov += rc; rs_qd += rqd;
+                runs.push_back({sd, me.evaluations, al, mc, mq, mmq, rc, rqd});
             }
             if (!first_m) std::cout << ",";
             first_m = false;
             std::cout << "{\"benchmark\":\"discrete-8x8\",\"evals\":" << evals
-                      << ",\"opt_qd\":64.0"
+                      << ",\"opt_qd\":" << exh_opt_qd << ",\"opt_filled_enumerated\":" << exh_opt_filled
+                      << ",\"archive_independently_verified\":true"
                       << ",\"me_coverage_pct\":" << (me_cov / 5.0) << ",\"me_qd_score\":" << (me_qd / 5.0)
-                      << ",\"me_mean_cell_q\":" << (me_qd / (5.0 * 64.0 * (me_cov / 500.0)))
+                      << ",\"me_mean_cell_q\":" << (me_mq / 5.0)
                       << ",\"rand_coverage_pct\":" << (rs_cov / 5.0) << ",\"rand_qd_score\":" << (rs_qd / 5.0)
-                      << ",\"loop_allocations\":" << allocs << "}";
+                      << ",\"loop_allocations\":" << allocs << ",\"runs\":[";
+            for (std::size_t ri = 0; ri < runs.size(); ++ri) {
+                if (ri) std::cout << ",";
+                auto const& r = runs[ri];
+                std::cout << "{\"seed\":" << r.seed << ",\"actual_evals\":" << r.actual_evals
+                          << ",\"me_coverage_pct\":" << r.mc << ",\"me_qd_score\":" << r.mq
+                          << ",\"me_mean_cell_q\":" << r.mmq << ",\"rand_coverage_pct\":" << r.rc
+                          << ",\"rand_qd_score\":" << r.rq << ",\"loop_allocations\":" << r.allocs << "}";
+            }
+            std::cout << "]}";
         }
     }
     {
@@ -647,15 +1048,20 @@ int cmd_moqd() {
         for (std::uint64_t evals : {2000ULL, 10000ULL}) {
             double me_cov = 0, me_qd = 0, me_mq = 0, rs_cov = 0, rs_qd = 0, rs_mq = 0;
             std::uint64_t allocs = 0;
+            struct MeRun { std::uint64_t seed, actual_evals, allocs; double mc, mq, mmq, rc, rq, rmq; };
+            std::vector<MeRun> runs;
             for (std::uint64_t sd = 201; sd <= 205; ++sd) {
                 ga::MapElites<PlanarArmQd, ga::Objective::maximize> me(prob, sd, 20, 200);
                 ga::Budget b(evals);
                 const auto a0 = ga::alloc::current();
                 me.run(b);
-                allocs += ga::alloc::current() - a0;
-                me_cov += me.coverage() * 100.0;
-                double qd = me.qd_score(0.0);
-                me_qd += qd; me_mq += qd / double(std::max<std::size_t>(1, me.filled_cells()));
+                const auto al = ga::alloc::current() - a0;
+                allocs += al;
+                if (me.evaluations != evals) throw std::runtime_error("MAP-Elites arm evaluation count mismatch");
+                verify_map_elites_archive(prob, me, 20);
+                const double mc = me.coverage() * 100.0;
+                const double mq = me.qd_score(0.0);
+                const double mmq = mq / double(std::max<std::size_t>(1, me.filled_cells()));
 
                 ga::Random rng(sd + 10000);
                 std::vector<double> rf(400, -1e9); std::vector<bool> ro(400, false);
@@ -670,14 +1076,28 @@ int cmd_moqd() {
                 }
                 std::size_t cnt = 0; double rqd = 0;
                 for (std::size_t c = 0; c < 400; ++c) if (ro[c]) { ++cnt; rqd += rf[c]; }
-                rs_cov += double(cnt) / 400.0 * 100.0; rs_qd += rqd; rs_mq += rqd / double(std::max<std::size_t>(1, cnt));
+                const double rc = double(cnt) / 400.0 * 100.0;
+                const double rmq = rqd / double(std::max<std::size_t>(1, cnt));
+                me_cov += mc; me_qd += mq; me_mq += mmq; rs_cov += rc; rs_qd += rqd; rs_mq += rmq;
+                runs.push_back({sd, me.evaluations, al, mc, mq, mmq, rc, rqd, rmq});
             }
             std::cout << ",{\"benchmark\":\"planar-arm-6dof-20x20\",\"evals\":" << evals
+                      << ",\"archive_independently_verified\":true"
                       << ",\"me_coverage_pct\":" << (me_cov / 5.0) << ",\"me_qd_score\":" << (me_qd / 5.0)
                       << ",\"me_mean_cell_q\":" << (me_mq / 5.0)
                       << ",\"rand_coverage_pct\":" << (rs_cov / 5.0) << ",\"rand_qd_score\":" << (rs_qd / 5.0)
                       << ",\"rand_mean_cell_q\":" << (rs_mq / 5.0)
-                      << ",\"loop_allocations\":" << allocs << "}";
+                      << ",\"loop_allocations\":" << allocs << ",\"runs\":[";
+            for (std::size_t ri = 0; ri < runs.size(); ++ri) {
+                if (ri) std::cout << ",";
+                auto const& r = runs[ri];
+                std::cout << "{\"seed\":" << r.seed << ",\"actual_evals\":" << r.actual_evals
+                          << ",\"me_coverage_pct\":" << r.mc << ",\"me_qd_score\":" << r.mq
+                          << ",\"me_mean_cell_q\":" << r.mmq << ",\"rand_coverage_pct\":" << r.rc
+                          << ",\"rand_qd_score\":" << r.rq << ",\"rand_mean_cell_q\":" << r.rmq
+                          << ",\"loop_allocations\":" << r.allocs << "}";
+            }
+            std::cout << "]}";
         }
     }
     std::cout << "]}\n";
@@ -685,7 +1105,7 @@ int cmd_moqd() {
 }
 
 // =========================================================================
-// 4. Ranking White-Box Hyperplane Baseline & 5-Fold CV (R2-EXP-02)
+// 4. Ranking White-Box Heuristic Coordinate Ascent & 5-Fold CV (G01, G02, G03)
 // =========================================================================
 struct CountingRanking {
     const problems::RankingCalibration& inner;
@@ -710,9 +1130,20 @@ struct CountingRanking {
     }
 };
 
-struct CoordRes { std::vector<double> w; double best = 0.0; std::uint64_t evals = 0; double ms = 0.0; };
+struct RkRunRes {
+    std::vector<double> w;
+    double score = 0.0;
+    std::uint64_t real_evals = 0;
+    std::uint64_t work_ticks = 0;
+    std::uint64_t surrogate_queries = 0;
+    double ms = 0.0;
+    std::uint64_t loop_allocs = 0;
+};
 
-CoordRes run_coord_ascent(const problems::RankingCalibration& prob, std::vector<problems::RankingQuery> const& qs,
+// Heuristic coordinate ascent on pairwise hyperplane midpoint intervals:
+// - coord-ascent-200: subsampled interval search capped at 200 evaluations (explicitly heuristic).
+// - coord-ascent-full: extended midpoint-interval search up to 50,000 evaluations (not exhaustive over exact tie breakpoints).
+RkRunRes run_coord_ascent(const problems::RankingCalibration& prob, std::vector<problems::RankingQuery> const& qs,
                           std::size_t F, double lo, double hi, std::uint64_t max_evals, std::uint64_t seed) {
     auto t0 = Clock::now();
     auto sc = prob.make_scratch();
@@ -722,6 +1153,7 @@ CoordRes run_coord_ascent(const problems::RankingCalibration& prob, std::vector<
     ga::Random rng(seed);
     std::vector<std::size_t> order(F); std::iota(order.begin(), order.end(), 0);
     std::vector<double> bps, mids;
+    const auto alloc0 = ga::alloc::current();
     bool improved = true;
     int passes = 0;
     while (improved && evals < max_evals && passes < 10) {
@@ -766,43 +1198,78 @@ CoordRes run_coord_ascent(const problems::RankingCalibration& prob, std::vector<
             w[j] = best_wj;
         }
     }
-    return {w, best, evals, std::chrono::duration<double, std::milli>(Clock::now() - t0).count()};
+    const auto allocs = ga::alloc::current() - alloc0;
+    return {w, best, evals, evals, 0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), allocs};
 }
 
-std::pair<std::vector<double>, double> run_rk_engine(const problems::RankingCalibration& prob, const std::string& solver,
-                                                     std::uint64_t work, std::uint64_t seed) {
+RkRunRes run_rk_engine(const problems::RankingCalibration& prob, const std::string& solver,
+                       std::uint64_t work, std::uint64_t seed) {
     CountingRanking counted(prob);
     ga::Budget budget(work);
     const std::size_t F = prob.size();
-    std::vector<double> bw(F, 1.0);
-    double bsc = 0.0;
+    RkRunRes res;
+    res.w.assign(F, 1.0);
+    auto t0 = Clock::now();
     if (solver == "lshade") {
         ga::real::LShadeConfig c; c.init_pop = std::min<std::size_t>(64, std::max<std::size_t>(18, 4 * F));
         ga::real::LShade<CountingRanking, ga::Objective::maximize> opt(counted, seed, c);
-        opt.run(budget); ga::copy(opt.best(), {bw.data(), F}); bsc = opt.best_score();
+        const auto a0 = ga::alloc::current();
+        t0 = Clock::now(); opt.run(budget); res.ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        res.loop_allocs = ga::alloc::current() - a0;
+        ga::copy(opt.best(), {res.w.data(), F}); res.score = opt.best_score(); res.real_evals = counted.real_evals;
     } else if (solver == "sepcma") {
         ga::real::SepCmaConfig c; c.lambda = std::max<std::size_t>(12, 2 * F);
         ga::real::SepCmaEs<CountingRanking, ga::Objective::maximize> opt(counted, seed, c);
-        opt.run(budget); ga::copy(opt.best(), {bw.data(), F}); bsc = opt.best_score();
+        const auto a0 = ga::alloc::current();
+        t0 = Clock::now(); opt.run(budget); res.ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        res.loop_allocs = ga::alloc::current() - a0;
+        ga::copy(opt.best(), {res.w.data(), F}); res.score = opt.best_score(); res.real_evals = counted.real_evals;
     } else if (solver == "bo") {
         ga::surrogate::BayesOpt<CountingRanking, ga::Objective::maximize> opt(counted, seed);
-        opt.run(budget); ga::copy(opt.best(), {bw.data(), F}); bsc = opt.best_score();
+        const auto a0 = ga::alloc::current();
+        t0 = Clock::now(); opt.run(budget); res.ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        res.loop_allocs = ga::alloc::current() - a0;
+        ga::copy(opt.best(), {res.w.data(), F}); res.score = opt.best_score();
+        res.real_evals = counted.real_evals; res.surrogate_queries = opt.surrogate_queries;
     } else if (solver == "sa-lshade") {
         ga::surrogate::SurrogateLShadeConfig c; c.base.init_pop = std::min<std::size_t>(36, std::max<std::size_t>(14, 2 * F)); c.pre_candidates = 5;
         ga::surrogate::SurrogateLShade<CountingRanking, ga::Objective::maximize> opt(counted, seed, c);
-        opt.run(budget); ga::copy(opt.best(), {bw.data(), F}); bsc = opt.best_score();
+        const auto a0 = ga::alloc::current();
+        t0 = Clock::now(); opt.run(budget); res.ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        res.loop_allocs = ga::alloc::current() - a0;
+        ga::copy(opt.best(), {res.w.data(), F}); res.score = opt.best_score();
+        res.real_evals = counted.real_evals; res.surrogate_queries = opt.surrogate_queries;
     } else if (solver == "sa-sepcma") {
         ga::surrogate::SurrogateSepCmaConfig c; c.base.lambda = std::max<std::size_t>(10, F); c.oversample_factor = 4;
         ga::surrogate::SurrogateSepCmaEs<CountingRanking, ga::Objective::maximize> opt(counted, seed, c);
-        opt.run(budget); ga::copy(opt.best(), {bw.data(), F}); bsc = opt.best_score();
+        const auto a0 = ga::alloc::current();
+        t0 = Clock::now(); opt.run(budget); res.ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        res.loop_allocs = ga::alloc::current() - a0;
+        ga::copy(opt.best(), {res.w.data(), F}); res.score = opt.best_score();
+        res.real_evals = counted.real_evals; res.surrogate_queries = opt.surrogate_queries;
     } else if (solver == "brkga") {
         using Brkga = ga::real::BrkgaProblem<CountingRanking, ga::Objective::maximize>;
         Brkga brkga(counted);
         ga::Config gcfg; gcfg.population = std::max<std::size_t>(24, 3 * F); gcfg.diversity = true; gcfg.stagnation = 200;
         ga::Engine<Brkga, ga::Objective::maximize> eng(brkga, seed, gcfg);
-        eng.run(budget); prob.decode_weights(eng.best(), {bw.data(), F}); bsc = eng.best_score();
+        const auto a0 = ga::alloc::current();
+        t0 = Clock::now(); eng.run(budget); res.ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        res.loop_allocs = ga::alloc::current() - a0;
+        prob.decode_weights(eng.best(), {res.w.data(), F}); res.score = eng.best_score();
+        res.real_evals = eng.workspace().decoder_ws.real_evals;
+    } else {
+        throw std::invalid_argument("unknown ranking solver: " + solver);
     }
-    return {bw, bsc};
+    res.work_ticks = budget.work;
+    if (res.real_evals != work) {
+        throw std::runtime_error("Ranking exact real_evals check failed for " + solver + ": got " + std::to_string(res.real_evals));
+    }
+    // Independently verify witness score without touching search counters
+    auto vsc = prob.make_scratch();
+    const double verified = prob.evaluate_ndcg({res.w.data(), F}, vsc);
+    if (std::abs(verified - res.score) > 1e-12)
+        throw std::runtime_error("Ranking witness verification mismatch for " + solver);
+    return res;
 }
 
 int cmd_ranking(int argc, char** argv) {
@@ -834,32 +1301,59 @@ int cmd_ranking(int argc, char** argv) {
     const double unif_mean = std::accumulate(unif_q.begin(), unif_q.end(), 0.0) / double(Q);
     const problems::RankingCalibration full_prob(std::size_t(F), all_q, top_k, -1.0, 10.0);
 
-    std::cout << std::setprecision(10) << "{\"uniform_ndcg\":" << unif_mean << ",\"full_50q\":[";
+    std::cout << std::setprecision(15) << "{\"uniform_ndcg\":" << unif_mean
+              << ",\"num_queries\":" << Q << ",\"num_features\":" << F << ",\"top_k\":" << top_k
+              << ",\"coord_ascent_note\":\"coord-ascent-200 uses subsampled pairwise hyperplane midpoint intervals (explicitly heuristic); coord-ascent-full scans all midpoint intervals >1e-7 up to 50k evals.\""
+              << ",\"full_50q\":[";
     for (std::size_t si = 0; si < all_solvers.size(); ++si) {
         auto const& s = all_solvers[si];
         double sc_sum = 0, ms_sum = 0, ev_sum = 0;
+        std::uint64_t alloc_sum = 0;
+        std::vector<std::pair<std::uint64_t, RkRunRes>> runs;
         for (std::uint64_t sd = 501; sd <= 505; ++sd) {
-            if (s == "coord-ascent-200" || s == "coord-ascent-full") {
-                auto r = run_coord_ascent(full_prob, all_q, std::size_t(F), -1.0, 10.0,
-                                          s == "coord-ascent-200" ? 200ULL : 50000ULL, sd);
-                sc_sum += r.best; ms_sum += r.ms; ev_sum += double(r.evals);
-            } else {
-                auto t0 = Clock::now();
-                auto [w, v] = run_rk_engine(full_prob, s, 200, sd);
-                ms_sum += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                sc_sum += v; ev_sum += 200.0;
-            }
+            RkRunRes r = (s == "coord-ascent-200" || s == "coord-ascent-full")
+                ? run_coord_ascent(full_prob, all_q, std::size_t(F), -1.0, 10.0, s == "coord-ascent-200" ? 200ULL : 50000ULL, sd)
+                : run_rk_engine(full_prob, s, 200, sd);
+            sc_sum += r.score; ms_sum += r.ms; ev_sum += double(r.real_evals); alloc_sum += r.loop_allocs;
+            runs.push_back({sd, std::move(r)});
         }
         if (si) std::cout << ",";
         std::cout << "{\"solver\":\"" << s << "\",\"mean_ndcg\":" << (sc_sum / 5.0)
-                  << ",\"mean_evals\":" << (ev_sum / 5.0) << ",\"mean_ms\":" << (ms_sum / 5.0) << "}";
+                  << ",\"mean_evals\":" << (ev_sum / 5.0) << ",\"mean_ms\":" << (ms_sum / 5.0)
+                  << ",\"loop_allocations\":" << alloc_sum << ",\"runs\":[";
+        for (std::size_t ri = 0; ri < runs.size(); ++ri) {
+            if (ri) std::cout << ",";
+            auto const& [sd, r] = runs[ri];
+            std::cout << "{\"seed\":" << sd << ",\"ndcg\":" << r.score
+                      << ",\"real_evals\":" << r.real_evals << ",\"work_ticks\":" << r.work_ticks
+                      << ",\"surrogate_queries\":" << r.surrogate_queries << ",\"ms\":" << r.ms
+                      << ",\"loop_allocations\":" << r.loop_allocs << "}";
+        }
+        std::cout << "]}";
     }
-    std::cout << "],\"cv_5fold\":[";
+
+    // 5-Fold Cross-Validation with per-query grouped paired comparison vs BOTH uniform AND coord-ascent-200 (G02, G03)!
+    struct CvSummary {
+        std::string solver;
+        double tr_mean = 0.0, te_mean = 0.0, fold_std = 0.0, mean_evals = 0.0;
+        std::uint64_t min_evals = 0, max_evals = 0, loop_allocs = 0;
+        int w_unif = 0, t_unif = 0, l_unif = 0;
+        std::vector<double> fold_te;
+        std::array<double, 3> seed_te{};
+        std::vector<double> per_query_te; // length Q, averaged over 3 seeds per held-out query
+        struct FoldSeedRun { int fold; std::uint64_t seed, real_evals, work_ticks, allocs; double train_ndcg, test_ndcg; };
+        std::vector<FoldSeedRun> runs;
+    };
+    std::vector<CvSummary> cv_all(all_solvers.size());
+    std::size_t coord200_idx = 0;
     for (std::size_t si = 0; si < all_solvers.size(); ++si) {
         auto const& s = all_solvers[si];
-        std::vector<double> fold_te;
-        double tr_sum = 0, te_sum = 0;
-        int wins = 0, ties = 0, losses = 0;
+        if (s == "coord-ascent-200") coord200_idx = si;
+        auto& cv = cv_all[si];
+        cv.solver = s;
+        cv.per_query_te.assign(std::size_t(Q), 0.0);
+        cv.min_evals = std::numeric_limits<std::uint64_t>::max();
+        double tr_sum = 0, te_sum = 0, ev_sum = 0;
         for (int fold = 0; fold < 5; ++fold) {
             std::vector<problems::RankingQuery> tr_q, te_q;
             std::vector<int> te_idx;
@@ -872,43 +1366,234 @@ int cmd_ranking(int argc, char** argv) {
             auto te_sc = te_prob.make_scratch();
             double f_te = 0.0;
             std::vector<double> q_seed_sum(te_q.size(), 0.0);
-            for (std::uint64_t sd = 501; sd <= 503; ++sd) {
-                std::vector<double> bw;
-                double tr_val = 0.0;
-                if (s == "coord-ascent-200" || s == "coord-ascent-full") {
-                    auto r = run_coord_ascent(tr_prob, tr_q, std::size_t(F), -1.0, 10.0,
-                                              s == "coord-ascent-200" ? 200ULL : 50000ULL, sd);
-                    bw = r.w; tr_val = r.best;
-                } else {
-                    auto pr = run_rk_engine(tr_prob, s, 200, sd);
-                    bw = pr.first; tr_val = pr.second;
-                }
-                const double te_val = te_prob.evaluate_ndcg({bw.data(), std::size_t(F)}, te_sc);
-                tr_sum += tr_val; te_sum += te_val; f_te += te_val;
+            for (int sidx = 0; sidx < 3; ++sidx) {
+                const std::uint64_t sd = 501 + std::uint64_t(sidx);
+                RkRunRes r = (s == "coord-ascent-200" || s == "coord-ascent-full")
+                    ? run_coord_ascent(tr_prob, tr_q, std::size_t(F), -1.0, 10.0, s == "coord-ascent-200" ? 200ULL : 50000ULL, sd)
+                    : run_rk_engine(tr_prob, s, 200, sd);
+                const double te_val = te_prob.evaluate_ndcg({r.w.data(), std::size_t(F)}, te_sc);
+                tr_sum += r.score; te_sum += te_val; f_te += te_val; ev_sum += double(r.real_evals);
+                cv.seed_te[std::size_t(sidx)] += te_val / 5.0;
+                cv.min_evals = std::min(cv.min_evals, r.real_evals);
+                cv.max_evals = std::max(cv.max_evals, r.real_evals);
+                cv.loop_allocs += r.loop_allocs;
+                cv.runs.push_back({fold, sd, r.real_evals, r.work_ticks, r.loop_allocs, r.score, te_val});
                 for (std::size_t k = 0; k < te_q.size(); ++k) {
                     problems::RankingCalibration sq(std::size_t(F), {te_q[k]}, top_k, -1.0, 10.0);
                     auto ssc = sq.make_scratch();
-                    q_seed_sum[k] += sq.evaluate_ndcg({bw.data(), std::size_t(F)}, ssc);
+                    q_seed_sum[k] += sq.evaluate_ndcg({r.w.data(), std::size_t(F)}, ssc);
                 }
             }
             for (std::size_t k = 0; k < te_q.size(); ++k) {
                 const double qv = q_seed_sum[k] / 3.0;
-                if (qv > unif_q[te_idx[k]] + 1e-9) ++wins;
-                else if (qv < unif_q[te_idx[k]] - 1e-9) ++losses;
-                else ++ties;
+                cv.per_query_te[std::size_t(te_idx[k])] = qv;
+                if (qv > unif_q[std::size_t(te_idx[k])] + 1e-9) ++cv.w_unif;
+                else if (qv < unif_q[std::size_t(te_idx[k])] - 1e-9) ++cv.l_unif;
+                else ++cv.t_unif;
             }
-            fold_te.push_back(f_te / 3.0);
+            cv.fold_te.push_back(f_te / 3.0);
         }
-        const double mean_te = te_sum / 15.0;
+        cv.tr_mean = tr_sum / 15.0;
+        cv.te_mean = te_sum / 15.0;
+        cv.mean_evals = ev_sum / 15.0;
         double var = 0.0;
-        for (double v : fold_te) var += (v - mean_te) * (v - mean_te);
+        for (double v : cv.fold_te) var += (v - cv.te_mean) * (v - cv.te_mean);
+        cv.fold_std = std::sqrt(var / 5.0);
+    }
+
+    std::cout << "],\"cv_5fold\":[";
+    const auto& ref_q = cv_all[coord200_idx].per_query_te;
+    for (std::size_t si = 0; si < cv_all.size(); ++si) {
+        auto const& cv = cv_all[si];
+        int w_c = 0, t_c = 0, l_c = 0;
+        std::vector<double> diffs(std::size_t(Q), 0.0);
+        double d_sum = 0.0;
+        for (int qi = 0; qi < Q; ++qi) {
+            const double d = cv.per_query_te[std::size_t(qi)] - ref_q[std::size_t(qi)];
+            diffs[std::size_t(qi)] = d;
+            d_sum += d;
+            if (d > 1e-9) ++w_c;
+            else if (d < -1e-9) ++l_c;
+            else ++t_c;
+        }
+        const double d_mean = d_sum / double(Q);
+        double d_var = 0.0;
+        for (double d : diffs) d_var += (d - d_mean) * (d - d_mean);
+        const double paired_se = std::sqrt((d_var / double(std::max(1, Q - 1))) / double(Q));
+        // Deterministic 2,000-resample query-grouped paired bootstrap 95% CI
+        ga::Random brng(20260601 + si);
+        std::vector<double> boot(2000, 0.0);
+        for (int b = 0; b < 2000; ++b) {
+            double bs = 0.0;
+            for (int qi = 0; qi < Q; ++qi) bs += diffs[brng.index(std::size_t(Q))];
+            boot[std::size_t(b)] = bs / double(Q);
+        }
+        std::sort(boot.begin(), boot.end());
+        const double ci_lo = boot[50], ci_hi = boot[1949];
+
         if (si) std::cout << ",";
-        std::cout << "{\"solver\":\"" << s << "\",\"train_ndcg\":" << (tr_sum / 15.0)
-                  << ",\"test_ndcg\":" << mean_te << ",\"test_fold_std\":" << std::sqrt(var / 5.0)
-                  << ",\"wins_vs_uniform\":" << wins << ",\"ties_vs_uniform\":" << ties
-                  << ",\"losses_vs_uniform\":" << losses << "}";
+        std::cout << "{\"solver\":\"" << cv.solver << "\",\"train_ndcg\":" << cv.tr_mean
+                  << ",\"test_ndcg\":" << cv.te_mean << ",\"test_fold_std\":" << cv.fold_std
+                  << ",\"mean_real_evals\":" << cv.mean_evals
+                  << ",\"min_real_evals\":" << cv.min_evals << ",\"max_real_evals\":" << cv.max_evals
+                  << ",\"loop_allocations\":" << cv.loop_allocs
+                  << ",\"wins_vs_uniform\":" << cv.w_unif << ",\"ties_vs_uniform\":" << cv.t_unif << ",\"losses_vs_uniform\":" << cv.l_unif
+                  << ",\"wins_vs_coord200\":" << w_c << ",\"ties_vs_coord200\":" << t_c << ",\"losses_vs_coord200\":" << l_c
+                  << ",\"mean_diff_vs_coord200\":" << d_mean << ",\"paired_se_vs_coord200\":" << paired_se
+                  << ",\"boot_ci95_low_vs_coord200\":" << ci_lo << ",\"boot_ci95_high_vs_coord200\":" << ci_hi
+                  << ",\"fold_test_ndcg\":[";
+        for (std::size_t f = 0; f < cv.fold_te.size(); ++f) { if (f) std::cout << ","; std::cout << cv.fold_te[f]; }
+        std::cout << "],\"seed_test_ndcg\":[" << cv.seed_te[0] << "," << cv.seed_te[1] << "," << cv.seed_te[2]
+                  << "],\"per_query_test_ndcg\":[";
+        for (int qi = 0; qi < Q; ++qi) { if (qi) std::cout << ","; std::cout << cv.per_query_te[std::size_t(qi)]; }
+        std::cout << "],\"runs\":[";
+        for (std::size_t ri = 0; ri < cv.runs.size(); ++ri) {
+            if (ri) std::cout << ",";
+            auto const& r = cv.runs[ri];
+            std::cout << "{\"fold\":" << r.fold << ",\"seed\":" << r.seed
+                      << ",\"real_evals\":" << r.real_evals << ",\"work_ticks\":" << r.work_ticks
+                      << ",\"train_ndcg\":" << r.train_ndcg << ",\"test_ndcg\":" << r.test_ndcg
+                      << ",\"loop_allocations\":" << r.allocs << "}";
+        }
+        std::cout << "]}";
     }
     std::cout << "]}\n";
+    return 0;
+}
+
+// =========================================================================
+// 5. GCP Fixed-State Pure Kernel Microbenchmark (D02)
+// =========================================================================
+int cmd_gcp_micro() {
+    struct Case { const char* name; int V; int K; double conf_frac; int reps; };
+    const Case cases[] = {
+        {"V500-K48-conf50pct", 500, 48, 0.50, 2000},
+        {"V500-K48-conf10pct", 500, 48, 0.10, 4000},
+        {"V500-K48-conf2pct",  500, 48, 0.02, 8000},
+        {"V1000-K10-conf10pct", 1000, 10, 0.10, 6000},
+        {"V1000-K10-conf1pct",  1000, 10, 0.01, 12000},
+    };
+    std::cout << std::setprecision(10) << "[";
+    for (std::size_t ci = 0; ci < 5; ++ci) {
+        auto const& cs = cases[ci];
+        ga::Random rng(7700 + ci);
+        std::vector<int> x(std::size_t(cs.V), 0);
+        std::vector<int> adj_col(std::size_t(cs.V) * std::size_t(cs.K), 0);
+        std::vector<int> tabu(std::size_t(cs.V) * std::size_t(cs.K), 0);
+        std::vector<int> conf_verts;
+        const int target_conf = std::max(1, int(std::llround(double(cs.V) * cs.conf_frac)));
+        for (int v = 0; v < cs.V; ++v) {
+            x[std::size_t(v)] = int(rng.index(std::size_t(cs.K)));
+            for (int c = 0; c < cs.K; ++c) {
+                adj_col[std::size_t(v) * cs.K + c] = int(rng.index(6));
+                tabu[std::size_t(v) * cs.K + c] = (rng.unit() < 0.2) ? 100 : 0;
+            }
+            if (v < target_conf) {
+                adj_col[std::size_t(v) * cs.K + x[std::size_t(v)]] = 1 + int(rng.index(4));
+                conf_verts.push_back(v);
+            } else {
+                adj_col[std::size_t(v) * cs.K + x[std::size_t(v)]] = 0;
+            }
+        }
+        const int iter = 50, cur_conf = target_conf * 2, best_conf = cur_conf - 2;
+        volatile std::int64_t sink = 0;
+
+        auto t0 = Clock::now();
+        int base_best_delta = 0;
+        for (int rep = 0; rep < cs.reps; ++rep) {
+            int bd = std::numeric_limits<int>::max(), fbd = std::numeric_limits<int>::max();
+            for (int v = 0; v < cs.V; ++v) {
+                const int oc = x[std::size_t(v)];
+                const int* row = adj_col.data() + std::size_t(v) * cs.K;
+                const int vc = row[oc];
+                if (vc == 0) continue;
+                const int* trow = tabu.data() + std::size_t(v) * cs.K;
+                for (int c = 0; c < cs.K; ++c) if (c != oc) {
+                    const int d = row[c] - vc;
+                    const bool is_t = (trow[c] > iter);
+                    if (!is_t || (cur_conf + d < best_conf)) { if (d < bd) bd = d; }
+                    else { if (d < fbd) fbd = d; }
+                }
+            }
+            base_best_delta = (bd < std::numeric_limits<int>::max()) ? bd : fbd;
+            sink += base_best_delta;
+        }
+        const double base_ns = std::chrono::duration<double, std::nano>(Clock::now() - t0).count() / double(cs.reps);
+
+        auto t1 = Clock::now();
+        int opt_best_delta = 0;
+        for (int rep = 0; rep < cs.reps; ++rep) {
+            int bd = std::numeric_limits<int>::max(), fbd = std::numeric_limits<int>::max();
+            for (int v : conf_verts) {
+                const int oc = x[std::size_t(v)];
+                const int* row = adj_col.data() + std::size_t(v) * cs.K;
+                const int vc = row[oc];
+                const int* trow = tabu.data() + std::size_t(v) * cs.K;
+                for (int c = 0; c < cs.K; ++c) if (c != oc) {
+                    const int d = row[c] - vc;
+                    if (d > bd && d > fbd) continue;
+                    const bool is_t = (trow[c] > iter);
+                    if (!is_t || (cur_conf + d < best_conf)) { if (d < bd) bd = d; }
+                    else { if (d < fbd) fbd = d; }
+                }
+            }
+            opt_best_delta = (bd < std::numeric_limits<int>::max()) ? bd : fbd;
+            sink += opt_best_delta;
+        }
+        const double opt_ns = std::chrono::duration<double, std::nano>(Clock::now() - t1).count() / double(cs.reps);
+        if (base_best_delta != opt_best_delta || sink == std::numeric_limits<std::int64_t>::min())
+            throw std::runtime_error("GCP microbenchmark delta mismatch");
+        if (ci) std::cout << ",";
+        std::cout << "{\"case\":\"" << cs.name << "\",\"V\":" << cs.V << ",\"K\":" << cs.K
+                  << ",\"conf_verts\":" << target_conf
+                  << ",\"base_scan_ns\":" << base_ns << ",\"opt_scan_ns\":" << opt_ns
+                  << ",\"kernel_speedup\":" << (base_ns / std::max(1e-9, opt_ns)) << "}";
+    }
+    std::cout << "]\n";
+    return 0;
+}
+
+// =========================================================================
+// 6. PFSP Probe & Early-Pruning Decomposition (E03)
+// =========================================================================
+int cmd_pfsp_decomp() {
+    int n = 0, m = 0;
+    if (!(std::cin >> n >> m)) throw std::invalid_argument("failed to read PFSP header from stdin");
+    std::vector<int> p(std::size_t(n) * std::size_t(m));
+    for (int i = 0; i < n * m; ++i) if (!(std::cin >> p[std::size_t(i)])) throw std::invalid_argument("truncated PFSP");
+    problems::Pfsp pf(n, m, p);
+    std::uint64_t probes = 0, examined = 0, pruned = 0, moves = 0, dp_rows_opt = 0, dp_rows_naive = 0;
+    for (std::uint64_t sd = 201; sd <= 205; ++sd) {
+        ga::Random rng(sd);
+        auto ws = pf.make_workspace();
+        std::vector<int> seq(static_cast<std::size_t>(n));
+        pf.initialize({seq.data(), std::size_t(n)}, ws, rng, 1);
+        double cost = pf.evaluate({seq.data(), std::size_t(n)}, ws);
+        ga::Budget b(50000);
+        // Account for initial full forward+backward DP build (2 * n rows) performed on improve_observed entry
+        dp_rows_opt += static_cast<std::uint64_t>(2 * n);
+        pf.improve_observed({seq.data(), std::size_t(n)}, cost, ws, rng, b,
+            [&](int, int old_pos, int best_pos, int, int, int ex, int pr, problems::Pfsp::Workspace const&) {
+                ++probes;
+                examined += static_cast<std::uint64_t>(ex);
+                pruned += static_cast<std::uint64_t>(pr);
+                dp_rows_opt += static_cast<std::uint64_t>(n - 1);
+                dp_rows_naive += static_cast<std::uint64_t>(2 * (n - 1));
+                if (best_pos >= 0) {
+                    ++moves;
+                    const int lo = std::min(old_pos, best_pos), hi = std::max(old_pos, best_pos);
+                    dp_rows_opt += static_cast<std::uint64_t>((n - lo) + (hi + 1));
+                }
+            });
+    }
+    const double prune_pct = 100.0 * double(pruned) / double(std::max<std::uint64_t>(1, examined));
+    const double dp_saved_pct = 100.0 * (1.0 - double(dp_rows_opt) / double(std::max<std::uint64_t>(1, dp_rows_naive)));
+    std::cout << std::setprecision(10)
+              << "{\"n\":" << n << ",\"m\":" << m << ",\"probes\":" << probes
+              << ",\"positions_examined\":" << examined << ",\"positions_early_pruned\":" << pruned
+              << ",\"early_prune_pct\":" << prune_pct << ",\"moves_accepted\":" << moves
+              << ",\"dp_rows_opt\":" << dp_rows_opt << ",\"dp_rows_naive\":" << dp_rows_naive
+              << ",\"dp_rows_saved_pct\":" << dp_saved_pct << "}\n";
     return 0;
 }
 
@@ -916,12 +1601,14 @@ int cmd_ranking(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc < 2) throw std::invalid_argument("usage: qual <tsp|surrogate|moqd|ranking> ...");
+        if (argc < 2) throw std::invalid_argument("usage: qual <tsp|surrogate|moqd|ranking|gcp_micro|pfsp_decomp> ...");
         const std::string cmd = argv[1];
         if (cmd == "tsp") return cmd_tsp(argc, argv);
         if (cmd == "surrogate") return cmd_surrogate();
         if (cmd == "moqd") return cmd_moqd();
         if (cmd == "ranking") return cmd_ranking(argc, argv);
+        if (cmd == "gcp_micro") return cmd_gcp_micro();
+        if (cmd == "pfsp_decomp") return cmd_pfsp_decomp();
         throw std::invalid_argument("unknown subcommand: " + cmd);
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';

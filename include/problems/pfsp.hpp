@@ -394,18 +394,23 @@ public:
                                                     : (ws.full_tails.data() + std::size_t(pos + 1) * m_);
                     int prev_f = 0;
                     int cmax = 0;
-                    bool pruned = false;
+                    bool pruned = false, early_aborted = false;
                     for (int j = 0; j < m_; ++j) {
                         const int up = eprev ? eprev[j] : 0;
                         const int fj = (up > prev_f ? up : prev_f) + pu[j];
                         prev_f = fj;
                         const int path_len = fj + qt[j];
-                        if (path_len >= cand_best) { pruned = true; break; }
+                        if (path_len >= cand_best) {
+                            pruned = true;
+                            early_aborted = (j + 1 < m_);
+                            break;
+                        }
                         if (path_len > cmax) cmax = path_len;
                     }
-                    if (pruned) {
+                    if (early_aborted) {
                         ++pruned_pos;
-                    } else {
+                    }
+                    if (!pruned) {
                         cand_best = cmax;
                         best_pos = pos;
                     }

@@ -1,14 +1,14 @@
 {
-  "provenance_headers_digest": "68318f6a8d7bce6e4287970ae1a0e907f8080e76aa9674cd91b74f1ce60b292b",
-  "provenance_sources_digest": "4523788205c8f0d22a56b6be6131dc776b4ca98f7ef1f424d0a5d31f45f8f22e",
+  "provenance_headers_digest": "4874f32d53cc825df9aa82c7b238e913ce2a69fddba6b30b64129453e280ff79",
+  "provenance_sources_digest": "b0b69de1cb806cc828ae5d22e1ba988dd090eab9c483a9b5c0ec8cc8374a2a34",
   "tsp_sha256": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",
   "binaries_sha256": {
     "tsp": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",
-    "pfsp": "7f9c854e7129c938d5ab9278b8eef5cd700d8f2902e81b3f5ab949e425dcf5c2",
-    "vrptw": "dd117028879236119261573d4c0237bcf5605e1882853c36cede5e14552af345",
+    "pfsp": "e9573e5e6db6bb5e03ce7053cd35a2db31b71099057bf2a850b98f4cc0af5404",
+    "vrptw": "1c03c2ddcaa3cf7200f20dc2ae727cc950e9c64cebd4d2b18255703d61138170",
     "gcp": "283b9f4dea2a83ba3775bfdf64239cb0b98528651a5fc573317995875fde3294",
-    "ranking": "a353f8580f7f545aaa893700ac73f95db1313b1cda656ec215e116fac8bd23c6",
-    "surrogate": "03ba29c7e460e55c6d4ece87fd4daf0b886ec975923f83470ac9f2d19440354d"
+    "ranking": "16bfc6d3d4a12f0b28b623741192ecbcf5220cd15b4d38e6459a8ed0673e7036",
+    "surrogate": "0cc6c165475e3f3739f5e6585e5e9fe19015487eea8bb5a6a11430a3143766b4"
   },
   "standalone_bytes": 99503,
   "sparse_tsp": [
@@ -19,9 +19,9 @@
       "seconds": 1.5,
       "seeds": 3,
       "local_mean": 373122.1019777985,
-      "ga_mean": 368006.8327957985,
-      "mean_gain_percent": 1.3708850092309561,
-      "mean_gpx_success": 445,
+      "ga_mean": 367977.10361724475,
+      "mean_gain_percent": 1.3788492845298668,
+      "mean_gpx_success": 452.6666666666667,
       "sparse": true,
       "zero_hot_allocations": true
     },
@@ -32,9 +32,9 @@
       "seconds": 2.0,
       "seeds": 3,
       "local_mean": 469456.4557155366,
-      "ga_mean": 466075.5081604361,
-      "mean_gain_percent": 0.7201413565004366,
-      "mean_gpx_success": 313.3333333333333,
+      "ga_mean": 466042.64543662366,
+      "mean_gain_percent": 0.7271452713649448,
+      "mean_gpx_success": 323,
       "sparse": true,
       "zero_hot_allocations": true
     }
@@ -87,13 +87,13 @@
       "capacity": 160,
       "seconds": 0.6,
       "seeds": 5,
-      "full_mean_dist": 1519.3005134817388,
+      "full_mean_dist": 1518.8806281811067,
       "full_min_dist": 1517.8069307233773,
       "full_mean_routes": 12,
       "feasible_runs": 5,
-      "no_ls_mean_dist": 1749.7213907736982,
+      "no_ls_mean_dist": 1749.061836155119,
       "no_ls_feasible_runs": 5,
-      "mean_gain_percent": 13.128280407370484,
+      "mean_gain_percent": 13.121564646549619,
       "zero_hot_allocations": true
     }
   ],
