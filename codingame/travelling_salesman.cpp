@@ -862,16 +862,26 @@ gpx_cut_u(2 * n), gpx_cut_v(2 * n), gpx_cut_head(2 * n), gpx_cut_nxt(4 * n), gpx
 gpx_mstamp(2 * n, 0), gpx_mcnt(2 * n, 0), gpx_brev(n), gpx_buf(n),
 gpx_cost_a(2 * n), gpx_cost_b(2 * n), gpx_feas(2 * n), gpx_use_b(2 * n), gpx_cadj(2 * n) {}
 };
+public:
+static constexpr int DENSE_LIMIT = 300;
+static constexpr int MAX_CITIES = 300;
 private:
 int n_, k_, ka_;
 TspConfig config_;
 std::vector<double> dist_;
 std::vector<Neighbor> near_, alpha_near_;
 static int validate_args(std::size_t sz, TspConfig const& cfg) {
-if (sz < 1 || sz > 3000 || cfg.neighbours < 1 || cfg.lk_depth < 0 || cfg.lk_depth > 7)
-throw std::invalid_argument("TSP size in 1..3000, positive neighbours and lk_depth in 0..7 required");
+if (sz < 1 || sz > std::size_t(MAX_CITIES) || cfg.neighbours < 1 || cfg.lk_depth < 0 || cfg.lk_depth > 7)
+throw std::invalid_argument("TSP size out of range, positive neighbours and lk_depth in 0..7 required");
 return int(sz);
 }
+static double euclid_distance(double dx, double dy) noexcept {
+const double m = std::max(std::abs(dx), std::abs(dy));
+if (m == 0.0) return 0.0;
+return (m > 1e-150 && m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+}
+const double* row_or_null(int u) const noexcept { return dist_.data() + std::size_t(u) * n_; }
+static double dist_row(const double* row, int, int v) noexcept { return row[v]; }
 static std::uint64_t undirected_edge_zobrist(int u, int v) noexcept {
 if (u > v) std::swap(u, v);
 const std::uint64_t packed = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u)) << 32)
@@ -1004,9 +1014,9 @@ if (a < 0) {
 for (int u = ws.comp_head[c_min]; u >= 0; u = ws.comp_next[u]) {
 const auto adj_u = ws.adjacency[u];
 const double du0 = distance_at(u, adj_u[0]), du1 = distance_at(u, adj_u[1]);
-const double* dist_u = dist_.data() + std::size_t(u) * n_;
+const double* dist_u = row_or_null(u);
 for (int v = 0; v < n_; ++v)
-if (ws.component[v] != c_min && !consider(u, adj_u, du0, du1, v, dist_u[v]))
+if (ws.component[v] != c_min && !consider(u, adj_u, du0, du1, v, dist_row(dist_u, u, v)))
 return false;
 }
 }
@@ -1123,7 +1133,7 @@ if (budget.stopped()) return any_moved;
 if (ws.dont[t1] & dlb_bit) continue;
 bool moved = false;
 int node_budget = max_nodes_per_root;
-const double* dist_t1 = dist_.data() + std::size_t(t1) * n_;
+const double* dist_t1 = row_or_null(t1);
 const auto adj1 = ws.tadj[t1];
 t[0] = t1;
 auto dfs = [&](auto& self, int depth, double g_prev) -> void {
@@ -1160,7 +1170,7 @@ if (used_e) continue;
 t[2 * depth + 1] = t_even;
 const double g_next = g_mid + adj_odd.d[s];
 if (m >= 3 && t_even != adj1.c[0] && t_even != adj1.c[1]) {
-const double gain = g_next - dist_t1[t_even];
+const double gain = g_next - dist_row(dist_t1, t1, t_even);
 if (gain > 1e-10) {
 int broken[7][2], added[7][2];
 for (int k = 0; k < m; ++k) {
@@ -1215,7 +1225,7 @@ for (int dir = 0; dir < 2 && !moved && root_budget > 0; ++dir) {
 const int i = ws.pos[a], ib = dir ? before(i) : after(i), b = x[ib];
 const double d_ab = distance_at(a, b);
 const Neighbor* nb_a = alpha_near_.data() + std::size_t(a) * ka_;
-const double* dist_b = dist_.data() + std::size_t(b) * n_;
+const double* dist_b = row_or_null(b);
 for (int q = 0; q < w && !moved && root_budget > 0; ++q) {
 const double d_ac = nb_a[q].dist;
 if (d_ac >= d_ab - 1e-10) continue;
@@ -1223,7 +1233,7 @@ const int c = nb_a[q].city;
 if (c == b) continue;
 const int j = ws.pos[c], id = dir ? after(j) : before(j), d = x[id];
 if (d == a || d == b) continue;
-const double g1 = d_ab + distance_at(c, d) - d_ac - dist_b[d];
+const double g1 = d_ab + distance_at(c, d) - d_ac - dist_row(dist_b, b, d);
 if (g1 <= 1e-10) continue;
 int lo = dir ? ib : i, hi = dir ? j : id;
 if (lo > hi) std::swap(lo, hi);
@@ -1238,7 +1248,7 @@ const int e = x[idx], f = x[after(idx)];
 if (e == a || e == b || e == c || e == d || f == a || f == b || f == c || f == d) continue;
 const double d_ef = distance_at(e, f);
 const Neighbor* nb_e = alpha_near_.data() + std::size_t(e) * ka_;
-const double* dist_f = dist_.data() + std::size_t(f) * n_;
+const double* dist_f = row_or_null(f);
 for (int r = 0; r < w && !moved && root_budget > 0; ++r) {
 if (!budget.tick()) return any_moved;
 --root_budget;
@@ -1251,8 +1261,8 @@ const int kh = sh ? before(kg) : after(kg), h = x[kh];
 if (in_first(kh) == iter_first) continue;
 if (h == a || h == b || h == c || h == d || h == e || h == f) continue;
 const double d_gh = distance_at(g, h);
-const double gd = g1 + d_ef + d_gh - d_eg - dist_f[h];
-const double gc = g1 + d_ef + d_gh - distance_at(e, h) - dist_f[g];
+const double gd = g1 + d_ef + d_gh - d_eg - dist_row(dist_f, f, h);
+const double gc = g1 + d_ef + d_gh - distance_at(e, h) - dist_row(dist_f, f, g);
 const bool cross = (gc > gd);
 const double gain = cross ? gc : gd;
 if (gain <= 1e-10) continue;
@@ -1330,7 +1340,7 @@ const double d_pn = distance_at(prev, next);
 const double d_rem = distance_at(prev, u1) + distance_at(uL, next) - d_pn;
 const double cutoff = d_rem + max_edge - 1e-10;
 const Neighbor* nb_u1 = near_.data() + std::size_t(u1) * k_;
-const double* dist_uL = dist_.data() + std::size_t(uL) * n_;
+const double* dist_uL = row_or_null(uL);
 for (int q = 0; q < width && !moved; ++q) {
 const double d_bu1 = nb_u1[q].dist;
 if (len == 1 && d_bu1 >= cutoff) break;
@@ -1341,14 +1351,16 @@ int rel = j - i; if (rel < 0) rel += n_;
 if (rel < len || rel == n_ - 1) continue;
 const int c = x[after(j)];
 const double d_bc = distance_at(b, c);
-const double gain_fwd = d_rem + d_bc - d_bu1 - dist_uL[c];
-const double gain_rev = (len >= 2) ? (d_rem + d_bc - dist_uL[b] - distance_at(u1, c)) : -1.0;
+const double d_uLc = dist_row(dist_uL, uL, c);
+const double d_uLb = (len >= 2) ? dist_row(dist_uL, uL, b) : 0.0;
+const double gain_fwd = d_rem + d_bc - d_bu1 - d_uLc;
+const double gain_rev = (len >= 2) ? (d_rem + d_bc - d_uLb - distance_at(u1, c)) : -1.0;
 const bool rev = gain_rev > gain_fwd;
 const double gain = rev ? gain_rev : gain_fwd;
 if (gain <= 1e-10) continue;
 relocate_segment(x, ws, i, len, j, rev);
 cost -= gain;
-max_edge = std::max({max_edge, d_pn, rev ? dist_uL[b] : d_bu1, rev ? distance_at(u1, c) : dist_uL[c]});
+max_edge = std::max({max_edge, d_pn, rev ? d_uLb : d_bu1, rev ? distance_at(u1, c) : d_uLc});
 ws.dont[prev] = ws.dont[u1] = ws.dont[uL] = ws.dont[next] = ws.dont[b] = ws.dont[c] = 0;
 moved = any_moved = true; ++ws.stats.opt_moves;
 }
@@ -1937,14 +1949,20 @@ dist_(std::size_t(n_) * n_, 0.0),
 near_(std::size_t(n_) * k_),
 alpha_near_(std::size_t(n_) * ka_)
 {
-for (auto const& pt : points)
+double min_x = points[0].x, max_x = points[0].x, min_y = points[0].y, max_y = points[0].y;
+for (auto const& pt : points) {
 if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) throw std::invalid_argument("non-finite TSP coordinates");
+min_x = std::min(min_x, pt.x); max_x = std::max(max_x, pt.x);
+min_y = std::min(min_y, pt.y); max_y = std::max(max_y, pt.y);
+}
+if (!std::isfinite(std::hypot(max_x - min_x, max_y - min_y)))
+throw std::invalid_argument("overflowing TSP distance");
+{
 for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
-const double dx = points[i].x - points[j].x, dy = points[i].y - points[j].y;
-const double m = std::max(std::abs(dx), std::abs(dy));
-const double d = (m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+const double d = euclid_distance(points[i].x - points[j].x, points[i].y - points[j].y);
 if (!std::isfinite(d)) throw std::invalid_argument("overflowing TSP distance");
 dist_[std::size_t(i) * n_ + j] = dist_[std::size_t(j) * n_ + i] = integer_distances ? std::floor(d + 0.5) : d;
+}
 }
 build_candidates();
 }
@@ -2030,9 +2048,9 @@ if (cnt > 0) chosen = avail[rng.index(cnt)];
 if (chosen < 0) {
 int choices[3] = {-1, -1, -1}; double costs[3] = {INFINITY, INFINITY, INFINITY};
 const int width = (ordinal % 4 >= 2) ? 3 : 1;
-const double* row = dist_.data() + std::size_t(current) * n_;
+const double* row = row_or_null(current);
 for (int v = 0; v < n_; ++v) if (ws.seen[v] != st) {
-const double d = row[v];
+const double d = dist_row(row, current, v);
 for (int s = 0; s < width; ++s) if (d < costs[s]) {
 for (int t = width - 1; t > s; --t) { costs[t] = costs[t - 1]; choices[t] = choices[t - 1]; }
 costs[s] = d; choices[s] = v; break;
@@ -2085,7 +2103,7 @@ const Neighbor* nbs = near_.data() + std::size_t(a) * k_;
 for (int dir = 0; dir < 2 && !moved; ++dir) {
 const int i = ws.pos[a], ib = dir ? before(i) : after(i), b = x[ib];
 const double d_ab = distance_at(a, b);
-const double* dist_b = dist_.data() + std::size_t(b) * n_;
+const double* dist_b = row_or_null(b);
 for (int q = 0; q < k_; ++q) {
 const double d_ac = nbs[q].dist;
 if (d_ac >= d_ab - 1e-10) break;
@@ -2093,7 +2111,7 @@ if (!budget.tick()) return;
 ++ws.stats.opt_attempts;
 const int c = nbs[q].city, j = ws.pos[c], id = dir ? before(j) : after(j), d = x[id];
 if (c == b || d == a) continue;
-const double delta = d_ac + dist_b[d] - d_ab - distance_at(c, d);
+const double delta = d_ac + dist_row(dist_b, b, d) - d_ab - distance_at(c, d);
 if (delta < -1e-10) {
 cost += delta;
 flip_arc(x, ws, dir ? ib : i, dir ? id : j);
@@ -2446,7 +2464,8 @@ tsp_config.eax_brood < 1 || tsp_config.eax_brood > 32 ||
 !std::isfinite(tsp_config.mutation) || tsp_config.mutation < 0 || tsp_config.mutation > 1)
 throw std::invalid_argument("invalid configuration");
 int n;
-if (!(std::cin >> n) || n < 1 || n > 3000) throw std::invalid_argument("expected 1..3000 cities");
+if (!(std::cin >> n) || n < 1 || n > problems::Tsp::MAX_CITIES)
+throw std::invalid_argument("expected 1..MAX_CITIES cities");
 std::vector<problems::Point> points(n);
 for (auto& p : points)
 if (!(std::cin >> p.x >> p.y) || !std::isfinite(p.x) || !std::isfinite(p.y) ||

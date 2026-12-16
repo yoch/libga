@@ -5,7 +5,10 @@ All integrity checks raise ValueError explicitly (never Python `assert`), so run
 with `python3 -O` still enforces every cryptographic, schema, and arithmetic check.
 """
 from pathlib import Path
-import argparse, hashlib, json, math, random, statistics
+import argparse, hashlib, json, math, random, statistics, subprocess
+
+# Exact historical V4 FINAL commit merged into main (dc3900b) whose headers produced benchmarks/v4/provenance.json.
+V4_FROZEN_COMMIT = 'cd89a230c2ca8a0b3caa26204016ecc6e811722a'
 
 
 def require(cond: bool, msg: str) -> None:
@@ -18,17 +21,32 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify_provenance(repo: Path, root: Path) -> dict:
+def verify_provenance(repo: Path, root: Path, frozen: bool = False, verify_git_ref: str = '') -> dict:
     prov_path = root / 'provenance.json'
     require(prov_path.is_file(), f'missing provenance file: {prov_path}')
     prov = json.loads(prov_path.read_text())
     for key in ('v3_tsp_sha256', 'v4_r0_tsp_sha256', 'v4_tsp_sha256', 'v4_standalone_sha256', 'headers_digest', 'headers_sha256'):
         require(key in prov and bool(prov[key]), f'provenance missing key: {key}')
 
-    disk_headers = sorted((repo / 'include').rglob('*.hpp'))
-    disk_map = {str(h.relative_to(repo)): sha256_file(h) for h in disk_headers}
-    require(disk_map == prov['headers_sha256'], 'header SHA-256 mismatch between include/ on disk and provenance.json')
-    expected_digest = hashlib.sha256(json.dumps(disk_map, sort_keys=True).encode()).hexdigest()
+    if not frozen:
+        disk_headers = sorted((repo / 'include').rglob('*.hpp'))
+        disk_map = {str(h.relative_to(repo)): sha256_file(h) for h in disk_headers}
+        require(disk_map == prov['headers_sha256'], 'header SHA-256 mismatch between include/ on disk and provenance.json')
+    elif verify_git_ref:
+        # Full historical authentication against an actual Git commit object (e.g. V4_FROZEN_COMMIT).
+        lst = subprocess.run(['git', '-C', str(repo), 'ls-tree', '-r', '--name-only', verify_git_ref, 'include'],
+                             capture_output=True, text=True)
+        require(lst.returncode == 0, f'git ref {verify_git_ref} not available in repository')
+        ref_headers = sorted(p for p in lst.stdout.splitlines() if p.endswith('.hpp'))
+        ref_map = {}
+        for rel in ref_headers:
+            blob = subprocess.run(['git', '-C', str(repo), 'show', f'{verify_git_ref}:{rel}'],
+                                  capture_output=True)
+            require(blob.returncode == 0, f'failed to read {verify_git_ref}:{rel}')
+            ref_map[rel] = hashlib.sha256(blob.stdout).hexdigest()
+        require(ref_map == prov['headers_sha256'],
+                f'header SHA-256 mismatch between git ref {verify_git_ref} and benchmarks/v4/provenance.json')
+    expected_digest = hashlib.sha256(json.dumps(prov['headers_sha256'], sort_keys=True).encode()).hexdigest()
     require(prov['headers_digest'] == expected_digest, 'provenance headers_digest mismatch')
     return prov
 
@@ -49,7 +67,8 @@ def verify_validation_and_standalone(repo: Path, root: Path, prov: dict) -> tupl
     require(isinstance(standalone.get('source_bytes'), int) and standalone['source_bytes'] < 100000, 'standalone source_bytes >= 100000')
     require(standalone.get('stderr_empty') is True, 'standalone stderr was not empty')
     require(standalone.get('binary_sha256') == prov['v4_standalone_sha256'], 'standalone binary_sha256 != provenance')
-    for cg_rel in ('codingame/travelling_salesman.cpp', 'codingame/travelling_salesman_v4.cpp'):
+    # On the V5/V6 branch the main export is V5; the V4 proof is the frozen copy.
+    for cg_rel in ('codingame/travelling_salesman_v4.cpp',):
         cg_p = repo / cg_rel
         require(cg_p.is_file(), f'missing CodinGame export: {cg_rel}')
         raw = cg_p.read_bytes()
@@ -312,9 +331,9 @@ def verify_new_apps(root: Path, prov: dict) -> dict:
     return new_apps
 
 
-def run_report(repo: Path, check_only: bool = False) -> dict:
+def run_report(repo: Path, check_only: bool = False, frozen: bool = False, verify_git_ref: str = '') -> dict:
     root = repo / 'benchmarks/v4'
-    prov = verify_provenance(repo, root)
+    prov = verify_provenance(repo, root, frozen=frozen, verify_git_ref=verify_git_ref)
     val, standalone = verify_validation_and_standalone(repo, root, prov)
     verify_sanitizers(root, prov)
     fin_48s = analyze_paired(root / 'results/final.jsonl', root, prov, expected_work=0)
@@ -561,7 +580,7 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
         '- **3 suites CTest (`tests/test.cpp`, `tests/audit_test.cpp` Rounds 1+2, `tests/multitu_a.cpp`+`multitu_b.cpp`)** : **MAX-SAT** (séparation de domaine invariante à l’ordre, rejet propre des débordements `int64_t` sans UB, Neumaier haute dynamique, PX BFS tické), **Cœur** (`has_best_` à `INT64_MAX`/`INT64_MIN`, rejet compile-time de tout hook `Workspace` non-`const`, récupération sur saturation d’initialisation, garde `Budget::slice()`, durabilité sur exceptions `Engine` & `IslandEngine`), **TSP** (oracle combinatoire graphe-union $G_u$ sur 300 paires, fuzzing métamorphique rotations/inversions/réétiquetages, ticks GPX2, garde `last_arm_valid` sur coupure budget), **CVRP** (vérification directe du cache Top-3 et des listes chaînées de production via `improve_observed`, test de mutation validé, `Split` Double-Double 106 bits à ratio $10^{14}$), **LinkageTree/GOMEA** (repli élite FI déceptif, alphabet $K \\ge 2$, validation bornes, rollback sur exception), **L-SHADE** (LPSR bit-pour-bit invariant au découpage de budgets), **BRKGA-IPR** (0 décodage redondant), **QAP** (oracle matrice complète Taillard $O(1)$ asymétrique + diagonales non nulles), **Multi-TU & `alloc_tracker`** (édition de liens 2 TU, `std::get_new_handler()` sur `nothrow`).',
         '- **Sanitizers (mode fail-fast)** : AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`, `-fno-sanitize-recover=undefined`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`) et ThreadSanitizer (`-fsanitize=thread`, `TSAN_OPTIONS=halt_on_error=1`) — 3/3 suites CTest passées (0 fuite, 0 UB, 0 data race), journal horodaté par `headers_digest` dans `benchmarks/v4/sanitizers.txt`. Note : les preuves de 0 allocation chaude proviennent des builds Release et ASan+UBSan (non de TSan, où les opérateurs globaux de `alloc_tracker.hpp` sont désactivés pour compatibilité avec la runtime statique TSan).',
         '- **Intégrité du rapport & CI** : `python3 -O benchmarks/v4/report.py --check` (vérification de la grille cartésienne exacte instances × graines × variantes, hashes de corpus et types entiers) et suite de mutations `tests/test_report_integrity.py` (13 falsifications rejetées par `ValueError`) + workflow GitHub Actions `.github/workflows/ci.yml`.',
-        f'- **Export autonome CodinGame** : [codingame/travelling_salesman.cpp](../codingame/travelling_salesman.cpp) et copie figée [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**{standalone["source_bytes"]:,} octets**, soit {100000 - standalone["source_bytes"]:,} octets de marge sous la limite CodinGame de 100 000 octets ; compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic ; longueur **{standalone["length"]:.3f}** sur `final-1-uniform-300` en **{standalone["wall"]:.4f} s**).', '',
+        f'- **Export autonome CodinGame V4** : copie figée [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**{standalone["source_bytes"]:,} octets**, soit {100000 - standalone["source_bytes"]:,} octets de marge sous la limite CodinGame de 100 000 octets ; compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic ; longueur **{standalone["length"]:.3f}** sur `final-1-uniform-300` en **{standalone["wall"]:.4f} s**).', '',
         '## Reproduire la campagne V4', '',
         '```sh',
         'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release',
@@ -582,8 +601,11 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
     p.add_argument('--check', action='store_true', help='Verify integrity without rewriting docs/summary')
+    p.add_argument('--frozen', action='store_true', help='Verify frozen V4 historical snapshot without requiring include/ on disk to equal V4 headers')
+    p.add_argument('--verify-git-ref', nargs='?', const=V4_FROZEN_COMMIT, default='',
+                   help=f'With --frozen, also authenticate provenance headers_sha256 against git commit (default: {V4_FROZEN_COMMIT})')
     args = p.parse_args()
-    summary = run_report(args.repo.resolve(), check_only=args.check)
+    summary = run_report(args.repo.resolve(), check_only=args.check, frozen=args.frozen, verify_git_ref=args.verify_git_ref)
     print(json.dumps(summary, indent=2))
 
 

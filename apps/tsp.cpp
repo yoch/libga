@@ -110,7 +110,8 @@ int main(int argc, char** argv) {
             !std::isfinite(tsp_config.mutation) || tsp_config.mutation < 0 || tsp_config.mutation > 1)
             throw std::invalid_argument("invalid configuration");
         int n;
-        if (!(std::cin >> n) || n < 1 || n > 3000) throw std::invalid_argument("expected 1..3000 cities");
+        if (!(std::cin >> n) || n < 1 || n > problems::Tsp::MAX_CITIES)
+            throw std::invalid_argument("expected 1..MAX_CITIES cities");
         std::vector<problems::Point> points(n);
         for (auto& p : points)
             if (!(std::cin >> p.x >> p.y) || !std::isfinite(p.x) || !std::isfinite(p.y) ||
@@ -192,6 +193,7 @@ int main(int argc, char** argv) {
         if (json) {
             const double elapsed = std::chrono::duration<double>(ga::Budget::Clock::now() - start).count();
             std::cerr << std::setprecision(17) << "{\"length\":" << best_score << ",\"elapsed\":" << elapsed
+                << ",\"sparse\":" << (problem.is_sparse() ? "true" : "false")
                 << ",\"work\":" << budget.work << ",\"children\":" << stats.children
                 << ",\"accepted\":" << stats.accepted << ",\"duplicates\":" << stats.duplicates
                 << ",\"renewals\":" << stats.renewals << ",\"improvements\":" << stats.improvements

@@ -88,9 +88,25 @@ public:
             gpx_cost_a(2 * n), gpx_cost_b(2 * n), gpx_feas(2 * n), gpx_use_b(2 * n), gpx_cadj(2 * n) {}
     };
 
+public:
+#ifdef GA_CODINGAME
+    static constexpr int DENSE_LIMIT = 300;
+    static constexpr int MAX_CITIES = 300;
+#else
+    static constexpr int DENSE_LIMIT = 2000;
+    static constexpr int MAX_CITIES = 15000;
+#endif
+
 private:
     int n_, k_, ka_;
+#ifndef GA_CODINGAME
+    bool dense_ = true;
+    bool integer_distances_ = false;
+#endif
     TspConfig config_;
+#ifndef GA_CODINGAME
+    std::vector<Point> points_;
+#endif
     std::vector<double> dist_;
     std::vector<Neighbor> near_, alpha_near_;
 #ifndef GA_CODINGAME
@@ -98,10 +114,38 @@ private:
 #endif
 
     static int validate_args(std::size_t sz, TspConfig const& cfg) {
-        if (sz < 1 || sz > 3000 || cfg.neighbours < 1 || cfg.lk_depth < 0 || cfg.lk_depth > 7)
-            throw std::invalid_argument("TSP size in 1..3000, positive neighbours and lk_depth in 0..7 required");
+        if (sz < 1 || sz > std::size_t(MAX_CITIES) || cfg.neighbours < 1 || cfg.lk_depth < 0 || cfg.lk_depth > 7)
+            throw std::invalid_argument("TSP size out of range, positive neighbours and lk_depth in 0..7 required");
         return int(sz);
     }
+
+    static double euclid_distance(double dx, double dy) noexcept {
+        const double m = std::max(std::abs(dx), std::abs(dy));
+        if (m == 0.0) return 0.0;
+        return (m > 1e-150 && m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+    }
+
+#ifndef GA_CODINGAME
+    double pair_distance(int a, int b) const noexcept {
+        if (a == b) return 0.0;
+        const double d = euclid_distance(points_[a].x - points_[b].x, points_[a].y - points_[b].y);
+        return integer_distances_ ? std::floor(d + 0.5) : d;
+    }
+    const double* row_or_null(int u) const noexcept {
+        return dense_ ? (dist_.data() + std::size_t(u) * n_) : nullptr;
+    }
+    double dist_row(const double* row, int u, int v) const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        if (__builtin_expect(row != nullptr, 1)) return row[v];
+#else
+        if (row != nullptr) return row[v];
+#endif
+        return pair_distance(u, v);
+    }
+#else
+    const double* row_or_null(int u) const noexcept { return dist_.data() + std::size_t(u) * n_; }
+    static double dist_row(const double* row, int, int v) noexcept { return row[v]; }
+#endif
 
     static std::uint64_t undirected_edge_zobrist(int u, int v) noexcept {
         if (u > v) std::swap(u, v);
@@ -241,9 +285,9 @@ private:
                 for (int u = ws.comp_head[c_min]; u >= 0; u = ws.comp_next[u]) {
                     const auto adj_u = ws.adjacency[u];
                     const double du0 = distance_at(u, adj_u[0]), du1 = distance_at(u, adj_u[1]);
-                    const double* dist_u = dist_.data() + std::size_t(u) * n_;
+                    const double* dist_u = row_or_null(u);
                     for (int v = 0; v < n_; ++v)
-                        if (ws.component[v] != c_min && !consider(u, adj_u, du0, du1, v, dist_u[v]))
+                        if (ws.component[v] != c_min && !consider(u, adj_u, du0, du1, v, dist_row(dist_u, u, v)))
                             return false;
                 }
             }
@@ -365,7 +409,7 @@ private:
             if (ws.dont[t1] & dlb_bit) continue;
             bool moved = false;
             int node_budget = max_nodes_per_root;
-            const double* dist_t1 = dist_.data() + std::size_t(t1) * n_;
+            const double* dist_t1 = row_or_null(t1);
             const auto adj1 = ws.tadj[t1];
             t[0] = t1;
             auto dfs = [&](auto& self, int depth, double g_prev) -> void {
@@ -403,7 +447,7 @@ private:
                         t[2 * depth + 1] = t_even;
                         const double g_next = g_mid + adj_odd.d[s];
                         if (m >= 3 && t_even != adj1.c[0] && t_even != adj1.c[1]) {
-                            const double gain = g_next - dist_t1[t_even];
+                            const double gain = g_next - dist_row(dist_t1, t1, t_even);
                             if (gain > 1e-10) {
                                 int broken[7][2], added[7][2];
                                 for (int k = 0; k < m; ++k) {
@@ -462,7 +506,7 @@ private:
                 const int i = ws.pos[a], ib = dir ? before(i) : after(i), b = x[ib];
                 const double d_ab = distance_at(a, b);
                 const Neighbor* nb_a = alpha_near_.data() + std::size_t(a) * ka_;
-                const double* dist_b = dist_.data() + std::size_t(b) * n_;
+                const double* dist_b = row_or_null(b);
                 for (int q = 0; q < w && !moved && root_budget > 0; ++q) {
                     const double d_ac = nb_a[q].dist;
                     if (d_ac >= d_ab - 1e-10) continue;
@@ -470,7 +514,7 @@ private:
                     if (c == b) continue;
                     const int j = ws.pos[c], id = dir ? after(j) : before(j), d = x[id];
                     if (d == a || d == b) continue;
-                    const double g1 = d_ab + distance_at(c, d) - d_ac - dist_b[d];
+                    const double g1 = d_ab + distance_at(c, d) - d_ac - dist_row(dist_b, b, d);
                     if (g1 <= 1e-10) continue;
                     int lo = dir ? ib : i, hi = dir ? j : id;
                     if (lo > hi) std::swap(lo, hi);
@@ -485,7 +529,7 @@ private:
                         if (e == a || e == b || e == c || e == d || f == a || f == b || f == c || f == d) continue;
                         const double d_ef = distance_at(e, f);
                         const Neighbor* nb_e = alpha_near_.data() + std::size_t(e) * ka_;
-                        const double* dist_f = dist_.data() + std::size_t(f) * n_;
+                        const double* dist_f = row_or_null(f);
                         for (int r = 0; r < w && !moved && root_budget > 0; ++r) {
                             if (!budget.tick()) return any_moved;
                             --root_budget;
@@ -498,8 +542,8 @@ private:
                                 if (in_first(kh) == iter_first) continue;
                                 if (h == a || h == b || h == c || h == d || h == e || h == f) continue;
                                 const double d_gh = distance_at(g, h);
-                                const double gd = g1 + d_ef + d_gh - d_eg - dist_f[h];
-                                const double gc = g1 + d_ef + d_gh - distance_at(e, h) - dist_f[g];
+                                const double gd = g1 + d_ef + d_gh - d_eg - dist_row(dist_f, f, h);
+                                const double gc = g1 + d_ef + d_gh - distance_at(e, h) - dist_row(dist_f, f, g);
                                 const bool cross = (gc > gd);
                                 const double gain = cross ? gc : gd;
                                 if (gain <= 1e-10) continue;
@@ -582,7 +626,7 @@ private:
                 const double d_rem = distance_at(prev, u1) + distance_at(uL, next) - d_pn;
                 const double cutoff = d_rem + max_edge - 1e-10;
                 const Neighbor* nb_u1 = near_.data() + std::size_t(u1) * k_;
-                const double* dist_uL = dist_.data() + std::size_t(uL) * n_;
+                const double* dist_uL = row_or_null(uL);
                 for (int q = 0; q < width && !moved; ++q) {
                     const double d_bu1 = nb_u1[q].dist;
                     if (len == 1 && d_bu1 >= cutoff) break;
@@ -593,14 +637,16 @@ private:
                     if (rel < len || rel == n_ - 1) continue;
                     const int c = x[after(j)];
                     const double d_bc = distance_at(b, c);
-                    const double gain_fwd = d_rem + d_bc - d_bu1 - dist_uL[c];
-                    const double gain_rev = (len >= 2) ? (d_rem + d_bc - dist_uL[b] - distance_at(u1, c)) : -1.0;
+                    const double d_uLc = dist_row(dist_uL, uL, c);
+                    const double d_uLb = (len >= 2) ? dist_row(dist_uL, uL, b) : 0.0;
+                    const double gain_fwd = d_rem + d_bc - d_bu1 - d_uLc;
+                    const double gain_rev = (len >= 2) ? (d_rem + d_bc - d_uLb - distance_at(u1, c)) : -1.0;
                     const bool rev = gain_rev > gain_fwd;
                     const double gain = rev ? gain_rev : gain_fwd;
                     if (gain <= 1e-10) continue;
                     relocate_segment(x, ws, i, len, j, rev);
                     cost -= gain;
-                    max_edge = std::max({max_edge, d_pn, rev ? dist_uL[b] : d_bu1, rev ? distance_at(u1, c) : dist_uL[c]});
+                    max_edge = std::max({max_edge, d_pn, rev ? d_uLb : d_bu1, rev ? distance_at(u1, c) : d_uLc});
                     ws.dont[prev] = ws.dont[u1] = ws.dont[uL] = ws.dont[next] = ws.dont[b] = ws.dont[c] = 0;
                     moved = any_moved = true; ++ws.stats.opt_moves;
                 }
@@ -610,8 +656,96 @@ private:
         return any_moved;
     }
 
+#ifndef GA_CODINGAME
+    // Exact 2D uniform spatial grid k-NN builder: O(N * k) expected on well-spaced 2D point sets and O(N) auxiliary grid
+    // memory (worst-case quadratic on degenerate/coincident point sets; candidate storage is O(N * k)).
+    // Handles degenerate collinear/coincident point sets and extreme coordinate spans without int-cast overflow or cell underflow.
+    void build_sparse_grid_candidates() {
+        double min_x = points_[0].x, max_x = points_[0].x;
+        double min_y = points_[0].y, max_y = points_[0].y;
+        for (int i = 1; i < n_; ++i) {
+            min_x = std::min(min_x, points_[i].x); max_x = std::max(max_x, points_[i].x);
+            min_y = std::min(min_y, points_[i].y); max_y = std::max(max_y, points_[i].y);
+        }
+        const double span_x = max_x - min_x, span_y = max_y - min_y;
+        const int G = std::min(256, std::max(4, int(std::sqrt(double(n_) / 4.0))));
+        const bool has_x = (span_x > 0.0) && ((span_x / double(G)) > 0.0);
+        const bool has_y = (span_y > 0.0) && ((span_y / double(G)) > 0.0);
+        const int Gx = has_x ? G : 1;
+        const int Gy = has_y ? G : 1;
+        const double cell_w = has_x ? (span_x / double(Gx)) : 1.0;
+        const double cell_h = has_y ? (span_y / double(Gy)) : 1.0;
+
+        std::vector<int> cell_head(std::size_t(Gx) * Gy, -1), cell_next(n_, -1);
+        std::vector<int> city_cx(n_, 0), city_cy(n_, 0);
+        for (int i = n_ - 1; i >= 0; --i) {
+            const double fx = has_x ? std::floor((points_[i].x - min_x) / cell_w) : 0.0;
+            const double fy = has_y ? std::floor((points_[i].y - min_y) / cell_h) : 0.0;
+            const int cx = has_x ? int(std::min(double(Gx - 1), std::max(0.0, fx))) : 0;
+            const int cy = has_y ? int(std::min(double(Gy - 1), std::max(0.0, fy))) : 0;
+            city_cx[i] = cx; city_cy[i] = cy;
+            const int cid = cy * Gx + cx;
+            cell_next[i] = cell_head[cid];
+            cell_head[cid] = i;
+        }
+
+        std::vector<Neighbor> top(k_);
+        const double margin = std::max(integer_distances_ ? 0.500001 : 1e-9, 1e-11 * std::max(span_x, span_y));
+        const int max_r = std::max(Gx, Gy);
+        for (int i = 0; i < n_; ++i) {
+            const double px = points_[i].x, py = points_[i].y;
+            const int cx = city_cx[i], cy = city_cy[i];
+            int cnt = 0;
+
+            auto scan_cell = [&](int x, int y) noexcept {
+                for (int v = cell_head[y * Gx + x]; v >= 0; v = cell_next[v]) {
+                    if (v == i) continue;
+                    const double d = pair_distance(i, v);
+                    if (cnt == k_ && (d > top[k_ - 1].dist || (d == top[k_ - 1].dist && v > top[k_ - 1].city)))
+                        continue;
+                    int pos = (cnt < k_) ? cnt++ : (k_ - 1);
+                    while (pos > 0 && (d < top[pos - 1].dist || (d == top[pos - 1].dist && v < top[pos - 1].city))) {
+                        top[pos] = top[pos - 1];
+                        --pos;
+                    }
+                    top[pos] = {v, d};
+                }
+            };
+
+            for (int r = 0; r < max_r; ++r) {
+                if (r > 0 && cnt == k_) {
+                    double lb = std::numeric_limits<double>::infinity();
+                    if (has_x && cx - r + 1 > 0)      lb = std::min(lb, px - (min_x + double(cx - r + 1) * cell_w));
+                    if (has_x && cx + r - 1 < Gx - 1) lb = std::min(lb, (min_x + double(cx + r) * cell_w) - px);
+                    if (has_y && cy - r + 1 > 0)      lb = std::min(lb, py - (min_y + double(cy - r + 1) * cell_h));
+                    if (has_y && cy + r - 1 < Gy - 1) lb = std::min(lb, (min_y + double(cy + r) * cell_h) - py);
+                    if (!std::isfinite(lb) || lb - margin > top[k_ - 1].dist) break;
+                }
+                if (r == 0) {
+                    scan_cell(cx, cy);
+                } else {
+                    const int x0 = std::max(0, cx - r), x1 = std::min(Gx - 1, cx + r);
+                    if (cy - r >= 0) for (int x = x0; x <= x1; ++x) scan_cell(x, cy - r);
+                    if (cy + r < Gy) for (int x = x0; x <= x1; ++x) scan_cell(x, cy + r);
+                    const int y0 = std::max(0, cy - r + 1), y1 = std::min(Gy - 1, cy + r - 1);
+                    if (cx - r >= 0) for (int y = y0; y <= y1; ++y) scan_cell(cx - r, y);
+                    if (cx + r < Gx) for (int y = y0; y <= y1; ++y) scan_cell(cx + r, y);
+                }
+            }
+            for (int j = 0; j < k_; ++j) near_[std::size_t(i) * k_ + j] = top[j];
+            for (int j = 0; j < ka_; ++j) alpha_near_[std::size_t(i) * ka_ + j] = top[j];
+        }
+    }
+#endif
+
     void build_candidates() {
         if (k_ <= 0) return;
+#ifndef GA_CODINGAME
+        if (!dense_) {
+            build_sparse_grid_candidates();
+            return;
+        }
+#endif
         std::vector<int> cand(n_);
         const bool use_alpha = config_.alpha_candidates && n_ > k_ + 1 && n_ >= 6 && n_ <= 1500;
         if (!use_alpha) {
@@ -1226,22 +1360,40 @@ public:
         n_(validate_args(points.size(), config)),
         k_(std::min(config.neighbours, std::max(0, n_ - 1))),
         ka_(std::min(k_, 8)),
+#ifndef GA_CODINGAME
+        dense_(n_ <= DENSE_LIMIT),
+        integer_distances_(integer_distances),
+#endif
         config_(config),
+#ifndef GA_CODINGAME
+        points_(dense_ ? std::vector<Point>{} : points),
+        dist_(dense_ ? std::size_t(n_) * n_ : 0, 0.0),
+#else
         dist_(std::size_t(n_) * n_, 0.0),
+#endif
         near_(std::size_t(n_) * k_),
         alpha_near_(std::size_t(n_) * ka_)
 #ifndef GA_CODINGAME
         , default_ws_(std::max(1, n_))
 #endif
     {
-        for (auto const& pt : points)
+        double min_x = points[0].x, max_x = points[0].x, min_y = points[0].y, max_y = points[0].y;
+        for (auto const& pt : points) {
             if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) throw std::invalid_argument("non-finite TSP coordinates");
-        for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
-            const double dx = points[i].x - points[j].x, dy = points[i].y - points[j].y;
-            const double m = std::max(std::abs(dx), std::abs(dy));
-            const double d = (m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
-            if (!std::isfinite(d)) throw std::invalid_argument("overflowing TSP distance");
-            dist_[std::size_t(i) * n_ + j] = dist_[std::size_t(j) * n_ + i] = integer_distances ? std::floor(d + 0.5) : d;
+            min_x = std::min(min_x, pt.x); max_x = std::max(max_x, pt.x);
+            min_y = std::min(min_y, pt.y); max_y = std::max(max_y, pt.y);
+        }
+        if (!std::isfinite(std::hypot(max_x - min_x, max_y - min_y)))
+            throw std::invalid_argument("overflowing TSP distance");
+#ifndef GA_CODINGAME
+        if (dense_)
+#endif
+        {
+            for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
+                const double d = euclid_distance(points[i].x - points[j].x, points[i].y - points[j].y);
+                if (!std::isfinite(d)) throw std::invalid_argument("overflowing TSP distance");
+                dist_[std::size_t(i) * n_ + j] = dist_[std::size_t(j) * n_ + i] = integer_distances ? std::floor(d + 0.5) : d;
+            }
         }
         build_candidates();
     }
@@ -1249,7 +1401,22 @@ public:
     Workspace make_workspace() const { return Workspace(std::max(1, n_)); }
 
     std::size_t size() const noexcept { return n_; }
+#ifndef GA_CODINGAME
+    bool is_sparse() const noexcept { return !dense_; }
+    int num_neighbours() const noexcept { return k_; }
+    int neighbour_city(int u, int q) const noexcept { return near_[std::size_t(u) * k_ + q].city; }
+    double neighbour_dist(int u, int q) const noexcept { return near_[std::size_t(u) * k_ + q].dist; }
+    double distance_at(int a, int b) const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        if (__builtin_expect(dense_, 1)) return dist_[std::size_t(a) * n_ + b];
+#else
+        if (dense_) return dist_[std::size_t(a) * n_ + b];
+#endif
+        return pair_distance(a, b);
+    }
+#else
     double distance_at(int a, int b) const noexcept { return dist_[std::size_t(a) * n_ + b]; }
+#endif
     int after(int i) const noexcept { return i + 1 == n_ ? 0 : i + 1; }
     int before(int i) const noexcept { return i == 0 ? n_ - 1 : i - 1; }
 
@@ -1337,9 +1504,9 @@ public:
             if (chosen < 0) {
                 int choices[3] = {-1, -1, -1}; double costs[3] = {INFINITY, INFINITY, INFINITY};
                 const int width = (ordinal % 4 >= 2) ? 3 : 1;
-                const double* row = dist_.data() + std::size_t(current) * n_;
+                const double* row = row_or_null(current);
                 for (int v = 0; v < n_; ++v) if (ws.seen[v] != st) {
-                    const double d = row[v];
+                    const double d = dist_row(row, current, v);
                     for (int s = 0; s < width; ++s) if (d < costs[s]) {
                         for (int t = width - 1; t > s; --t) { costs[t] = costs[t - 1]; choices[t] = choices[t - 1]; }
                         costs[s] = d; choices[s] = v; break;
@@ -1398,7 +1565,7 @@ public:
                 for (int dir = 0; dir < 2 && !moved; ++dir) {
                     const int i = ws.pos[a], ib = dir ? before(i) : after(i), b = x[ib];
                     const double d_ab = distance_at(a, b);
-                    const double* dist_b = dist_.data() + std::size_t(b) * n_;
+                    const double* dist_b = row_or_null(b);
                     for (int q = 0; q < k_; ++q) {
                         const double d_ac = nbs[q].dist;
                         if (d_ac >= d_ab - 1e-10) break;
@@ -1406,7 +1573,7 @@ public:
                         ++ws.stats.opt_attempts;
                         const int c = nbs[q].city, j = ws.pos[c], id = dir ? before(j) : after(j), d = x[id];
                         if (c == b || d == a) continue;
-                        const double delta = d_ac + dist_b[d] - d_ab - distance_at(c, d);
+                        const double delta = d_ac + dist_row(dist_b, b, d) - d_ab - distance_at(c, d);
                         if (delta < -1e-10) {
                             cost += delta;
                             flip_arc(x, ws, dir ? ib : i, dir ? id : j);
