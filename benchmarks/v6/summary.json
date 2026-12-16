@@ -1,14 +1,14 @@
 {
-  "provenance_headers_digest": "4874f32d53cc825df9aa82c7b238e913ce2a69fddba6b30b64129453e280ff79",
-  "provenance_sources_digest": "b0b69de1cb806cc828ae5d22e1ba988dd090eab9c483a9b5c0ec8cc8374a2a34",
-  "tsp_sha256": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",
+  "provenance_headers_digest": "421f346eb4675dc95e39eda7f1620fd06e69cee3a09a45ecaae86ae88bb8fa68",
+  "provenance_sources_digest": "f7d32c453005a13633c359d2f3270b4ffcc66f72d62c4f5870dded9804acca50",
+  "tsp_sha256": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
   "binaries_sha256": {
-    "tsp": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",
-    "pfsp": "e9573e5e6db6bb5e03ce7053cd35a2db31b71099057bf2a850b98f4cc0af5404",
-    "vrptw": "1c03c2ddcaa3cf7200f20dc2ae727cc950e9c64cebd4d2b18255703d61138170",
-    "gcp": "283b9f4dea2a83ba3775bfdf64239cb0b98528651a5fc573317995875fde3294",
-    "ranking": "16bfc6d3d4a12f0b28b623741192ecbcf5220cd15b4d38e6459a8ed0673e7036",
-    "surrogate": "0cc6c165475e3f3739f5e6585e5e9fe19015487eea8bb5a6a11430a3143766b4"
+    "tsp": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
+    "pfsp": "10e8aac89cc7132ea7a182b2e02650cafa699d92c0fbec8cfc6b3b47e3b39e45",
+    "vrptw": "f307687e1133781b77541f8e2d54e27c8d9db235e1648ddb8c7d66a0e18370ee",
+    "gcp": "21c79c3a8d3ae3d463a12d4d790f8f720cf74c0685ad0139018345c65078be0d",
+    "ranking": "ac95db668851879eda0aade71d4cadd47351ed753b923d0a1fac949a54ed3ab2",
+    "surrogate": "800bcdc172d36203a7267a6bdc8e30dbde48870de5c257282b2b7bfa078b3956"
   },
   "standalone_bytes": 99503,
   "sparse_tsp": [
@@ -21,7 +21,7 @@
       "local_mean": 373122.1019777985,
       "ga_mean": 367977.10361724475,
       "mean_gain_percent": 1.3788492845298668,
-      "mean_gpx_success": 452.6666666666667,
+      "mean_gpx_success": 456.6666666666667,
       "sparse": true,
       "zero_hot_allocations": true
     },
@@ -34,7 +34,7 @@
       "local_mean": 469456.4557155366,
       "ga_mean": 466042.64543662366,
       "mean_gain_percent": 0.7271452713649448,
-      "mean_gpx_success": 323,
+      "mean_gpx_success": 321.6666666666667,
       "sparse": true,
       "zero_hot_allocations": true
     }
@@ -87,13 +87,13 @@
       "capacity": 160,
       "seconds": 0.6,
       "seeds": 5,
-      "full_mean_dist": 1518.8806281811067,
+      "full_mean_dist": 1519.3005134817388,
       "full_min_dist": 1517.8069307233773,
       "full_mean_routes": 12,
       "feasible_runs": 5,
       "no_ls_mean_dist": 1749.061836155119,
       "no_ls_feasible_runs": 5,
-      "mean_gain_percent": 13.121564646549619,
+      "mean_gain_percent": 13.097697770558122,
       "zero_hot_allocations": true
     }
   ],

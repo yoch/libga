@@ -1,7 +1,7 @@
 {
-  "binary_sha256": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",
+  "binary_sha256": "75919466e872fa0c1c3a44de4810c541026097d6b04426c990eaca9bb5ae1c19",
   "standalone_sha256": "3939c194ba156dbbf6d1bc1470df7cef1502606892c621c26846fb53dc621109",
-  "cpp_tests": "Test project build\n    Start 1: correctness\n1/3 Test #1: correctness ......................   Passed    2.81 sec\n    Start 2: audit\n2/3 Test #2: audit ............................   Passed    0.18 sec\n    Start 3: multitu\n3/3 Test #3: multitu ..........................   Passed    0.00 sec\n\n100% tests passed out of 3\n\nTotal Test time (real) =   2.99 sec\n",
+  "cpp_tests": "Test project build\n    Start 1: correctness\n1/3 Test #1: correctness ......................   Passed    2.89 sec\n    Start 2: audit\n2/3 Test #2: audit ............................   Passed    0.79 sec\n    Start 3: multitu\n3/3 Test #3: multitu ..........................   Passed    0.00 sec\n\n100% tests passed out of 3\n\nTotal Test time (real) =   3.69 sec\n",
   "fixed_work": {
     "repeats": 10,
     "seed": 611,

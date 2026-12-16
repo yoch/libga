@@ -14,6 +14,12 @@ enum class TargetTransform {
     standardized   // Classical z-score standardization (y - mean) / std
 };
 
+enum class FitStatus : std::uint8_t {
+    success = 0,
+    numerical_failure = 1,
+    cancelled = 2
+};
+
 struct SurrogateConfig {
     std::size_t max_archive = 96;       // Preallocated GP archive capacity (Cholesky O(M^3/3) stays < 50 us)
     TargetTransform transform = TargetTransform::rank_normal;
@@ -107,8 +113,9 @@ private:
     std::uint64_t step_ = 0, samples_since_fit_ = 0;
     SurrogateConfig cfg_;
     bool fitted_ = false;
+    FitStatus last_fit_status_ = FitStatus::numerical_failure;
     double y_min_warped_ = 0.0;
-    double active_nugget_ = 1e-5;
+    double active_nugget_ = 0.0;
 
     std::vector<double> lo_, hi_, span_;
     std::vector<double> u_arch_;       // [cap_ * d_] normalized archive coordinates in [0, 1]^d
@@ -181,7 +188,9 @@ public:
         step_ = 0;
         samples_since_fit_ = 0;
         fitted_ = false;
+        last_fit_status_ = FitStatus::numerical_failure;
         y_min_warped_ = 0.0;
+        active_nugget_ = 0.0;
         std::fill(alpha_.begin(), alpha_.end(), 0.0);
         const double init_ell = std::sqrt(double(d_)) * 0.35;
         for (std::size_t j = 0; j < d_; ++j) {
@@ -203,7 +212,9 @@ public:
     bool ready() const noexcept { return fitted_ && m_fit_ >= 4; }
     // True strictly when fitted on all currently recorded samples (zero pending samples since last fit()).
     bool fresh() const noexcept { return fitted_ && m_fit_ >= 4 && samples_since_fit_ == 0; }
-    double active_nugget() const noexcept { return active_nugget_; }
+    // Exact committed nugget of the active fitted snapshot when ready(), or 0.0 when !ready().
+    double active_nugget() const noexcept { return ready() ? active_nugget_ : 0.0; }
+    FitStatus last_fit_status() const noexcept { return last_fit_status_; }
 
     // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations on valid inputs.
     // Finite coordinates outside [lo, hi] are clamped to box boundaries; non-finite coordinates or targets throw domain_error.
@@ -243,20 +254,33 @@ public:
     }
 
     // Fits rank-warped targets, ARD lengthscales, and Cholesky factorization in place. Zero allocations.
-    bool fit() noexcept {
-        auto fail_fit = [&]() noexcept -> bool {
+    // Cooperative cancellation contract (fit_with_cancel / fit_status / fit):
+    // - Pre-invalidation phases (entry, target sort/transform, ARD lengthscales into ell_) never mutate the
+    //   active snapshot (inv_ell_, u_fit_scaled_, L_, inv_L_diag_, alpha_, y_min_warped_, active_nugget_):
+    //   cancelling before invalidation leaves any prior fitted snapshot 100% bit-exact intact.
+    // - Once in-place snapshot buffers begin updating, fitted_ is cleared (m_fit_ = 0, active_nugget_ = 0.0)
+    //   and checkpoints cover scaling, Cholesky rows, forward solve, backward solve, and pre-commit.
+    //   Cancelling or failing after invalidation leaves ready() == false, fitted_size() == 0, active_nugget() == 0.0.
+    // - Non-timed budgets (or budget == nullptr) perform zero clock reads (bit-exact work behavior).
+    template<class CancelFn>
+    FitStatus fit_with_cancel(CancelFn&& is_cancelled) noexcept {
+        auto fail_fit = [&](FitStatus st) noexcept -> FitStatus {
             fitted_ = false;
             m_fit_ = 0;
             y_min_warped_ = 0.0;
+            active_nugget_ = 0.0;
             std::fill(alpha_.begin(), alpha_.end(), 0.0);
-            return false;
+            last_fit_status_ = st;
+            return st;
         };
-        if (m_ < 4) return fail_fit();
+        if (m_ < 4) return fail_fit(FitStatus::numerical_failure);
+        if (is_cancelled()) { last_fit_status_ = FitStatus::cancelled; return FitStatus::cancelled; }
 
         std::iota(order_.begin(), order_.begin() + m_, 0);
         std::sort(order_.begin(), order_.begin() + m_, [&](std::size_t a, std::size_t b) {
             return y_oriented_[a] == y_oriented_[b] ? a < b : y_oriented_[a] < y_oriented_[b];
         });
+        if (is_cancelled()) { last_fit_status_ = FitStatus::cancelled; return FitStatus::cancelled; }
 
         if (cfg_.transform == TargetTransform::rank_normal) {
             std::size_t r = 0;
@@ -313,14 +337,21 @@ public:
         }
 
         for (std::size_t i = 0; i < m_; ++i) {
-            if (!std::isfinite(y_warped_[i])) return fail_fit();
+            if (!std::isfinite(y_warped_[i])) return fail_fit(FitStatus::numerical_failure);
         }
-        y_min_warped_ = y_warped_[order_[0]];
+        const double new_y_min = y_warped_[order_[0]];
+        if (is_cancelled()) { last_fit_status_ = FitStatus::cancelled; return FitStatus::cancelled; }
 
+        // ARD lengthscales write only to ell_ (not read by predict()), so cancelling here still preserves any prior snapshot.
         const double base_scale = std::sqrt(double(d_));
         if (cfg_.ard_lengthscales && m_ >= 6) {
             const std::size_t top_m = std::max<std::size_t>(4, m_ / 2);
+            const std::size_t ard_chk_mask = (m_ >= 128) ? 0 : 3;
             for (std::size_t j = 0; j < d_; ++j) {
+                if ((j & ard_chk_mask) == ard_chk_mask && is_cancelled()) {
+                    last_fit_status_ = FitStatus::cancelled;
+                    return FitStatus::cancelled;
+                }
                 double mu = 0.0;
                 for (std::size_t r = 0; r < top_m; ++r) mu += u_arch_[order_[r] * d_ + j];
                 mu /= double(top_m);
@@ -335,19 +366,30 @@ public:
         } else {
             std::fill(ell_.begin(), ell_.end(), 0.35 * base_scale);
         }
+        if (is_cancelled()) { last_fit_status_ = FitStatus::cancelled; return FitStatus::cancelled; }
+
+        // Explicitly invalidate old snapshot before mutating in-place fitted buffers.
+        fitted_ = false;
+        m_fit_ = 0;
+        active_nugget_ = 0.0;
 
         for (std::size_t j = 0; j < d_; ++j) inv_ell_[j] = 1.0 / ell_[j];
+        const std::size_t scale_chk_mask = (d_ >= 32) ? 7 : 31;
         for (std::size_t i = 0; i < m_; ++i) {
+            if ((i & scale_chk_mask) == scale_chk_mask && is_cancelled()) return fail_fit(FitStatus::cancelled);
             const double* ui = u_arch_.data() + i * d_;
             double* si = u_fit_scaled_.data() + i * d_;
             for (std::size_t j = 0; j < d_; ++j) si[j] = ui[j] * inv_ell_[j];
         }
 
+        const std::size_t row_chk_mask = (m_ >= 256) ? 3 : 15;
         double nug = std::max(1e-9, cfg_.nugget);
         bool spd_ok = false;
         for (int attempt = 0; attempt < 6 && !spd_ok; ++attempt) {
+            if (is_cancelled()) return fail_fit(FitStatus::cancelled);
             spd_ok = true;
             for (std::size_t i = 0; i < m_; ++i) {
+                if ((i & row_chk_mask) == row_chk_mask && is_cancelled()) return fail_fit(FitStatus::cancelled);
                 const double* si = u_fit_scaled_.data() + i * d_;
                 double* Li = L_.data() + i * cap_;
                 for (std::size_t j = 0; j <= i; ++j) {
@@ -367,29 +409,48 @@ public:
             }
             if (!spd_ok) nug *= 10.0;
         }
-        if (!spd_ok) return fail_fit();
-        active_nugget_ = nug;
+        if (!spd_ok) return fail_fit(FitStatus::numerical_failure);
 
+        const std::size_t tri_chk_mask = (m_ >= 256) ? 15 : 31;
+        if (is_cancelled()) return fail_fit(FitStatus::cancelled);
         double* vq = default_q_.v_q.data();
         for (std::size_t i = 0; i < m_; ++i) {
+            if ((i & tri_chk_mask) == tri_chk_mask && is_cancelled()) return fail_fit(FitStatus::cancelled);
             const double* Li = L_.data() + i * cap_;
             double s = y_warped_[i];
             for (std::size_t k = 0; k < i; ++k) s -= Li[k] * vq[k];
             const double vi = s * inv_L_diag_[i];
-            if (!std::isfinite(vi)) return fail_fit();
+            if (!std::isfinite(vi)) return fail_fit(FitStatus::numerical_failure);
             vq[i] = vi;
         }
         for (std::size_t ii = m_; ii-- > 0;) {
+            if ((ii & tri_chk_mask) == 0 && is_cancelled()) return fail_fit(FitStatus::cancelled);
             double s = vq[ii];
             for (std::size_t k = ii + 1; k < m_; ++k) s -= L_[k * cap_ + ii] * alpha_[k];
             const double ai = s * inv_L_diag_[ii];
-            if (!std::isfinite(ai)) return fail_fit();
+            if (!std::isfinite(ai)) return fail_fit(FitStatus::numerical_failure);
             alpha_[ii] = ai;
         }
+        if (is_cancelled()) return fail_fit(FitStatus::cancelled);
+
+        y_min_warped_ = new_y_min;
+        active_nugget_ = nug;
         m_fit_ = m_;
         samples_since_fit_ = 0;
         fitted_ = true;
-        return true;
+        last_fit_status_ = FitStatus::success;
+        return FitStatus::success;
+    }
+
+    FitStatus fit_status(Budget* budget = nullptr) noexcept {
+        if (!budget || !budget->is_timed()) {
+            return fit_with_cancel([]() noexcept { return false; });
+        }
+        return fit_with_cancel([&]() noexcept { return budget->deadline_expired(); });
+    }
+
+    bool fit(Budget* budget = nullptr) noexcept {
+        return fit_status(budget) == FitStatus::success;
     }
 
     // Thread-safe const posterior (mean, latent_std) using explicit QueryScratch. Zero allocations on valid inputs.
@@ -481,6 +542,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     bool lhs_built_ = false;
     bool has_best_ = false;
     bool improved_since_fit_ = false;
+    bool fallback_next_step_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -496,8 +558,12 @@ public:
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
     std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_fit_aborts = 0;
+    std::uint64_t gp_fit_failures_ = 0;
     std::uint64_t gp_snapshot_age_sum = 0;
     std::uint64_t gp_screen_steps = 0;
+    std::uint64_t abandoned_steps = 0;
+    std::uint64_t fallback_evals = 0; // Evaluation-level fallback count after an aborted timed GP/screening step
 
     BayesOpt(ContinuousProblem& problem, std::uint64_t seed, BayesOptConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -520,6 +586,7 @@ public:
     }
 
     void run(Budget& budget) {
+        budget.reset_poll();
         if (!lhs_built_) {
             gp_.reset(problem_);
             for (std::size_t d = 0; d < n_; ++d) {
@@ -538,9 +605,9 @@ public:
         }
 
         while (init_done_ < init_n_) {
-            if (init_done_ > 0 && !budget.tick()) return;
-            if (init_done_ == 0) (void)budget.tick();
             View<const double> xi{lhs_grid_.data() + init_done_ * n_, n_};
+            if (init_done_ > 0 && !budget.evaluation_tick()) return;
+            if (init_done_ == 0) (void)budget.evaluation_tick();
             const double sc = problem_.evaluate(xi);
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite BayesOpt fitness");
             ++evaluations;
@@ -555,15 +622,28 @@ public:
 
         const double dycors_prob = std::min(1.0, 12.0 / double(n_));
 
-        while (!budget.stopped() && budget.tick()) {
-            if (gp_.size() >= 4 &&
+        while (!budget.stopped()) {
+            const bool bypass_surr = fallback_next_step_;
+            if (!bypass_surr && gp_.size() >= 4 &&
                 (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval ||
                  (cfg_.refit_on_improvement && improved_since_fit_))) {
                 ++gp_fit_attempts;
-                if (gp_.fit()) ++gp_fits;
-                improved_since_fit_ = false;
+                const FitStatus fst = gp_.fit_status(&budget);
+                if (fst == FitStatus::success) {
+                    ++gp_fits;
+                    improved_since_fit_ = false;
+                } else if (fst == FitStatus::cancelled) {
+                    fallback_next_step_ = true;
+                    ++gp_fit_aborts;
+                    ++abandoned_steps;
+                    return;
+                } else {
+                    ++gp_fit_failures_;
+                    improved_since_fit_ = false;
+                }
             }
-            if (gp_.ready()) {
+            if (!bypass_surr && budget.deadline_expired()) { fallback_next_step_ = true; ++abandoned_steps; return; }
+            if (!bypass_surr && gp_.ready()) {
                 gp_snapshot_age_sum += gp_.samples_since_fit();
                 ++gp_screen_steps;
             }
@@ -572,7 +652,14 @@ public:
             double best_acq = -std::numeric_limits<double>::infinity();
             bool have_win = false;
 
-            for (std::size_t c = 0; c < cfg_.candidates_per_step; ++c) {
+            const std::size_t n_cand = bypass_surr ? 1 : cfg_.candidates_per_step;
+            const std::size_t screen_mask = (gp_.fitted_size() >= 256) ? 0 : ((gp_.fitted_size() >= 96) ? 3 : 15);
+            for (std::size_t c = 0; c < n_cand; ++c) {
+                if (!bypass_surr && (c & screen_mask) == screen_mask && budget.deadline_expired()) {
+                    fallback_next_step_ = true;
+                    ++abandoned_steps;
+                    return;
+                }
                 const bool local_tr = (c < (cfg_.candidates_per_step * 3) / 4);
                 if (local_tr) {
                     std::size_t changed = 0;
@@ -598,18 +685,30 @@ public:
                     }
                 }
 
-                const double acq = use_ei ? gp_.expected_improvement({cand_.data(), n_})
-                                          : -gp_.lcb({cand_.data(), n_}, kappa);
-                ++surrogate_queries;
-                if (!have_win || (std::isfinite(acq) && acq > best_acq)) {
-                    best_acq = std::isfinite(acq) ? acq : best_acq;
+                if (bypass_surr) {
                     have_win = true;
                     copy(View<const double>{cand_.data(), n_}, View<double>{win_cand_.data(), n_});
+                } else {
+                    const double acq = use_ei ? gp_.expected_improvement({cand_.data(), n_})
+                                              : -gp_.lcb({cand_.data(), n_}, kappa);
+                    ++surrogate_queries;
+                    if (!have_win || (std::isfinite(acq) && acq > best_acq)) {
+                        best_acq = std::isfinite(acq) ? acq : best_acq;
+                        have_win = true;
+                        copy(View<const double>{cand_.data(), n_}, View<double>{win_cand_.data(), n_});
+                    }
                 }
             }
 
+            if (!budget.evaluation_tick()) {
+                if (budget.deadline_expired()) fallback_next_step_ = true;
+                ++abandoned_steps;
+                return;
+            }
             const double sc = problem_.evaluate({win_cand_.data(), n_});
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite BayesOpt candidate fitness");
+            if (bypass_surr) ++fallback_evals;
+            fallback_next_step_ = false;
             ++evaluations;
             gp_.add_sample({win_cand_.data(), n_}, orient(sc));
 
@@ -637,7 +736,7 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
-    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
@@ -667,6 +766,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     std::size_t gen_cursor_ = 0, gen_n_succ_ = 0;
     double gen_max_gain_ = 0.0;
     bool gp_ready_init_ = false, gen_sorted_ = false, lpsr_started_ = false, has_best_ = false, improved_since_fit_ = false;
+    bool fallback_next_step_ = false, init_cand_ready_ = false;
     RankGpModel gp_;
     std::vector<double> pop_, next_pop_, archive_, cand_, win_trial_, fitness_, next_fitness_;
     std::vector<double> mem_f_, mem_cr_, s_f_, s_cr_, weights_;
@@ -731,8 +831,13 @@ public:
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
     std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_fit_aborts = 0;
+    std::uint64_t gp_fit_failures_ = 0;
     std::uint64_t gp_snapshot_age_sum = 0;
     std::uint64_t gp_screen_steps = 0;
+    std::uint64_t abandoned_steps = 0;
+    std::uint64_t fallback_evals = 0;       // Evaluation-level fallback count after an aborted timed GP/screening step
+    std::uint64_t fallback_generations = 0; // Generation-level refit bypass count when refit_interval == 0 aborts at gen start
 
     SurrogateLShade(ContinuousProblem& problem, std::uint64_t seed, SurrogateLShadeConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -760,6 +865,7 @@ public:
     }
 
     void run(Budget& budget) {
+        budget.reset_poll();
         if (!gp_ready_init_) {
             gp_.reset(problem_);
             gp_ready_init_ = true;
@@ -767,14 +873,19 @@ public:
         const std::size_t min_p = std::min(max_pop_, std::max<std::size_t>(4, cfg_.base.min_pop));
 
         while (init_done_ < max_pop_) {
-            if (init_done_ > 0 && !budget.tick()) break;
-            if (init_done_ == 0) (void)budget.tick();
+            if (init_done_ > 0 && budget.stopped()) break;
             const std::size_t i = init_done_;
             auto xi = indiv(pop_, i);
-            for (std::size_t d = 0; d < n_; ++d) {
-                const double lo = problem_.lower(d), hi = problem_.upper(d);
-                xi[d] = lo + rng_.unit() * (hi - lo);
+            if (!init_cand_ready_) {
+                for (std::size_t d = 0; d < n_; ++d) {
+                    const double lo = problem_.lower(d), hi = problem_.upper(d);
+                    xi[d] = lo + rng_.unit() * (hi - lo);
+                }
+                init_cand_ready_ = true;
             }
+            if (init_done_ > 0 && !budget.evaluation_tick()) break;
+            if (init_done_ == 0) (void)budget.evaluation_tick();
+            init_cand_ready_ = false;
             const double sc = problem_.evaluate(readonly(xi));
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite SurrogateLShade fitness");
             fitness_[i] = sc;
@@ -794,9 +905,25 @@ public:
         while (!budget.stopped()) {
             if (!gen_sorted_) {
                 if (cfg_.refit_interval == 0 && gp_.size() >= 4 && !gp_.fresh()) {
-                    ++gp_fit_attempts;
-                    if (gp_.fit()) ++gp_fits;
-                    improved_since_fit_ = false;
+                    if (fallback_next_step_) {
+                        // Generation-level refit bypass: defer per-generation refit after an aborted timed fit.
+                        ++fallback_generations;
+                    } else {
+                        ++gp_fit_attempts;
+                        const FitStatus fst = gp_.fit_status(&budget);
+                        if (fst == FitStatus::success) {
+                            ++gp_fits;
+                            improved_since_fit_ = false;
+                        } else if (fst == FitStatus::cancelled) {
+                            fallback_next_step_ = true;
+                            ++gp_fit_aborts;
+                            ++abandoned_steps;
+                            break;
+                        } else {
+                            ++gp_fit_failures_;
+                            improved_since_fit_ = false;
+                        }
+                    }
                 }
                 std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
                 std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
@@ -811,20 +938,33 @@ public:
                 std::min(cur_pop_, detail::safe_round_size(cfg_.base.p_best_rate * double(cur_pop_), cur_pop_)));
 
             for (; gen_cursor_ < cur_pop_; ++gen_cursor_) {
-                if (!budget.tick()) break;
+                if (budget.stopped()) break;
                 const std::size_t i = gen_cursor_;
-                if (gp_.size() >= 4) {
+                const bool bypass_surr = fallback_next_step_;
+                if (!bypass_surr && gp_.size() >= 4) {
                     const bool need_refit =
                         (cfg_.refit_interval > 0 && (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval))
                         || (cfg_.refit_on_improvement && improved_since_fit_);
                     if (need_refit) {
                         ++gp_fit_attempts;
-                        if (gp_.fit()) ++gp_fits;
-                        improved_since_fit_ = false;
+                        const FitStatus fst = gp_.fit_status(&budget);
+                        if (fst == FitStatus::success) {
+                            ++gp_fits;
+                            improved_since_fit_ = false;
+                        } else if (fst == FitStatus::cancelled) {
+                            fallback_next_step_ = true;
+                            ++gp_fit_aborts;
+                            ++abandoned_steps;
+                            break;
+                        } else {
+                            ++gp_fit_failures_;
+                            improved_since_fit_ = false;
+                        }
                     }
                 }
+                if (!bypass_surr && budget.deadline_expired()) { fallback_next_step_ = true; ++abandoned_steps; break; }
                 const auto xi = indiv(pop_, i);
-                const bool use_surr = gp_.ready() && cfg_.pre_candidates > 1 && (rng_.unit() >= cfg_.epsilon_random);
+                const bool use_surr = !bypass_surr && gp_.ready() && cfg_.pre_candidates > 1 && (rng_.unit() >= cfg_.epsilon_random);
                 if (use_surr) {
                     gp_snapshot_age_sum += gp_.samples_since_fit();
                     ++gp_screen_steps;
@@ -835,7 +975,13 @@ public:
                 double best_lcb = std::numeric_limits<double>::infinity();
                 bool have_win = false;
 
+                const std::size_t screen_mask = (gp_.fitted_size() >= 256) ? 0 : ((gp_.fitted_size() >= 96) ? 3 : 15);
+                bool aborted_screen = false;
                 for (std::size_t tc = 0; tc < n_trials; ++tc) {
+                    if (use_surr && (tc & screen_mask) == screen_mask && budget.deadline_expired()) {
+                        aborted_screen = true;
+                        break;
+                    }
                     const std::size_t r_mem = rng_.index(mem_f_.size());
                     double F = 0.0;
                     for (int tries = 0; tries < 64 && F <= 0.0; ++tries) F = rng_.cauchy(mem_f_[r_mem], 0.1);
@@ -890,8 +1036,16 @@ public:
                     }
                 }
 
+                if (aborted_screen) { fallback_next_step_ = true; ++abandoned_steps; break; }
+                if (!budget.evaluation_tick()) {
+                    if (budget.deadline_expired()) fallback_next_step_ = true;
+                    ++abandoned_steps;
+                    break;
+                }
                 const double f_trial = problem_.evaluate({win_trial_.data(), n_});
                 if (!std::isfinite(f_trial)) throw std::domain_error("nonfinite SurrogateLShade trial fitness");
+                if (bypass_surr) ++fallback_evals;
+                fallback_next_step_ = false;
                 ++evaluations;
                 gp_.add_sample({win_trial_.data(), n_}, orient(f_trial));
 
@@ -987,7 +1141,7 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
-    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     std::size_t population_size() const noexcept { return lpsr_started_ ? cur_pop_ : init_done_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
@@ -1019,6 +1173,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     double best_score_;
     std::uint64_t gen_ = 0;
     bool initialized_ = false, pool_drawn_ = false, gen_used_surr_ = false, has_best_ = false;
+    bool fallback_next_step_ = false, gen_is_fallback_ = false, cand_ready_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -1034,8 +1189,13 @@ public:
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
     std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_fit_aborts = 0;
+    std::uint64_t gp_fit_failures_ = 0;
     std::uint64_t gp_snapshot_age_sum = 0;
     std::uint64_t gp_screen_steps = 0;
+    std::uint64_t abandoned_steps = 0;
+    std::uint64_t fallback_evals = 0;       // Evaluations executed inside generation-level fallback generations
+    std::uint64_t fallback_generations = 0; // Full generations run without surrogate after an aborted timed GP/screening step
 
     SurrogateSepCmaEs(ContinuousProblem& problem, std::uint64_t seed, SurrogateSepCmaConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed),
@@ -1060,6 +1220,7 @@ public:
     }
 
     void run(Budget& budget) {
+        budget.reset_poll();
         if (!initialized_) {
             gp_.reset(problem_);
             core_.init_state(rng_);
@@ -1069,52 +1230,96 @@ public:
         while (!budget.stopped() || evaluations == 0) {
             if (!pool_drawn_) {
                 gen_used_surr_ = false;
+                gen_is_fallback_ = false;
+                const bool bypass_surr = fallback_next_step_;
                 if (gen_ >= 1 && pool_sz_ > core_.lambda_ && gp_.size() >= 4) {
-                    ++gp_fit_attempts;
-                    if (gp_.fit()) {
-                        gen_used_surr_ = true;
-                        ++gp_fits;
-                        gp_snapshot_age_sum += gp_.samples_since_fit();
-                        ++gp_screen_steps;
+                    if (bypass_surr) {
+                        // Generation-level fallback: run this entire generation with lazy unscreened CMA sampling
+                        // so eff_chi and CMA selection statistics remain mathematically consistent.
+                        gen_is_fallback_ = true;
+                        ++fallback_generations;
+                        fallback_next_step_ = false;
+                    } else {
+                        ++gp_fit_attempts;
+                        const FitStatus fst = gp_.fit_status(&budget);
+                        if (fst == FitStatus::success) {
+                            gen_used_surr_ = true;
+                            ++gp_fits;
+                        } else if (fst == FitStatus::cancelled && evaluations > 0) {
+                            fallback_next_step_ = true;
+                            ++gp_fit_aborts;
+                            ++abandoned_steps;
+                            break;
+                        } else if (fst == FitStatus::numerical_failure) {
+                            ++gp_fit_failures_;
+                        }
+                        if (evaluations > 0 && budget.deadline_expired()) {
+                            fallback_next_step_ = true;
+                            ++abandoned_steps;
+                            break;
+                        }
+                        if (gen_used_surr_) {
+                            gp_snapshot_age_sum += gp_.samples_since_fit();
+                            ++gp_screen_steps;
+                        }
                     }
                 }
-                const std::size_t draw_cnt = gen_used_surr_ ? pool_sz_ : core_.lambda_;
-
-                for (std::size_t p = 0; p < draw_cnt; ++p) {
-                    double* up = pool_u_.data() + p * core_.n_;
-                    double* xp = pool_samples_.data() + p * core_.n_;
-                    core_.sample_point(rng_, up, xp);
-                    if (gen_used_surr_) {
+                if (gen_used_surr_) {
+                    const std::size_t screen_mask = (gp_.fitted_size() >= 256) ? 0 : ((gp_.fitted_size() >= 96) ? 3 : 15);
+                    bool aborted = false;
+                    for (std::size_t p = 0; p < pool_sz_; ++p) {
+                        if (evaluations > 0 && (p & screen_mask) == screen_mask && budget.deadline_expired()) {
+                            aborted = true;
+                            break;
+                        }
+                        double* up = pool_u_.data() + p * core_.n_;
+                        double* xp = pool_samples_.data() + p * core_.n_;
+                        core_.sample_point(rng_, up, xp);
                         pool_lcb_[p] = gp_.lcb({xp, core_.n_});
                         ++surrogate_queries;
+                        pool_order_[p] = p;
                     }
-                    pool_order_[p] = p;
-                }
+                    if (aborted) { fallback_next_step_ = true; ++abandoned_steps; break; }
 
-                if (gen_used_surr_) {
                     std::partial_sort(pool_order_.begin(), pool_order_.begin() + (core_.lambda_ - 1),
-                                      pool_order_.begin() + draw_cnt, [&](std::size_t a, std::size_t b) {
+                                      pool_order_.begin() + pool_sz_, [&](std::size_t a, std::size_t b) {
                         return pool_lcb_[a] == pool_lcb_[b] ? a < b : pool_lcb_[a] < pool_lcb_[b];
                     });
-                    const std::size_t rand_pick = (core_.lambda_ - 1) + rng_.index(draw_cnt - (core_.lambda_ - 1));
+                    const std::size_t rand_pick = (core_.lambda_ - 1) + rng_.index(pool_sz_ - (core_.lambda_ - 1));
                     std::swap(pool_order_[core_.lambda_ - 1], pool_order_[rand_pick]);
                 }
                 pool_drawn_ = true;
                 gen_cursor_ = 0;
+                if (!bypass_surr && evaluations > 0 && budget.deadline_expired()) {
+                    ++abandoned_steps;
+                    break;
+                }
             }
 
             for (; gen_cursor_ < core_.lambda_; ++gen_cursor_) {
-                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.tick();
-                else if (!budget.tick()) break;
-                const std::size_t src_idx = pool_order_[gen_cursor_];
-                const double* src_u = pool_u_.data() + src_idx * core_.n_;
-                const double* src_x = pool_samples_.data() + src_idx * core_.n_;
+                if (!(evaluations == 0 && gen_cursor_ == 0) && budget.stopped()) break;
                 double* uk = samples_u_.data() + gen_cursor_ * core_.n_;
-                copy(View<const double>{src_u, core_.n_}, View<double>{uk, core_.n_});
-                copy(View<const double>{src_x, core_.n_}, View<double>{cur_x_.data(), core_.n_});
+                if (!cand_ready_) {
+                    if (gen_used_surr_) {
+                        const std::size_t src_idx = pool_order_[gen_cursor_];
+                        const double* src_u = pool_u_.data() + src_idx * core_.n_;
+                        const double* src_x = pool_samples_.data() + src_idx * core_.n_;
+                        copy(View<const double>{src_u, core_.n_}, View<double>{uk, core_.n_});
+                        copy(View<const double>{src_x, core_.n_}, View<double>{cur_x_.data(), core_.n_});
+                    } else {
+                        // Lazy per-candidate sampling when surrogate screening is inactive (including gen 0 and fallback gens):
+                        // exact same RNG order under work budgets, zero wasted draws on expired initial deadlines.
+                        core_.sample_point(rng_, uk, cur_x_.data());
+                    }
+                    cand_ready_ = true;
+                }
+                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.evaluation_tick();
+                else if (!budget.evaluation_tick()) break;
+                cand_ready_ = false;
 
                 const double sc = problem_.evaluate(View<const double>{cur_x_.data(), core_.n_});
                 if (!std::isfinite(sc)) throw std::domain_error("nonfinite SurrogateSepCmaEs fitness");
+                if (gen_is_fallback_) ++fallback_evals;
                 fitness_[gen_cursor_] = sc;
                 ++evaluations;
                 gp_.add_sample({cur_x_.data(), core_.n_}, orient(sc));
@@ -1140,7 +1345,7 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
-    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     std::uint64_t generations() const noexcept { return gen_; }
     std::size_t lambda() const noexcept { return core_.lambda_; }

@@ -191,6 +191,9 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     bool gen_sorted_ = false;
     bool lpsr_started_ = false;
     bool has_best_ = false;
+    bool init_cand_ready_ = false;
+    bool trial_ready_ = false;
+    double pending_f_ = 0.5, pending_cr_ = 0.8;
     std::vector<double> pop_, next_pop_, archive_, trial_, fitness_, next_fitness_;
     std::vector<double> mem_f_, mem_cr_, s_f_, s_cr_, weights_;
     std::vector<std::size_t> order_;
@@ -272,16 +275,24 @@ public:
                                                      : -std::numeric_limits<double>::infinity()) {}
 
     void run(Budget& budget) {
+        budget.reset_poll();
         const std::size_t min_p = std::min(max_pop_, std::max<std::size_t>(4, cfg_.min_pop));
         // Resumable population initialization within box bounds (overflow-safe for arbitrary finite lo <= hi).
+        // Candidate generation completes before budget.evaluation_tick() so the cooperative deadline check
+        // immediately precedes problem_.evaluate(), while init_cand_ready_ preserves bit-exact resume.
         for (std::size_t i = initialized_; i < max_pop_; ++i) {
-            if (i > 0 && !budget.tick()) break;
-            if (i == 0) (void)budget.tick();
+            if (i > 0 && budget.stopped()) break;
             auto xi = indiv(pop_, i);
-            for (std::size_t d = 0; d < n_; ++d) {
-                const double lo = problem_.lower(d), hi = problem_.upper(d);
-                xi[d] = safe_lerp(lo, hi, rng_.unit());
+            if (!init_cand_ready_) {
+                for (std::size_t d = 0; d < n_; ++d) {
+                    const double lo = problem_.lower(d), hi = problem_.upper(d);
+                    xi[d] = safe_lerp(lo, hi, rng_.unit());
+                }
+                init_cand_ready_ = true;
             }
+            if (i > 0 && !budget.evaluation_tick()) break;
+            if (i == 0) (void)budget.evaluation_tick();
+            init_cand_ready_ = false;
             const double sc = problem_.evaluate(readonly(xi));
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite LShade fitness");
             fitness_[i] = sc;
@@ -310,52 +321,61 @@ public:
                 std::min(cur_pop_, safe_round_size(cfg_.p_best_rate * double(cur_pop_), cur_pop_)));
 
             for (; gen_cursor_ < cur_pop_; ++gen_cursor_) {
-                if (!budget.tick()) break;
+                if (budget.stopped()) break;
                 const std::size_t i = gen_cursor_;
-                const std::size_t r_mem = rng_.index(mem_f_.size());
-                const double mu_f = mem_f_[r_mem];
-                const double mu_cr = mem_cr_[r_mem];
-
-                double F = 0.0;
-                for (int tries = 0; tries < 64 && F <= 0.0; ++tries) F = rng_.cauchy(mu_f, 0.1);
-                if (F <= 0.0 || !std::isfinite(F)) F = clamp_box(mu_f, 0.05, 1.0);
-                if (F > 1.0) F = 1.0;
-
-                double CR = (mu_cr < 0.0) ? 0.0 : clamp_box(mu_cr + 0.1 * rng_.normal(), 0.0, 1.0);
-
-                const std::size_t pbest = order_[rng_.index(p_top)];
-                std::size_t r1;
-                do { r1 = rng_.index(cur_pop_); } while (r1 == i);
-                const std::size_t pool = cur_pop_ + cur_arch_;
-                std::size_t r2;
-                do { r2 = rng_.index(pool); } while (r2 == i || r2 == r1);
-
                 const auto xi = indiv(pop_, i);
-                const auto xp = indiv(pop_, pbest);
-                const auto x1 = indiv(pop_, r1);
-                const auto x2 = (r2 < cur_pop_) ? indiv(pop_, r2) : indiv(archive_, r2 - cur_pop_);
+                if (!trial_ready_) {
+                    const std::size_t r_mem = rng_.index(mem_f_.size());
+                    const double mu_f = mem_f_[r_mem];
+                    const double mu_cr = mem_cr_[r_mem];
 
-                const std::size_t j_rand = rng_.index(n_);
-                for (std::size_t d = 0; d < n_; ++d) {
-                    if (d == j_rand || rng_.unit() < CR) {
-                        const double lo = problem_.lower(d), hi = problem_.upper(d);
-                        double v;
-                        const double d1 = xp[d] - xi[d];
-                        const double d2 = x1[d] - x2[d];
-                        if (std::isfinite(d1) && std::isfinite(d2)) {
-                            v = xi[d] + F * d1 + F * d2;
+                    double F = 0.0;
+                    for (int tries = 0; tries < 64 && F <= 0.0; ++tries) F = rng_.cauchy(mu_f, 0.1);
+                    if (F <= 0.0 || !std::isfinite(F)) F = clamp_box(mu_f, 0.05, 1.0);
+                    if (F > 1.0) F = 1.0;
+
+                    double CR = (mu_cr < 0.0) ? 0.0 : clamp_box(mu_cr + 0.1 * rng_.normal(), 0.0, 1.0);
+
+                    const std::size_t pbest = order_[rng_.index(p_top)];
+                    std::size_t r1;
+                    do { r1 = rng_.index(cur_pop_); } while (r1 == i);
+                    const std::size_t pool = cur_pop_ + cur_arch_;
+                    std::size_t r2;
+                    do { r2 = rng_.index(pool); } while (r2 == i || r2 == r1);
+
+                    const auto xp = indiv(pop_, pbest);
+                    const auto x1 = indiv(pop_, r1);
+                    const auto x2 = (r2 < cur_pop_) ? indiv(pop_, r2) : indiv(archive_, r2 - cur_pop_);
+
+                    const std::size_t j_rand = rng_.index(n_);
+                    for (std::size_t d = 0; d < n_; ++d) {
+                        if (d == j_rand || rng_.unit() < CR) {
+                            const double lo = problem_.lower(d), hi = problem_.upper(d);
+                            double v;
+                            const double d1 = xp[d] - xi[d];
+                            const double d2 = x1[d] - x2[d];
+                            if (std::isfinite(d1) && std::isfinite(d2)) {
+                                v = xi[d] + F * d1 + F * d2;
+                            } else {
+                                const double step_half = F * (0.5 * xp[d] - 0.5 * xi[d]) + F * (0.5 * x1[d] - 0.5 * x2[d]);
+                                v = (xi[d] + step_half) + step_half;
+                            }
+                            // Overflow-safe midpoint-target repair (standard SHADE boundary handling)
+                            if (v < lo) v = safe_midpoint(lo, xi[d]);
+                            else if (v > hi) v = safe_midpoint(hi, xi[d]);
+                            trial_[d] = clamp_box(v, lo, hi);
                         } else {
-                            const double step_half = F * (0.5 * xp[d] - 0.5 * xi[d]) + F * (0.5 * x1[d] - 0.5 * x2[d]);
-                            v = (xi[d] + step_half) + step_half;
+                            trial_[d] = xi[d];
                         }
-                        // Overflow-safe midpoint-target repair (standard SHADE boundary handling)
-                        if (v < lo) v = safe_midpoint(lo, xi[d]);
-                        else if (v > hi) v = safe_midpoint(hi, xi[d]);
-                        trial_[d] = clamp_box(v, lo, hi);
-                    } else {
-                        trial_[d] = xi[d];
                     }
+                    pending_f_ = F;
+                    pending_cr_ = CR;
+                    trial_ready_ = true;
                 }
+                if (!budget.evaluation_tick()) break;
+                trial_ready_ = false;
+                const double F = pending_f_;
+                const double CR = pending_cr_;
 
                 const double f_trial = problem_.evaluate({trial_.data(), n_});
                 if (!std::isfinite(f_trial)) throw std::domain_error("nonfinite LShade trial fitness");
@@ -837,6 +857,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     std::uint64_t gen_ = 0;
     bool initialized_ = false;
     bool has_best_ = false;
+    bool cand_ready_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -858,6 +879,7 @@ public:
     }
 
     void run(Budget& budget) {
+        budget.reset_poll();
         if (!initialized_) {
             core_.init_state(rng_);
             initialized_ = true;
@@ -865,10 +887,15 @@ public:
 
         while (!budget.stopped() || evaluations == 0) {
             for (; gen_cursor_ < core_.lambda_; ++gen_cursor_) {
-                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.tick();
-                else if (!budget.tick()) break;
+                if (!(evaluations == 0 && gen_cursor_ == 0) && budget.stopped()) break;
                 double* uk = samples_u_.data() + gen_cursor_ * core_.n_;
-                core_.sample_point(rng_, uk, cur_x_.data());
+                if (!cand_ready_) {
+                    core_.sample_point(rng_, uk, cur_x_.data());
+                    cand_ready_ = true;
+                }
+                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.evaluation_tick();
+                else if (!budget.evaluation_tick()) break;
+                cand_ready_ = false;
                 const double sc = problem_.evaluate(View<const double>{cur_x_.data(), core_.n_});
                 if (!std::isfinite(sc)) throw std::domain_error("nonfinite SepCmaEs fitness");
                 fitness_[gen_cursor_] = sc;

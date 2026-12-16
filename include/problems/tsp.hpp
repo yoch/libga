@@ -1,6 +1,9 @@
 #pragma once
 #include "ga/core.hpp"
 #include <array>
+#ifndef GA_CODINGAME
+#include <atomic>
+#endif
 #include <cassert>
 #include <cstring>
 #include <string>
@@ -71,9 +74,17 @@ public:
         std::uint32_t stamp = 1;
         std::uint64_t improve_calls = 0;
         TspStats stats{};
+#ifndef GA_CODINGAME
+        int problem_n = 0;
+        std::uint64_t owner_id = 0;
+#endif
 
         explicit Workspace(int n) :
+#ifndef GA_CODINGAME
+            tadj(n >= 1 && n <= MAX_CITIES ? n : throw std::invalid_argument("Tsp::Workspace invalid dimension")), pos(n), temp(n), best_cand(n), component(n), stack(n), order(n), seen(n, 0),
+#else
             tadj(n), pos(n), temp(n), best_cand(n), component(n), stack(n), order(n), seen(n, 0),
+#endif
             comp_head(n), comp_tail(n), comp_next(n), comp_size(n), dont(n, 0), dirty(n, 0),
             adjacency(n), base_adj(n), incidence(n),
             eu(2 * n), ev(2 * n), colour(2 * n), paired_u(2 * n), paired_v(2 * n),
@@ -85,7 +96,11 @@ public:
             gpx_ca(2 * n), gpx_cb(2 * n), gpx_dsu(2 * n), gpx_remap(2 * n),
             gpx_cut_u(2 * n), gpx_cut_v(2 * n), gpx_cut_head(2 * n), gpx_cut_nxt(4 * n), gpx_cut_to(4 * n),
             gpx_mstamp(2 * n, 0), gpx_mcnt(2 * n, 0), gpx_brev(n), gpx_buf(n),
+#ifndef GA_CODINGAME
+            gpx_cost_a(2 * n), gpx_cost_b(2 * n), gpx_feas(2 * n), gpx_use_b(2 * n), gpx_cadj(2 * n), problem_n(n) {}
+#else
             gpx_cost_a(2 * n), gpx_cost_b(2 * n), gpx_feas(2 * n), gpx_use_b(2 * n), gpx_cadj(2 * n) {}
+#endif
     };
 
 public:
@@ -95,6 +110,23 @@ public:
 #else
     static constexpr int DENSE_LIMIT = 2000;
     static constexpr int MAX_CITIES = 15000;
+    enum class SparseBuilder : int { none = 0, coincident_fast = 1, uniform_grid = 2, kdtree = 3 };
+    // Diagnostic statistics populated once during sparse construction (zero hot-loop search overhead).
+    struct SparseBuildStats {
+        SparseBuilder builder = SparseBuilder::none;
+        double aspect_ratio = 1.0;
+        int grid_dim = 0;
+        int max_cell_occupancy = 0;
+        int nonempty_cells = 0;
+        int kd_depth = 0;
+        int kd_nodes = 0;
+        int kd_leaves = 0;
+        std::uint64_t kd_nodes_visited = 0;
+        std::uint64_t kd_leaves_visited = 0;
+        std::uint64_t dist_evals = 0;
+        std::uint64_t sq_rejected = 0;
+        std::uint64_t top_insertions = 0;
+    };
 #endif
 
 private:
@@ -102,6 +134,9 @@ private:
 #ifndef GA_CODINGAME
     bool dense_ = true;
     bool integer_distances_ = false;
+    bool all_coincident_ = false;
+    std::uint64_t instance_id_ = next_instance_id();
+    SparseBuildStats sparse_stats_{};
 #endif
     TspConfig config_;
 #ifndef GA_CODINGAME
@@ -118,6 +153,39 @@ private:
             throw std::invalid_argument("TSP size out of range, positive neighbours and lk_depth in 0..7 required");
         return int(sz);
     }
+#ifndef GA_CODINGAME
+    static std::uint64_t next_instance_id() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    void sync_ws_owner(Workspace& ws) const noexcept {
+        if (ws.owner_id != instance_id_) {
+            ws.dirty_valid = false;
+            ws.dirty_tour_hash = 0;
+            ws.tadj_valid = false;
+            ws.last_arm_valid = false;
+            ws.last_arm_work = 1;
+            ws.improve_calls = 0;
+            ws.bandit.reset();
+            ws.arm_work_ema = {{20000.0, 20000.0}};
+            ws.polished_hashes.fill(0);
+            ws.polished_pos = 0;
+            ws.owner_id = instance_id_;
+        }
+    }
+    void validate_ws(Workspace const& ws, const char* ctx) const {
+        if (ws.problem_n != n_ ||
+            ws.pos.size() != static_cast<std::size_t>(n_) ||
+            ws.seen.size() != static_cast<std::size_t>(n_) ||
+            ws.adjacency.size() != static_cast<std::size_t>(n_) ||
+            ws.eu.size() != static_cast<std::size_t>(2 * n_))
+            throw std::invalid_argument(ctx);
+    }
+    void validate_genes(ga::ConstGenes x, const char* ctx) const {
+        if (x.size != static_cast<std::size_t>(n_))
+            throw std::invalid_argument(ctx);
+    }
+#endif
 
     static double euclid_distance(double dx, double dy) noexcept {
         const double m = std::max(std::abs(dx), std::abs(dy));
@@ -657,10 +725,198 @@ private:
     }
 
 #ifndef GA_CODINGAME
-    // Exact 2D uniform spatial grid k-NN builder: O(N * k) expected on well-spaced 2D point sets and O(N) auxiliary grid
-    // memory (worst-case quadratic on degenerate/coincident point sets; candidate storage is O(N * k)).
-    // Handles degenerate collinear/coincident point sets and extreme coordinate spans without int-cast overflow or cell underflow.
+    // Exact flat-array 2D KD-tree k-NN builder:
+    // - Build: O(N log N) time, O(N) auxiliary memory (candidate storage is O(N * k)).
+    // - Queries: empirical O(N log N + N * k) on typical 2D distributions (including clustered, collinear,
+    //   anisotropic, outlier, and extreme-scale clouds); theoretical worst case O(N^2) for exact k-NN.
+    // - Coincident leaves: sorted by ascending city ID so each coincident leaf scans at most k + 1 entries.
+    // - Exactness: 100% bit-identical to exhaustive search under pair_distance() with tie-break by smallest city ID.
+    void build_sparse_kdtree_candidates(double gspan) {
+        struct KdPt { double x, y; int id; };
+        struct KdNode {
+            double min_x, max_x, min_y, max_y;
+            int left;   // >= 0: left child; -1: normal leaf; -2: coincident leaf
+            int right;  // internal: right child; leaf: end index
+            int beg;    // leaf: start index
+        };
+        constexpr int LEAF_MAX = 24;
+        const bool use_sq = (gspan > 1e-130 && gspan < 1e130);
+        const double int_pad = integer_distances_ ? 0.500001 : 0.0;
+        sparse_stats_.builder = SparseBuilder::kdtree;
+
+        std::vector<KdPt> pts(static_cast<std::size_t>(n_));
+        for (int i = 0; i < n_; ++i) pts[static_cast<std::size_t>(i)] = {points_[i].x, points_[i].y, i};
+
+        std::vector<KdNode> nodes;
+        nodes.reserve(static_cast<std::size_t>(2 * (n_ / (LEAF_MAX / 2)) + 16));
+
+        struct BuildFrame { int node_idx, beg, end, depth; };
+        std::vector<BuildFrame> bstack;
+        bstack.reserve(64);
+        nodes.push_back({});
+        bstack.push_back({0, 0, n_, 1});
+        int max_depth = 1, leaf_cnt = 0;
+
+        while (!bstack.empty()) {
+            const auto f = bstack.back();
+            bstack.pop_back();
+            if (f.depth > max_depth) max_depth = f.depth;
+            double min_x = pts[f.beg].x, max_x = min_x;
+            double min_y = pts[f.beg].y, max_y = min_y;
+            for (int p = f.beg + 1; p < f.end; ++p) {
+                if (pts[p].x < min_x) min_x = pts[p].x;
+                if (pts[p].x > max_x) max_x = pts[p].x;
+                if (pts[p].y < min_y) min_y = pts[p].y;
+                if (pts[p].y > max_y) max_y = pts[p].y;
+            }
+            const bool is_coinc = (min_x == max_x && min_y == max_y);
+            if (is_coinc || (f.end - f.beg) <= LEAF_MAX) {
+                if (is_coinc) {
+                    auto cmp_id = [](const KdPt& a, const KdPt& b) noexcept { return a.id < b.id; };
+                    if ((f.end - f.beg) > k_ + 1) {
+                        std::nth_element(pts.begin() + f.beg, pts.begin() + f.beg + k_ + 1, pts.begin() + f.end, cmp_id);
+                        std::sort(pts.begin() + f.beg, pts.begin() + f.beg + k_ + 1, cmp_id);
+                    } else {
+                        std::sort(pts.begin() + f.beg, pts.begin() + f.end, cmp_id);
+                    }
+                }
+                nodes[f.node_idx] = {min_x, max_x, min_y, max_y, is_coinc ? -2 : -1, f.end, f.beg};
+                ++leaf_cnt;
+                continue;
+            }
+            const int mid = f.beg + (f.end - f.beg) / 2;
+            if ((max_x - min_x) >= (max_y - min_y)) {
+                std::nth_element(pts.begin() + f.beg, pts.begin() + mid, pts.begin() + f.end,
+                    [](const KdPt& a, const KdPt& b) noexcept { return a.x < b.x; });
+            } else {
+                std::nth_element(pts.begin() + f.beg, pts.begin() + mid, pts.begin() + f.end,
+                    [](const KdPt& a, const KdPt& b) noexcept { return a.y < b.y; });
+            }
+            const int left_idx = int(nodes.size());
+            nodes.push_back({});
+            const int right_idx = int(nodes.size());
+            nodes.push_back({});
+            nodes[f.node_idx] = {min_x, max_x, min_y, max_y, left_idx, right_idx, -1};
+            bstack.push_back({right_idx, mid, f.end, f.depth + 1});
+            bstack.push_back({left_idx, f.beg, mid, f.depth + 1});
+        }
+        sparse_stats_.kd_depth = max_depth;
+        sparse_stats_.kd_nodes = int(nodes.size());
+        sparse_stats_.kd_leaves = leaf_cnt;
+
+        auto box_lb_sq = [](const KdNode& nd, double px, double py) noexcept -> double {
+            const double dx = (px < nd.min_x) ? (nd.min_x - px) : (px > nd.max_x ? px - nd.max_x : 0.0);
+            const double dy = (py < nd.min_y) ? (nd.min_y - py) : (py > nd.max_y ? py - nd.max_y : 0.0);
+            return dx * dx + dy * dy;
+        };
+        auto box_lb_lin = [](const KdNode& nd, double px, double py) noexcept -> double {
+            const double dx = (px < nd.min_x) ? (nd.min_x - px) : (px > nd.max_x ? px - nd.max_x : 0.0);
+            const double dy = (py < nd.min_y) ? (nd.min_y - py) : (py > nd.max_y ? py - nd.max_y : 0.0);
+            return euclid_distance(dx, dy);
+        };
+
+        std::vector<Neighbor> top(k_);
+        struct QItem { int node; double lb; };
+        QItem qstack[128];
+        std::uint64_t tot_nodes = 0, tot_leaves = 0, tot_evals = 0, tot_sq_rej = 0, tot_ins = 0;
+
+        // Iterate queries in spatial leaf order for cache locality.
+        for (int q = 0; q < n_; ++q) {
+            const int i = pts[q].id;
+            const double px = pts[q].x, py = pts[q].y;
+            int cnt = 0;
+            double thresh = std::numeric_limits<double>::infinity();
+            int sp = 0;
+            qstack[sp++] = {0, 0.0};
+            std::uint64_t q_nodes = 0, q_leaves = 0, q_evals = 0, q_sq_rej = 0, q_ins = 0;
+
+            auto update_thresh = [&]() noexcept {
+                const double b = top[k_ - 1].dist + int_pad;
+                if (use_sq) {
+                    if (b == 0.0) thresh = 0.0;
+                    else if (b > 1e-140 && b < 1e140) thresh = b * b * (1.0 + 1e-11);
+                    else thresh = std::numeric_limits<double>::infinity();
+                } else {
+                    thresh = b;
+                }
+            };
+
+            while (sp > 0) {
+                const QItem item = qstack[--sp];
+                if (cnt == k_) {
+                    if (use_sq ? (item.lb > thresh) : (item.lb * (1.0 - 1e-12) > thresh)) continue;
+                }
+                ++q_nodes;
+                const KdNode& nd = nodes[item.node];
+                if (nd.left < 0) {
+                    ++q_leaves;
+                    const int lim = (nd.left == -2) ? std::min(nd.right, nd.beg + k_ + 1) : nd.right;
+                    for (int p = nd.beg; p < lim; ++p) {
+                        const int v = pts[p].id;
+                        if (v == i) continue;
+                        const double dx = px - pts[p].x;
+                        const double dy = py - pts[p].y;
+                        double raw;
+                        if (use_sq) {
+                            const double d2 = dx * dx + dy * dy;
+                            if (cnt == k_ && d2 > thresh) { ++q_sq_rej; continue; }
+                            ++q_evals;
+                            // d2 in (4e-300, 1e299) strictly implies max(|dx|,|dy|) in (1e-150, 1e150),
+                            // matching euclid_distance(dx, dy) bit-for-bit without redundant squaring.
+                            raw = (d2 > 4e-300 && d2 < 1e299) ? std::sqrt(d2) : euclid_distance(dx, dy);
+                        } else {
+                            ++q_evals;
+                            raw = euclid_distance(dx, dy);
+                        }
+                        const double d = integer_distances_ ? std::floor(raw + 0.5) : raw;
+                        if (cnt == k_ && (d > top[k_ - 1].dist || (d == top[k_ - 1].dist && v > top[k_ - 1].city)))
+                            continue;
+                        ++q_ins;
+                        int pos = (cnt < k_) ? cnt++ : (k_ - 1);
+                        while (pos > 0 && (d < top[pos - 1].dist || (d == top[pos - 1].dist && v < top[pos - 1].city))) {
+                            top[pos] = top[pos - 1];
+                            --pos;
+                        }
+                        top[pos] = {v, d};
+                        if (cnt == k_) update_thresh();
+                    }
+                } else {
+                    const double lb_l = use_sq ? box_lb_sq(nodes[nd.left], px, py) : box_lb_lin(nodes[nd.left], px, py);
+                    const double lb_r = use_sq ? box_lb_sq(nodes[nd.right], px, py) : box_lb_lin(nodes[nd.right], px, py);
+                    auto keep = [&](double lb) noexcept {
+                        if (cnt < k_) return true;
+                        return use_sq ? (lb <= thresh) : (lb * (1.0 - 1e-12) <= thresh);
+                    };
+                    if (lb_l <= lb_r) {
+                        if (keep(lb_r)) qstack[sp++] = {nd.right, lb_r};
+                        if (keep(lb_l)) qstack[sp++] = {nd.left, lb_l};
+                    } else {
+                        if (keep(lb_l)) qstack[sp++] = {nd.left, lb_l};
+                        if (keep(lb_r)) qstack[sp++] = {nd.right, lb_r};
+                    }
+                }
+            }
+            tot_nodes += q_nodes;
+            tot_leaves += q_leaves;
+            tot_evals += q_evals;
+            tot_sq_rej += q_sq_rej;
+            tot_ins += q_ins;
+            for (int j = 0; j < k_; ++j) near_[std::size_t(i) * k_ + j] = top[j];
+            for (int j = 0; j < ka_; ++j) alpha_near_[std::size_t(i) * ka_ + j] = top[j];
+        }
+        sparse_stats_.kd_nodes_visited = tot_nodes;
+        sparse_stats_.kd_leaves_visited = tot_leaves;
+        sparse_stats_.dist_evals = tot_evals;
+        sparse_stats_.sq_rejected = tot_sq_rej;
+        sparse_stats_.top_insertions = tot_ins;
+    }
+
+    // Adaptive exact 2D sparse k-NN builder:
+    // 1. All-coincident inputs: O(N * k) exact tie-broken construction.
+    // 2. Well-balanced low-aspect point clouds: uniform spatial grid with exact squared-distance rejection.
+    // 3. Adversarial/skewed/clustered/collinear/extreme-scale clouds: flat-array 2D KD-tree fallback.
     void build_sparse_grid_candidates() {
+        sparse_stats_ = SparseBuildStats{};
         double min_x = points_[0].x, max_x = points_[0].x;
         double min_y = points_[0].y, max_y = points_[0].y;
         for (int i = 1; i < n_; ++i) {
@@ -668,73 +924,154 @@ private:
             min_y = std::min(min_y, points_[i].y); max_y = std::max(max_y, points_[i].y);
         }
         const double span_x = max_x - min_x, span_y = max_y - min_y;
+        if (span_x == 0.0 && span_y == 0.0) {
+            sparse_stats_.builder = SparseBuilder::coincident_fast;
+            sparse_stats_.aspect_ratio = 1.0;
+            for (int i = 0; i < n_; ++i) {
+                for (int j = 0; j < k_; ++j) {
+                    const int v = (j < i) ? j : (j + 1);
+                    near_[std::size_t(i) * k_ + j] = {v, 0.0};
+                }
+                for (int j = 0; j < ka_; ++j)
+                    alpha_near_[std::size_t(i) * ka_ + j] = near_[std::size_t(i) * k_ + j];
+            }
+            return;
+        }
+        const double lo_span = std::min(span_x, span_y);
+        const double hi_span = std::max(span_x, span_y);
+        sparse_stats_.aspect_ratio = (lo_span > 0.0) ? (hi_span / lo_span) : std::numeric_limits<double>::infinity();
         const int G = std::min(256, std::max(4, int(std::sqrt(double(n_) / 4.0))));
-        const bool has_x = (span_x > 0.0) && ((span_x / double(G)) > 0.0);
-        const bool has_y = (span_y > 0.0) && ((span_y / double(G)) > 0.0);
-        const int Gx = has_x ? G : 1;
-        const int Gy = has_y ? G : 1;
-        const double cell_w = has_x ? (span_x / double(Gx)) : 1.0;
-        const double cell_h = has_y ? (span_y / double(Gy)) : 1.0;
+        sparse_stats_.grid_dim = G;
+        if (lo_span <= 1e-130 || hi_span >= 1e130 || hi_span > 4.0 * lo_span) {
+            build_sparse_kdtree_candidates(hi_span);
+            return;
+        }
+        const double cell_w = span_x / double(G);
+        const double cell_h = span_y / double(G);
+        if (!(cell_w > 0.0 && cell_h > 0.0)) {
+            build_sparse_kdtree_candidates(hi_span);
+            return;
+        }
 
-        std::vector<int> cell_head(std::size_t(Gx) * Gy, -1), cell_next(n_, -1);
-        std::vector<int> city_cx(n_, 0), city_cy(n_, 0);
-        for (int i = n_ - 1; i >= 0; --i) {
-            const double fx = has_x ? std::floor((points_[i].x - min_x) / cell_w) : 0.0;
-            const double fy = has_y ? std::floor((points_[i].y - min_y) / cell_h) : 0.0;
-            const int cx = has_x ? int(std::min(double(Gx - 1), std::max(0.0, fx))) : 0;
-            const int cy = has_y ? int(std::min(double(Gy - 1), std::max(0.0, fy))) : 0;
-            city_cx[i] = cx; city_cy[i] = cy;
-            const int cid = cy * Gx + cx;
-            cell_next[i] = cell_head[cid];
-            cell_head[cid] = i;
+        const std::size_t ncells = std::size_t(G) * G;
+        std::vector<int> cell_off(ncells + 1, 0);
+        std::vector<int> city_cid(static_cast<std::size_t>(n_), 0);
+        for (int i = 0; i < n_; ++i) {
+            const double fx = std::floor((points_[i].x - min_x) / cell_w);
+            const double fy = std::floor((points_[i].y - min_y) / cell_h);
+            const int cx = int(std::min(double(G - 1), std::max(0.0, fx)));
+            const int cy = int(std::min(double(G - 1), std::max(0.0, fy)));
+            const int cid = cy * G + cx;
+            city_cid[static_cast<std::size_t>(i)] = cid;
+            ++cell_off[static_cast<std::size_t>(cid) + 1];
+        }
+        int max_cell = 0, nonempty = 0;
+        for (std::size_t c = 0; c < ncells; ++c) {
+            const int cnt_c = cell_off[c + 1];
+            if (cnt_c > 0) {
+                ++nonempty;
+                if (cnt_c > max_cell) max_cell = cnt_c;
+            }
+            cell_off[c + 1] += cell_off[c];
+        }
+        sparse_stats_.max_cell_occupancy = max_cell;
+        sparse_stats_.nonempty_cells = nonempty;
+        const int max_allowed_cell = std::max(32, int(8.0 * double(n_) / double(ncells)));
+        if (max_cell > max_allowed_cell) {
+            build_sparse_kdtree_candidates(hi_span);
+            return;
+        }
+        sparse_stats_.builder = SparseBuilder::uniform_grid;
+
+        // Pack points contiguously by cell (cache-friendly sequential scan, zero linked-list chasing).
+        struct GridPt { double x, y; int id; };
+        std::vector<GridPt> gpts(static_cast<std::size_t>(n_));
+        std::vector<int> cursor(cell_off.begin(), cell_off.begin() + static_cast<std::ptrdiff_t>(ncells));
+        for (int i = 0; i < n_; ++i) {
+            const int cid = city_cid[static_cast<std::size_t>(i)];
+            gpts[static_cast<std::size_t>(cursor[static_cast<std::size_t>(cid)]++)] = {points_[i].x, points_[i].y, i};
         }
 
         std::vector<Neighbor> top(k_);
-        const double margin = std::max(integer_distances_ ? 0.500001 : 1e-9, 1e-11 * std::max(span_x, span_y));
-        const int max_r = std::max(Gx, Gy);
-        for (int i = 0; i < n_; ++i) {
-            const double px = points_[i].x, py = points_[i].y;
-            const int cx = city_cx[i], cy = city_cy[i];
-            int cnt = 0;
+        const double int_pad = integer_distances_ ? 0.500001 : 0.0;
+        const double margin = int_pad + 1e-11 * hi_span;
+        std::uint64_t tot_evals = 0, tot_sq_rej = 0, tot_ins = 0;
+        // Iterate queries in spatial cell order for L1/L2 cache reuse across adjacent queries.
+        for (int cy = 0; cy < G; ++cy) {
+            for (int cx = 0; cx < G; ++cx) {
+                const int own_cid = cy * G + cx;
+                for (int q = cell_off[static_cast<std::size_t>(own_cid)]; q < cell_off[static_cast<std::size_t>(own_cid) + 1]; ++q) {
+                    const int i = gpts[static_cast<std::size_t>(q)].id;
+                    const double px = gpts[static_cast<std::size_t>(q)].x;
+                    const double py = gpts[static_cast<std::size_t>(q)].y;
+                    int cnt = 0;
+                    double thresh_sq = std::numeric_limits<double>::infinity();
+                    std::uint64_t q_evals = 0, q_sq_rej = 0, q_ins = 0;
 
-            auto scan_cell = [&](int x, int y) noexcept {
-                for (int v = cell_head[y * Gx + x]; v >= 0; v = cell_next[v]) {
-                    if (v == i) continue;
-                    const double d = pair_distance(i, v);
-                    if (cnt == k_ && (d > top[k_ - 1].dist || (d == top[k_ - 1].dist && v > top[k_ - 1].city)))
-                        continue;
-                    int pos = (cnt < k_) ? cnt++ : (k_ - 1);
-                    while (pos > 0 && (d < top[pos - 1].dist || (d == top[pos - 1].dist && v < top[pos - 1].city))) {
-                        top[pos] = top[pos - 1];
-                        --pos;
+                    auto update_thresh = [&]() noexcept {
+                        const double b = top[k_ - 1].dist + int_pad;
+                        if (b == 0.0) thresh_sq = 0.0;
+                        else if (b > 1e-140 && b < 1e140) thresh_sq = b * b * (1.0 + 1e-11);
+                        else thresh_sq = std::numeric_limits<double>::infinity();
+                    };
+
+                    auto scan_cell = [&](int x, int y) noexcept {
+                        const std::size_t cid = static_cast<std::size_t>(y * G + x);
+                        const int beg = cell_off[cid], end = cell_off[cid + 1];
+                        for (int p = beg; p < end; ++p) {
+                            const int v = gpts[static_cast<std::size_t>(p)].id;
+                            if (v == i) continue;
+                            const double dx = px - gpts[static_cast<std::size_t>(p)].x;
+                            const double dy = py - gpts[static_cast<std::size_t>(p)].y;
+                            const double d2 = dx * dx + dy * dy;
+                            if (cnt == k_ && d2 > thresh_sq) { ++q_sq_rej; continue; }
+                            ++q_evals;
+                            const double raw = (d2 > 4e-300 && d2 < 1e299) ? std::sqrt(d2) : euclid_distance(dx, dy);
+                            const double d = integer_distances_ ? std::floor(raw + 0.5) : raw;
+                            if (cnt == k_ && (d > top[k_ - 1].dist || (d == top[k_ - 1].dist && v > top[k_ - 1].city)))
+                                continue;
+                            ++q_ins;
+                            int pos = (cnt < k_) ? cnt++ : (k_ - 1);
+                            while (pos > 0 && (d < top[pos - 1].dist || (d == top[pos - 1].dist && v < top[pos - 1].city))) {
+                                top[pos] = top[pos - 1];
+                                --pos;
+                            }
+                            top[pos] = {v, d};
+                            if (cnt == k_) update_thresh();
+                        }
+                    };
+
+                    for (int r = 0; r < G; ++r) {
+                        if (r > 0 && cnt == k_) {
+                            double lb = std::numeric_limits<double>::infinity();
+                            if (cx - r + 1 > 0)      lb = std::min(lb, px - (min_x + double(cx - r + 1) * cell_w));
+                            if (cx + r - 1 < G - 1)  lb = std::min(lb, (min_x + double(cx + r) * cell_w) - px);
+                            if (cy - r + 1 > 0)      lb = std::min(lb, py - (min_y + double(cy - r + 1) * cell_h));
+                            if (cy + r - 1 < G - 1)  lb = std::min(lb, (min_y + double(cy + r) * cell_h) - py);
+                            if (!std::isfinite(lb) || lb - margin > top[k_ - 1].dist) break;
+                        }
+                        if (r == 0) {
+                            scan_cell(cx, cy);
+                        } else {
+                            const int x0 = std::max(0, cx - r), x1 = std::min(G - 1, cx + r);
+                            if (cy - r >= 0) for (int x = x0; x <= x1; ++x) scan_cell(x, cy - r);
+                            if (cy + r < G)  for (int x = x0; x <= x1; ++x) scan_cell(x, cy + r);
+                            const int y0 = std::max(0, cy - r + 1), y1 = std::min(G - 1, cy + r - 1);
+                            if (cx - r >= 0) for (int y = y0; y <= y1; ++y) scan_cell(cx - r, y);
+                            if (cx + r < G)  for (int y = y0; y <= y1; ++y) scan_cell(cx + r, y);
+                        }
                     }
-                    top[pos] = {v, d};
-                }
-            };
-
-            for (int r = 0; r < max_r; ++r) {
-                if (r > 0 && cnt == k_) {
-                    double lb = std::numeric_limits<double>::infinity();
-                    if (has_x && cx - r + 1 > 0)      lb = std::min(lb, px - (min_x + double(cx - r + 1) * cell_w));
-                    if (has_x && cx + r - 1 < Gx - 1) lb = std::min(lb, (min_x + double(cx + r) * cell_w) - px);
-                    if (has_y && cy - r + 1 > 0)      lb = std::min(lb, py - (min_y + double(cy - r + 1) * cell_h));
-                    if (has_y && cy + r - 1 < Gy - 1) lb = std::min(lb, (min_y + double(cy + r) * cell_h) - py);
-                    if (!std::isfinite(lb) || lb - margin > top[k_ - 1].dist) break;
-                }
-                if (r == 0) {
-                    scan_cell(cx, cy);
-                } else {
-                    const int x0 = std::max(0, cx - r), x1 = std::min(Gx - 1, cx + r);
-                    if (cy - r >= 0) for (int x = x0; x <= x1; ++x) scan_cell(x, cy - r);
-                    if (cy + r < Gy) for (int x = x0; x <= x1; ++x) scan_cell(x, cy + r);
-                    const int y0 = std::max(0, cy - r + 1), y1 = std::min(Gy - 1, cy + r - 1);
-                    if (cx - r >= 0) for (int y = y0; y <= y1; ++y) scan_cell(cx - r, y);
-                    if (cx + r < Gx) for (int y = y0; y <= y1; ++y) scan_cell(cx + r, y);
+                    tot_evals += q_evals;
+                    tot_sq_rej += q_sq_rej;
+                    tot_ins += q_ins;
+                    for (int j = 0; j < k_; ++j) near_[std::size_t(i) * k_ + j] = top[j];
+                    for (int j = 0; j < ka_; ++j) alpha_near_[std::size_t(i) * ka_ + j] = top[j];
                 }
             }
-            for (int j = 0; j < k_; ++j) near_[std::size_t(i) * k_ + j] = top[j];
-            for (int j = 0; j < ka_; ++j) alpha_near_[std::size_t(i) * ka_ + j] = top[j];
         }
+        sparse_stats_.dist_evals = tot_evals;
+        sparse_stats_.sq_rejected = tot_sq_rej;
+        sparse_stats_.top_insertions = tot_ins;
     }
 #endif
 
@@ -1386,6 +1723,7 @@ public:
         if (!std::isfinite(std::hypot(max_x - min_x, max_y - min_y)))
             throw std::invalid_argument("overflowing TSP distance");
 #ifndef GA_CODINGAME
+        all_coincident_ = (!dense_ && min_x == max_x && min_y == max_y);
         if (dense_)
 #endif
         {
@@ -1403,9 +1741,14 @@ public:
     std::size_t size() const noexcept { return n_; }
 #ifndef GA_CODINGAME
     bool is_sparse() const noexcept { return !dense_; }
+    std::uint64_t instance_id() const noexcept { return instance_id_; }
+    SparseBuildStats const& sparse_build_stats() const noexcept { return sparse_stats_; }
     int num_neighbours() const noexcept { return k_; }
+    int num_alpha_neighbours() const noexcept { return ka_; }
     int neighbour_city(int u, int q) const noexcept { return near_[std::size_t(u) * k_ + q].city; }
     double neighbour_dist(int u, int q) const noexcept { return near_[std::size_t(u) * k_ + q].dist; }
+    int alpha_neighbour_city(int u, int q) const noexcept { return alpha_near_[std::size_t(u) * ka_ + q].city; }
+    double alpha_neighbour_dist(int u, int q) const noexcept { return alpha_near_[std::size_t(u) * ka_ + q].dist; }
     double distance_at(int a, int b) const noexcept {
 #if defined(__GNUC__) || defined(__clang__)
         if (__builtin_expect(dense_, 1)) return dist_[std::size_t(a) * n_ + b];
@@ -1420,7 +1763,12 @@ public:
     int after(int i) const noexcept { return i + 1 == n_ ? 0 : i + 1; }
     int before(int i) const noexcept { return i == 0 ? n_ - 1 : i - 1; }
 
+#ifndef GA_CODINGAME
+    double evaluate(ga::ConstGenes x) const {
+        validate_genes(x, "Tsp::evaluate genome dimension mismatch");
+#else
     double evaluate(ga::ConstGenes x) const noexcept {
+#endif
         if (n_ <= 1) return 0.0;
         double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
         int i = 1;
@@ -1434,9 +1782,19 @@ public:
         for (; i < n_; ++i) score += distance_at(x[i - 1], x[i]);
         return score + distance_at(x[n_ - 1], x[0]);
     }
+#ifndef GA_CODINGAME
+    double evaluate(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Tsp::evaluate incompatible Workspace");
+        return evaluate(x);
+    }
+
+    std::uint64_t hash(ga::ConstGenes x) const {
+        validate_genes(x, "Tsp::hash genome dimension mismatch");
+#else
     double evaluate(ga::ConstGenes x, Workspace&) const noexcept { return evaluate(x); }
 
     std::uint64_t hash(ga::ConstGenes x) const noexcept {
+#endif
         if (n_ < 3) return 1;
         std::uint64_t h = 0;
         int prev = x[n_ - 1];
@@ -1449,6 +1807,9 @@ public:
     }
 
     bool valid(ga::ConstGenes x, Workspace& ws) const {
+#ifndef GA_CODINGAME
+        validate_ws(ws, "Tsp::valid incompatible Workspace");
+#endif
         if (x.size != std::size_t(n_) || x[0] != 0) return false;
         const std::uint32_t st = next_stamp(ws);
         for (auto i : x) {
@@ -1467,6 +1828,11 @@ public:
     }
 
     void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
+#ifndef GA_CODINGAME
+        validate_ws(ws, "Tsp::initialize incompatible Workspace");
+        validate_genes(ga::readonly(x), "Tsp::initialize genome dimension mismatch");
+        sync_ws_owner(ws);
+#endif
         ws.dirty_valid = false;
         ws.last_arm_valid = false;
         if (ordinal == 0) {
@@ -1478,6 +1844,12 @@ public:
         }
         std::iota(x.begin(), x.end(), 0);
         if (n_ < 3) return;
+#ifndef GA_CODINGAME
+        if (all_coincident_) {
+            if (ordinal > 0) rng.shuffle(x.data + 1, n_ - 1);
+            return;
+        }
+#endif
         if (ordinal % 8 == 7) { rng.shuffle(x.data + 1, n_ - 1); return; }
         const std::uint32_t st = next_stamp(ws);
         int current = (ordinal == 0) ? 0 : int(rng.index(n_));
@@ -1532,7 +1904,26 @@ public:
     }
 
     void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+#ifndef GA_CODINGAME
+        validate_ws(ws, "Tsp::improve incompatible Workspace");
+        validate_genes(ga::readonly(x), "Tsp::improve genome dimension mismatch");
+        sync_ws_owner(ws);
+#endif
         if (n_ < 4 || budget.stopped()) { ws.dirty_valid = false; ws.dirty_tour_hash = 0; return; }
+#ifndef GA_CODINGAME
+        // All-coincident fast-path: O(1) on already-normalized tours (x[0] == 0), O(N) if rotation is needed.
+        // Explicitly clears all auxiliary DLB/adjacency/bandit scratch state (no local improvement is possible).
+        if (all_coincident_) {
+            normalize(x);
+            cost = 0.0;
+            ws.dirty_valid = false;
+            ws.dirty_tour_hash = 0;
+            ws.tadj_valid = false;
+            ws.last_arm_valid = false;
+            ws.last_arm_work = 1;
+            return;
+        }
+#endif
         const bool want_inc = config_.incremental_dlb && ws.dirty_valid &&
                               (ws.dirty_tour_hash == hash(ga::readonly(x))) && ((++ws.improve_calls & 7) != 0);
         ws.dirty_valid = false;
@@ -1605,6 +1996,13 @@ public:
     // selects the strictly best improving candidate, then performs one refinement pass in the opposite orientation
     // so mixed-orientation components are also combined. Zero heap allocations.
     bool gpx2(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Budget* budget = nullptr) const {
+#ifndef GA_CODINGAME
+        validate_ws(ws, "Tsp::gpx2 incompatible Workspace");
+        validate_genes(a, "Tsp::gpx2 genome a dimension mismatch");
+        validate_genes(b, "Tsp::gpx2 genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Tsp::gpx2 output genome dimension mismatch");
+        sync_ws_owner(ws);
+#endif
         ga::copy(a, out);
         ws.dirty_valid = false;
         ws.dirty_tour_hash = 0;
@@ -1653,6 +2051,13 @@ public:
 #endif
 
     void ox(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng) const {
+#ifndef GA_CODINGAME
+        validate_ws(ws, "Tsp::ox incompatible Workspace");
+        validate_genes(a, "Tsp::ox genome a dimension mismatch");
+        validate_genes(b, "Tsp::ox genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Tsp::ox output genome dimension mismatch");
+        sync_ws_owner(ws);
+#endif
         ws.dirty_valid = false;
         if (n_ < 3) { ga::copy(a, out); return; }
         int l = int(rng.index(n_)), r = int(rng.index(n_)); if (l > r) std::swap(l, r);
@@ -1673,6 +2078,13 @@ public:
     // EAX V4: adaptive brood on amortized G_AB + Stage II Block2 #C minimization.
     bool eax_core(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws,
                   ga::Random& rng, ga::Budget& budget, bool prefer_block2, int brood_limit) const {
+#ifndef GA_CODINGAME
+        validate_ws(ws, "Tsp::eax incompatible Workspace");
+        validate_genes(a, "Tsp::eax genome a dimension mismatch");
+        validate_genes(b, "Tsp::eax genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Tsp::eax output genome dimension mismatch");
+        sync_ws_owner(ws);
+#endif
         ga::copy(a, out);
         ws.dirty_valid = false;
         if (n_ < 4 || budget.stopped()) return false;
@@ -1823,6 +2235,13 @@ public:
     // Unified V4 variation hook: 2-arm UCB1 bandit (Arm 0: EAX-1AB/Brood, Arm 1: EAX-Block2 + GPX2)
     // and double_bridge when recombination yields a clone of either parent a or b.
     void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+#ifndef GA_CODINGAME
+        validate_ws(ws, "Tsp::recombine incompatible Workspace");
+        validate_genes(a, "Tsp::recombine genome a dimension mismatch");
+        validate_genes(b, "Tsp::recombine genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Tsp::recombine output genome dimension mismatch");
+        sync_ws_owner(ws);
+#endif
         ws.last_arm_valid = false;
         ws.dirty_valid = false;
         if (budget.stopped()) { ga::copy(a, out); return; }
@@ -1897,6 +2316,9 @@ public:
     }
 
     void on_polished(Workspace& ws, double parent_score, double child_score) const noexcept {
+#ifndef GA_CODINGAME
+        sync_ws_owner(ws);
+#endif
         if (!ws.last_arm_valid) return;
         ws.last_arm_valid = false;
         const std::size_t arm = ws.last_arm;
@@ -1914,6 +2336,11 @@ public:
 
 #ifndef GA_CODINGAME
     void crossover(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        validate_ws(ws, "Tsp::crossover incompatible Workspace");
+        validate_genes(a, "Tsp::crossover genome a dimension mismatch");
+        validate_genes(b, "Tsp::crossover genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Tsp::crossover output genome dimension mismatch");
+        sync_ws_owner(ws);
         if (config_.crossover == Crossover::ox) ox(a, b, out, ws, rng);
         else if (config_.crossover == Crossover::gpx2) { if (!gpx2(a, b, out, ws, &budget)) ga::copy(a, out); }
         else if (config_.crossover == Crossover::eax || config_.crossover == Crossover::hybrid) eax(a, b, out, ws, rng, budget);
@@ -1924,6 +2351,9 @@ public:
     }
 
     void mutate(ga::Genes x, Workspace& ws, ga::Random& rng) const {
+        validate_ws(ws, "Tsp::mutate incompatible Workspace");
+        validate_genes(ga::readonly(x), "Tsp::mutate genome dimension mismatch");
+        sync_ws_owner(ws);
         if (n_ < 4 || rng.unit() >= config_.mutation) return;
         const bool keep_dirty = config_.incremental_dlb && ws.dirty_valid;
         if (keep_dirty) std::copy(x.begin(), x.end(), ws.best_cand.begin());
@@ -1933,7 +2363,13 @@ public:
     void mutate(ga::Genes x, ga::Random& rng) { mutate(x, default_ws_, rng); }
 #endif
 
+#ifndef GA_CODINGAME
+    bool same(ga::ConstGenes a, ga::ConstGenes b) const {
+        validate_genes(a, "Tsp::same genome a dimension mismatch");
+        validate_genes(b, "Tsp::same genome b dimension mismatch");
+#else
     bool same(ga::ConstGenes a, ga::ConstGenes b) const noexcept {
+#endif
         if (n_ < 3) return true;
         if (a[0] == b[0]) {
             if (a[1] == b[1]) return std::equal(a.begin() + 1, a.end(), b.begin() + 1);
@@ -1958,7 +2394,14 @@ public:
         return false;
     }
 
+#ifndef GA_CODINGAME
+    double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const {
+        validate_ws(ws, "Tsp::distance incompatible Workspace");
+        validate_genes(a, "Tsp::distance genome a dimension mismatch");
+        validate_genes(b, "Tsp::distance genome b dimension mismatch");
+#else
     double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const noexcept {
+#endif
         if (n_ < 3) return 0.0;
         int prev = a[n_ - 1];
         for (int i = 0; i < n_; ++i) {
@@ -1975,10 +2418,11 @@ public:
         return double(n_ - common) / n_;
     }
 #ifndef GA_CODINGAME
-    double distance(ga::ConstGenes a, ga::ConstGenes b) noexcept { return distance(a, b, default_ws_); }
+    double distance(ga::ConstGenes a, ga::ConstGenes b) { return distance(a, b, default_ws_); }
 
     bool repair_cover(std::vector<std::array<int, 2>> const& cover, ga::Genes out, ga::Budget& budget) {
         if (cover.size() != std::size_t(n_)) throw std::invalid_argument("cover size");
+        validate_genes(ga::readonly(out), "Tsp::repair_cover output genome dimension mismatch");
         default_ws_.adjacency = cover;
         return repair(default_ws_, budget) && trace_tour(default_ws_, out);
     }

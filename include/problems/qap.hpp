@@ -31,13 +31,15 @@ public:
         std::vector<int> tabu;     // n x n iteration matrix: facility i forbidden at location loc until iter
         std::vector<int> cur, best_x, inv_b, order;
         std::vector<double> df_row, df_col, dd_row, dd_col;
+        int problem_n = 0;
         std::uint64_t swaps = 0, pr_moves = 0;
 
         explicit Workspace(int n) :
-            delta(std::size_t(n) * n, 0.0),
+            delta(std::size_t(n >= 1 && n <= 1000 ? n : throw std::invalid_argument("Qap::Workspace requires n in 1..1000")) * n, 0.0),
             tabu(std::size_t(n) * n, 0),
             cur(n, 0), best_x(n, 0), inv_b(n, 0), order(n, 0),
-            df_row(n, 0.0), df_col(n, 0.0), dd_row(n, 0.0), dd_col(n, 0.0) {}
+            df_row(n, 0.0), df_col(n, 0.0), dd_row(n, 0.0), dd_col(n, 0.0),
+            problem_n(n) {}
     };
 
 private:
@@ -49,6 +51,17 @@ private:
         if (cfg.tabu_steps < 0 || cfg.tabu_tenure < 0 || !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
             throw std::invalid_argument("invalid QAP configuration");
         return n;
+    }
+    void validate_ws(Workspace const& ws, const char* ctx) const {
+        if (ws.problem_n != n_ ||
+            ws.delta.size() != std::size_t(n_) * std::size_t(n_) ||
+            ws.tabu.size() != std::size_t(n_) * std::size_t(n_) ||
+            ws.inv_b.size() != std::size_t(n_))
+            throw std::invalid_argument(ctx);
+    }
+    void validate_genes(ga::ConstGenes x, const char* ctx) const {
+        if (x.size != static_cast<std::size_t>(n_))
+            throw std::invalid_argument(ctx);
     }
 
     double f_at(int i, int j) const noexcept { return F_[std::size_t(i) * n_ + j]; }
@@ -76,6 +89,7 @@ public:
     bool is_symmetric_zero_diag() const noexcept { return sym_zero_diag_; }
 
     bool valid(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Qap::valid incompatible Workspace");
         if (x.size != std::size_t(n_)) return false;
         std::fill(ws.inv_b.begin(), ws.inv_b.end(), 0);
         for (int loc : x) {
@@ -85,13 +99,16 @@ public:
     }
     bool valid(ga::ConstGenes x) { return valid(x, default_ws_); }
 
-    void initialize(ga::Genes x, Workspace&, ga::Random& rng, std::size_t) const {
+    void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t) const {
+        validate_ws(ws, "Qap::initialize incompatible Workspace");
+        validate_genes(ga::readonly(x), "Qap::initialize genome dimension mismatch");
         std::iota(x.begin(), x.end(), 0);
         rng.shuffle(x.data, x.size);
     }
     void initialize(ga::Genes x, ga::Random& rng, std::size_t ord) { initialize(x, default_ws_, rng, ord); }
 
-    double evaluate(ga::ConstGenes x) const noexcept {
+    double evaluate(ga::ConstGenes x) const {
+        validate_genes(x, "Qap::evaluate genome dimension mismatch");
         double sum = 0.0;
         for (int i = 0; i < n_; ++i) {
             const double* fi = F_.data() + std::size_t(i) * n_;
@@ -100,10 +117,16 @@ public:
         }
         return sum;
     }
-    double evaluate(ga::ConstGenes x, Workspace&) const noexcept { return evaluate(x); }
+    double evaluate(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Qap::evaluate incompatible Workspace");
+        return evaluate(x);
+    }
 
     // Exact O(n) swap cost difference: evaluate(x with r<->s) - evaluate(x), general asymmetric + diagonal formula.
-    double swap_delta(ga::ConstGenes x, int r, int s) const noexcept {
+    double swap_delta(ga::ConstGenes x, int r, int s) const {
+        validate_genes(x, "Qap::swap_delta genome dimension mismatch");
+        if (r < 0 || r >= n_ || s < 0 || s >= n_)
+            throw std::invalid_argument("Qap::swap_delta index out of range");
         if (r == s) return 0.0;
         const int pr = x[r], ps = x[s];
         if (sym_zero_diag_) {
@@ -127,7 +150,8 @@ public:
         return acc;
     }
 
-    std::uint64_t hash(ga::ConstGenes x) const noexcept {
+    std::uint64_t hash(ga::ConstGenes x) const {
+        validate_genes(x, "Qap::hash genome dimension mismatch");
         std::uint64_t h = UINT64_C(0x517cc1b727220a95);
         for (int i = 0; i < n_; ++i)
             h ^= ga::mix64((static_cast<std::uint64_t>(i) << 32) | static_cast<std::uint32_t>(x[i]));
@@ -136,6 +160,10 @@ public:
 
     // Permutation Path-Relinking from parent A towards guide parent B with incremental O(n) delta evaluation!
     void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        validate_ws(ws, "Qap::recombine incompatible Workspace");
+        validate_genes(a, "Qap::recombine genome a dimension mismatch");
+        validate_genes(b, "Qap::recombine genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "Qap::recombine output genome dimension mismatch");
         if (n_ < 3 || budget.stopped()) { ga::copy(a, out); return; }
         std::copy(a.begin(), a.end(), ws.cur.begin());
         for (int i = 0; i < n_; ++i) ws.inv_b[ws.cur[i]] = i;
@@ -197,7 +225,9 @@ public:
     }
 
     // Populate full upper-triangular swap delta matrix ws.delta[r*n + s] (r < s).
-    bool init_delta_matrix(ga::ConstGenes x, Workspace& ws, ga::Budget& budget) const noexcept {
+    bool init_delta_matrix(ga::ConstGenes x, Workspace& ws, ga::Budget& budget) const {
+        validate_ws(ws, "Qap::init_delta_matrix incompatible Workspace");
+        validate_genes(x, "Qap::init_delta_matrix genome dimension mismatch");
         for (int r = 0; r < n_; ++r) {
             for (int s = r + 1; s < n_; ++s) {
                 if (!budget.tick()) return false;
@@ -209,7 +239,11 @@ public:
 
     // Exact O(n^2) incremental update of ws.delta after swapping positions u and v in x (x already reflects the swap).
     // Works for BOTH symmetric zero-diagonal AND arbitrary asymmetric / non-zero-diagonal matrices F, D.
-    bool update_delta_after_swap(ga::ConstGenes x, int u, int v, Workspace& ws, ga::Budget& budget) const noexcept {
+    bool update_delta_after_swap(ga::ConstGenes x, int u, int v, Workspace& ws, ga::Budget& budget) const {
+        validate_ws(ws, "Qap::update_delta_after_swap incompatible Workspace");
+        validate_genes(x, "Qap::update_delta_after_swap genome dimension mismatch");
+        if (u < 0 || u >= n_ || v < 0 || v >= n_)
+            throw std::invalid_argument("Qap::update_delta_after_swap index out of range");
         const int qu = x[u], qv = x[v];
         const double* fu = F_.data() + std::size_t(u) * n_;
         const double* fv = F_.data() + std::size_t(v) * n_;
@@ -267,6 +301,8 @@ public:
 
     // Taillard Robust Tabu Search polish with exact O(n^2) incremental delta matrix update for all QAP instances.
     void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        validate_ws(ws, "Qap::improve incompatible Workspace");
+        validate_genes(ga::readonly(x), "Qap::improve genome dimension mismatch");
         if (n_ < 2 || config_.tabu_steps == 0) return;
         std::fill(ws.tabu.begin(), ws.tabu.end(), 0);
         if (!init_delta_matrix(ga::readonly(x), ws, budget)) return;

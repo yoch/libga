@@ -141,6 +141,7 @@ public:
         std::vector<std::int64_t> comp_ha, comp_hb, comp_sa_int, comp_sb_int;
         std::vector<double> comp_sa, comp_sb;
         std::vector<std::uint32_t> seen_clause;
+        int problem_n = 0, problem_m = 0;
         int hard_unsat_cnt = 0;
         int soft_unsat_cnt = 0;
         int good_cnt = 0;
@@ -149,7 +150,7 @@ public:
         std::uint64_t px_calls = 0, px_success = 0, px_components = 0, flips = 0;
 
         Workspace(int n, int m) :
-            sat_count(m, 0),
+            sat_count((n >= 1 && m >= 1) ? m : throw std::invalid_argument("MaxSat::Workspace requires n >= 1 and m >= 1"), 0),
             hard_unsat_list(m, 0), hard_unsat_pos(m, -1),
             soft_unsat_list(m, 0), soft_unsat_pos(m, -1),
             good_list(n, 0), good_pos(n, -1),
@@ -158,7 +159,8 @@ public:
             comp(n, -1), bfs_q(n, 0),
             comp_ha(n, 0), comp_hb(n, 0), comp_sa_int(n, 0), comp_sb_int(n, 0),
             comp_sa(n, 0.0), comp_sb(n, 0.0),
-            seen_clause(m, 0) {}
+            seen_clause(m, 0),
+            problem_n(n), problem_m(m) {}
     };
 
 private:
@@ -167,6 +169,18 @@ private:
     static int validate_vars(int num_vars) {
         if (num_vars < 1) throw std::invalid_argument("MaxSat requires num_vars >= 1");
         return num_vars;
+    }
+    void validate_ws(Workspace const& ws, const char* ctx) const {
+        const int req_m = std::max(1, m_);
+        if (ws.problem_n != n_ || ws.problem_m != req_m ||
+            ws.good_list.size() != static_cast<std::size_t>(n_) ||
+            ws.sat_count.size() != static_cast<std::size_t>(req_m) ||
+            ws.seen_clause.size() != static_cast<std::size_t>(req_m))
+            throw std::invalid_argument(ctx);
+    }
+    void validate_genes(ga::ConstGenes x, const char* ctx) const {
+        if (x.size != static_cast<std::size_t>(n_))
+            throw std::invalid_argument(ctx);
     }
 
     static int lit_var(int lit) noexcept {
@@ -410,7 +424,9 @@ public:
 
     // Deterministic lexicographic initialization for ordinal 0 (hard polarity first, then soft weight),
     // uniform random assignment for ordinal > 0.
-    void initialize(ga::Genes x, Workspace&, ga::Random& rng, std::size_t ordinal) const {
+    void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
+        validate_ws(ws, "MaxSat::initialize incompatible Workspace");
+        validate_genes(ga::readonly(x), "MaxSat::initialize genome dimension mismatch");
         if (ordinal == 0) {
             for (int v = 0; v < n_; ++v) {
                 std::int64_t hp = 0, hn = 0;
@@ -440,7 +456,8 @@ public:
 
     // From-scratch lexicographic evaluation: (hard_unsat, soft_unsat).
     // Exact 64-bit integer arithmetic when exact_int() == true; Neumaier-compensated IEEE-754 binary64 otherwise.
-    MaxSatCost evaluate(ga::ConstGenes x) const noexcept {
+    MaxSatCost evaluate(ga::ConstGenes x) const {
+        validate_genes(x, "MaxSat::evaluate genome dimension mismatch");
         std::uint64_t h_unsat = const_hard_unsat_;
         std::int64_t s_unsat_i = const_soft_unsat_int_;
         double s_unsat_d = const_soft_unsat_, s_comp = 0.0;
@@ -459,14 +476,18 @@ public:
         else s_unsat_d += s_comp;
         return {h_unsat, s_unsat_i, s_unsat_d, exact_int_};
     }
-    MaxSatCost evaluate(ga::ConstGenes x, Workspace&) const noexcept { return evaluate(x); }
+    MaxSatCost evaluate(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "MaxSat::evaluate incompatible Workspace");
+        return evaluate(x);
+    }
 
-    bool is_feasible(ga::ConstGenes x) const noexcept { return evaluate(x).feasible(); }
+    bool is_feasible(ga::ConstGenes x) const { return evaluate(x).feasible(); }
     std::int64_t satisfied_weight_int(ga::ConstGenes x) const {
         if (!exact_int_) throw std::logic_error("MaxSat::satisfied_weight_int() requires exact integer mode");
         return total_soft_int_ - evaluate(x).soft_unsat_int;
     }
-    double satisfied_weight(ga::ConstGenes x) const noexcept {
+    double satisfied_weight(ga::ConstGenes x) const {
+        validate_genes(x, "MaxSat::satisfied_weight genome dimension mismatch");
         if (exact_int_) return static_cast<double>(total_soft_int_ - evaluate(x).soft_unsat_int);
         double sat_d = const_soft_sat_, sat_c = 0.0;
         for (int cl = 0; cl < m_; ++cl) {
@@ -478,7 +499,8 @@ public:
         return sat_d + sat_c;
     }
 
-    std::uint64_t hash(ga::ConstGenes x) const noexcept {
+    std::uint64_t hash(ga::ConstGenes x) const {
+        validate_genes(x, "MaxSat::hash genome dimension mismatch");
         std::uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
         for (int v = 0; v < n_; ++v) if (x[v]) h ^= ga::mix64(static_cast<std::uint64_t>(v) + 1);
         return h ? h : 1;
@@ -490,6 +512,10 @@ public:
     // Always writes the exact optimal recombination to `out` when `completed == true`, even if it matches a parent.
     MaxSatPxResult partition_crossover_exact(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws,
                                              ga::Budget* budget = nullptr) const {
+        validate_ws(ws, "MaxSat::partition_crossover incompatible Workspace");
+        validate_genes(a, "MaxSat::partition_crossover genome a dimension mismatch");
+        validate_genes(b, "MaxSat::partition_crossover genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "MaxSat::partition_crossover output genome dimension mismatch");
         ga::copy(a, out);
         ++ws.px_calls;
         int n_diff = 0;
@@ -596,6 +622,10 @@ public:
     }
 
     void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        validate_ws(ws, "MaxSat::recombine incompatible Workspace");
+        validate_genes(a, "MaxSat::recombine genome a dimension mismatch");
+        validate_genes(b, "MaxSat::recombine genome b dimension mismatch");
+        validate_genes(ga::readonly(out), "MaxSat::recombine output genome dimension mismatch");
         if (config_.partition_crossover && partition_crossover(a, b, out, ws, &budget)) {
             return;
         }
@@ -607,7 +637,9 @@ public:
     }
 
     // Initialize incremental local-search state in `ws` for assignment `x` in O(n + sum |c|).
-    bool init_local_state(ga::ConstGenes x, Workspace& ws, ga::Budget* budget = nullptr) const noexcept {
+    bool init_local_state(ga::ConstGenes x, Workspace& ws, ga::Budget* budget = nullptr) const {
+        validate_ws(ws, "MaxSat::init_local_state incompatible Workspace");
+        validate_genes(x, "MaxSat::init_local_state genome dimension mismatch");
         std::fill(ws.hard_gain.begin(), ws.hard_gain.end(), 0);
         std::fill(ws.soft_gain_int.begin(), ws.soft_gain_int.end(), 0);
         std::fill(ws.soft_gain.begin(), ws.soft_gain.end(), 0.0);
@@ -665,7 +697,10 @@ public:
 
     // Apply single-variable flip on `x` and update all incremental invariants in `ws`.
     // Cost: O(sum_{c in inc(v)} |c|) in exact_int mode; drift-free per-neighbor recomputation in float mode.
-    void apply_flip(ga::Genes x, int v, Workspace& ws) const noexcept {
+    void apply_flip(ga::Genes x, int v, Workspace& ws) const {
+        validate_ws(ws, "MaxSat::apply_flip incompatible Workspace");
+        validate_genes(ga::readonly(x), "MaxSat::apply_flip genome dimension mismatch");
+        if (v < 0 || v >= n_) throw std::invalid_argument("MaxSat::apply_flip variable out of range");
         const int old_val = x[v];
         x[v] = old_val ^ 1;
         ws.cur_cost.hard_unsat = static_cast<std::uint64_t>(static_cast<std::int64_t>(ws.cur_cost.hard_unsat) + ws.hard_gain[v]);
@@ -756,6 +791,8 @@ public:
 
     // Incremental WalkSAT / Tabu search using O(|good_vars|) improving-variable selection (no O(n) global scan).
     void improve(ga::Genes x, MaxSatCost& score, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        validate_ws(ws, "MaxSat::improve incompatible Workspace");
+        validate_genes(ga::readonly(x), "MaxSat::improve genome dimension mismatch");
         if (m_ == 0 || budget.stopped()) { score = evaluate(ga::readonly(x)); return; }
         if (!init_local_state(ga::readonly(x), ws, &budget)) { score = evaluate(ga::readonly(x)); return; }
 
