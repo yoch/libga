@@ -90,45 +90,38 @@ public:
 //   or migration barrier) or one problem-defined inner-loop step.
 // - At zero budget (Budget(0) or already-expired deadline), Engine::initialize still produces one
 //   valid individual without calling improve() so best() is always defined.
-// - Timed budgets poll steady_clock adaptively inside tick() (every tick on slow loops >= 200 us,
-//   ramping smoothly up to every 1024 ticks on fast sub-microsecond inner loops) and at stopped().
-class Budget {
+// - Non-timed Budget(work) never reads any clock (bit-exact work trajectories).
+// - Timed Budget(start, seconds) supports two distinct polling granularities:
+//   * tick(): fine-grained homogeneous kernels (adaptive check_mask_ from 1/1 up to 1/1024 ticks).
+//   * evaluation_tick(): potentially expensive black-box evaluations (unconditional clock poll,
+//     resetting check_mask_ = 0 so sudden intra-loop fast-to-slow phase shifts never lag).
+#ifndef GA_CODINGAME
+template<class ClockT>
+class BasicBudget {
 public:
-    using Clock = std::chrono::steady_clock;
+    using Clock = ClockT;
     std::uint64_t work = 0;
 private:
-    Clock::time_point deadline_{};
-#ifndef GA_CODINGAME
-    Clock::time_point last_check_{};
-#endif
+    typename Clock::time_point deadline_{};
+    typename Clock::time_point last_check_{};
     std::uint64_t limit_;
-#ifndef GA_CODINGAME
     std::uint64_t check_mask_ = 0;
-#endif
     bool timed_, expired_ = false;
-#ifndef GA_CODINGAME
-    Budget(Clock::time_point deadline, std::uint64_t limit, bool timed, bool expired = false) noexcept :
-        deadline_(deadline), last_check_(timed ? Clock::now() : Clock::time_point{}), limit_(limit), timed_(timed), expired_(expired) {}
-#else
-    Budget(Clock::time_point deadline, std::uint64_t limit, bool timed, bool expired = false) :
-        deadline_(deadline), limit_(limit), timed_(timed), expired_(expired) {}
-#endif
+    BasicBudget(typename Clock::time_point deadline, std::uint64_t limit, bool timed, bool expired = false) noexcept :
+        deadline_(deadline), last_check_(timed ? Clock::now() : typename Clock::time_point{}),
+        limit_(limit), timed_(timed), expired_(expired) {}
 public:
-    explicit Budget(std::uint64_t limit) : limit_(limit), timed_(false) {}
-    Budget(Clock::time_point start, double seconds) :
-#ifndef GA_CODINGAME
-        last_check_(start),
-#endif
-        limit_(std::numeric_limits<std::uint64_t>::max()), timed_(true) {
+    explicit BasicBudget(std::uint64_t limit) : limit_(limit), timed_(false) {}
+    BasicBudget(typename Clock::time_point start, double seconds) :
+        last_check_(start), limit_(std::numeric_limits<std::uint64_t>::max()), timed_(true) {
         if (!std::isfinite(seconds) || seconds < 0.0 || seconds > 1e9)
             throw std::invalid_argument("invalid time budget");
-        deadline_ = start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+        deadline_ = start + std::chrono::duration_cast<typename Clock::duration>(std::chrono::duration<double>(seconds));
     }
     bool stopped() noexcept {
         if (!expired_ && (work >= limit_ || (timed_ && Clock::now() >= deadline_))) expired_ = true;
         return expired_;
     }
-#ifndef GA_CODINGAME
     // Wall-clock deadline check only (ignores work >= limit_ so an already-reserved tick in a timed slice() can finish).
     bool deadline_expired() noexcept {
         if (!timed_) return false;
@@ -139,17 +132,17 @@ public:
     void reset_poll() noexcept {
         if (timed_) { check_mask_ = 0; last_check_ = Clock::now(); }
     }
-#endif
     bool is_timed() const noexcept { return timed_; }
     std::uint64_t limit() const noexcept { return limit_; }
+    std::uint64_t check_mask() const noexcept { return check_mask_; }
     std::uint64_t remaining() const noexcept { return (expired_ || work >= limit_) ? 0 : (limit_ - work); }
     double seconds_left() const noexcept {
         return timed_ ? std::chrono::duration<double>(deadline_ - Clock::now()).count()
                       : std::numeric_limits<double>::infinity();
     }
+    // Fine-grained kernel tick with adaptive clock polling (50-200 us target reaction band).
     bool tick() noexcept {
         if (expired_ || work >= limit_) { expired_ = true; return false; }
-#ifndef GA_CODINGAME
         if (timed_ && (work & check_mask_) == 0) {
             const auto now = Clock::now();
             if (now >= deadline_) { expired_ = true; return false; }
@@ -166,13 +159,86 @@ public:
             }
             last_check_ = now;
         }
-#else
-        if (timed_ && (work & 1023) == 0 && Clock::now() >= deadline_) { expired_ = true; return false; }
-#endif
+        ++work; return true;
+    }
+    // Expensive black-box evaluation tick: zero clock reads when !timed_; unconditional clock check when timed_.
+    bool evaluation_tick() noexcept {
+        if (expired_ || work >= limit_) { expired_ = true; return false; }
+        if (timed_) {
+            const auto now = Clock::now();
+            last_check_ = now;
+            check_mask_ = 0;
+            if (now >= deadline_) { expired_ = true; return false; }
+        }
         ++work; return true;
     }
     // Create a bounded child budget sharing this deadline (optionally capped to max_seconds) and at most max_slice ticks.
     // Non-positive max_seconds yields an immediately expired timed slice; non-finite or > 1e9 max_seconds keeps parent deadline.
+    BasicBudget slice(std::uint64_t max_slice, double max_seconds = std::numeric_limits<double>::infinity()) noexcept {
+        if (stopped()) return BasicBudget(timed_ ? Clock::now() : deadline_, 0, timed_, true);
+        const std::uint64_t rem = limit_ - work;
+        const std::uint64_t cap = (max_slice < rem) ? max_slice : rem;
+        typename Clock::time_point dl = deadline_;
+        if (timed_ && std::isfinite(max_seconds)) {
+            if (max_seconds <= 0.0) return BasicBudget(Clock::now(), 0, true, true);
+            if (max_seconds <= 1e9) {
+                const auto sub_dl = Clock::now() + std::chrono::duration_cast<typename Clock::duration>(
+                    std::chrono::duration<double>(max_seconds));
+                if (sub_dl < dl) dl = sub_dl;
+            }
+        }
+        return BasicBudget(dl, cap, timed_, false);
+    }
+    void absorb(BasicBudget const& child) noexcept {
+        if (child.work > std::numeric_limits<std::uint64_t>::max() - work)
+            work = std::numeric_limits<std::uint64_t>::max();
+        else
+            work += child.work;
+        if (work >= limit_) { expired_ = true; return; }
+        if (timed_) {
+            const auto now = Clock::now();
+            last_check_ = now;
+            check_mask_ = 0;
+            if (now >= deadline_) expired_ = true;
+        }
+    }
+};
+using Budget = BasicBudget<std::chrono::steady_clock>;
+#else
+class Budget {
+public:
+    using Clock = std::chrono::steady_clock;
+    std::uint64_t work = 0;
+private:
+    Clock::time_point deadline_{};
+    std::uint64_t limit_;
+    bool timed_, expired_ = false;
+    Budget(Clock::time_point deadline, std::uint64_t limit, bool timed, bool expired = false) :
+        deadline_(deadline), limit_(limit), timed_(timed), expired_(expired) {}
+public:
+    explicit Budget(std::uint64_t limit) : limit_(limit), timed_(false) {}
+    Budget(Clock::time_point start, double seconds) :
+        limit_(std::numeric_limits<std::uint64_t>::max()), timed_(true) {
+        if (!std::isfinite(seconds) || seconds < 0.0 || seconds > 1e9)
+            throw std::invalid_argument("invalid time budget");
+        deadline_ = start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+    }
+    bool stopped() noexcept {
+        if (!expired_ && (work >= limit_ || (timed_ && Clock::now() >= deadline_))) expired_ = true;
+        return expired_;
+    }
+    bool is_timed() const noexcept { return timed_; }
+    std::uint64_t limit() const noexcept { return limit_; }
+    std::uint64_t remaining() const noexcept { return (expired_ || work >= limit_) ? 0 : (limit_ - work); }
+    double seconds_left() const noexcept {
+        return timed_ ? std::chrono::duration<double>(deadline_ - Clock::now()).count()
+                      : std::numeric_limits<double>::infinity();
+    }
+    bool tick() noexcept {
+        if (expired_ || work >= limit_) { expired_ = true; return false; }
+        if (timed_ && (work & 1023) == 0 && Clock::now() >= deadline_) { expired_ = true; return false; }
+        ++work; return true;
+    }
     Budget slice(std::uint64_t max_slice, double max_seconds = std::numeric_limits<double>::infinity()) noexcept {
         if (stopped()) return Budget(deadline_, 0, timed_, true);
         const std::uint64_t rem = limit_ - work;
@@ -193,19 +259,10 @@ public:
             work = std::numeric_limits<std::uint64_t>::max();
         else
             work += child.work;
-#ifndef GA_CODINGAME
-        if (work >= limit_) { expired_ = true; return; }
-        if (timed_) {
-            const auto now = Clock::now();
-            last_check_ = now;
-            check_mask_ = 0;
-            if (now >= deadline_) expired_ = true;
-        }
-#else
         if (work >= limit_ || (timed_ && Clock::now() >= deadline_)) expired_ = true;
-#endif
     }
 };
+#endif
 
 // Zero-allocation discounted UCB1 bandit for online Adaptive Operator Selection (AOS).
 template<std::size_t K> class OperatorBandit {

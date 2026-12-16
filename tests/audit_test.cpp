@@ -5799,6 +5799,625 @@ static int audit_v6_2() {
     return 0;
 }
 
+// =========================================================================
+// V6.2 Hardening Audit (External Audit Round 1: A01-A03, B01-B04, C02-C03,
+// D02, E04, F01, F03): deterministic simulated clock, bimodal intra-loop
+// transitions, interruptible GP fit, zero-phantom-tick slices, dual-oracle
+// tie-break & translation sparse TSP, and cross-instance Workspace owner reset.
+// =========================================================================
+struct AuditSimClock {
+    using rep = std::int64_t;
+    using period = std::nano;
+    using duration = std::chrono::nanoseconds;
+    using time_point = std::chrono::time_point<AuditSimClock>;
+    static constexpr bool is_steady = true;
+    static std::int64_t now_ns;
+    static std::uint64_t now_calls;
+    static time_point now() noexcept {
+        ++now_calls;
+        return time_point(duration(now_ns));
+    }
+    static void reset(std::int64_t t = 0) noexcept { now_ns = t; now_calls = 0; }
+    static void advance_ns(std::int64_t ns) noexcept { now_ns += ns; }
+    static void advance_us(std::int64_t us) noexcept { now_ns += us * 1000; }
+};
+std::int64_t AuditSimClock::now_ns = 0;
+std::uint64_t AuditSimClock::now_calls = 0;
+
+static int audit_v6_2_hardening() {
+    // 1. E04 + A01: Deterministic simulated-clock harness for BasicBudget<AuditSimClock>
+    {
+        using SimBudget = ga::BasicBudget<AuditSimClock>;
+        // 1a. Pure work budget NEVER calls Clock::now() across all operations
+        AuditSimClock::reset(1000);
+        {
+            SimBudget bw(50);
+            CHECK(!bw.is_timed());
+            CHECK(!bw.deadline_expired());
+            bw.reset_poll();
+            for (int k = 0; k < 25; ++k) CHECK(bw.tick());
+            for (int k = 0; k < 10; ++k) CHECK(bw.evaluation_tick());
+            auto sl = bw.slice(10, 0.001);
+            while (sl.tick()) {}
+            bw.absorb(sl);
+            CHECK(bw.work == 45 && !bw.stopped());
+            for (int k = 0; k < 5; ++k) CHECK(bw.evaluation_tick());
+            CHECK(!bw.tick() && bw.stopped());
+            CHECK(AuditSimClock::now_calls == 0);
+        }
+
+        // 1b. Adaptive tick() polling ramp (0 -> 3 -> 15 -> 63 -> 255 -> 1023), step-down & near-deadline decay
+        AuditSimClock::reset(0);
+        {
+            SimBudget bt(AuditSimClock::now(), 0.050); // 50 ms budget
+            CHECK(bt.check_mask() == 0);
+            // Fast 20 ns ticks (combinatorial inner-loop speed) ramp smoothly up to 1023 by tick 256
+            for (int k = 0; k < 300; ++k) {
+                CHECK(bt.tick());
+                AuditSimClock::advance_ns(20);
+            }
+            CHECK(bt.check_mask() == 1023);
+            const auto calls_before_fast = AuditSimClock::now_calls;
+            // Next 700 fast ticks incur 0 clock reads until next 1024 boundary
+            for (int k = 0; k < 700; ++k) {
+                CHECK(bt.tick());
+                AuditSimClock::advance_ns(20);
+            }
+            CHECK(AuditSimClock::now_calls == calls_before_fast);
+
+            // A01: Intra-loop sudden transition to 3 ms operations via evaluation_tick() has ZERO mask lag!
+            AuditSimClock::advance_us(3000);
+            CHECK(bt.evaluation_tick());
+            CHECK(bt.check_mask() == 0);
+            int slow_ops = 0;
+            while (bt.evaluation_tick()) {
+                ++slow_ops;
+                AuditSimClock::advance_us(3000);
+            }
+            // Stopped immediately once clock >= 50 ms (total clock overshoot strictly <= 1 slow op of 3 ms)
+            CHECK(AuditSimClock::now_ns >= 50'000'000 && AuditSimClock::now_ns < 53'500'000);
+            CHECK(slow_ops >= 14 && slow_ops <= 17);
+        }
+
+        // 1c. Slow-to-fast, medium-rate self-regulation, near-deadline decay, and slice/absorb reset
+        AuditSimClock::reset(0);
+        {
+            SimBudget bt(AuditSimClock::now(), 0.010); // 10 ms
+            // 1. Slow ticks (600 us each) keep mask == 0
+            for (int k = 0; k < 4; ++k) {
+                CHECK(bt.tick());
+                AuditSimClock::advance_us(600);
+            }
+            CHECK(bt.check_mask() == 0);
+            // 2. Switch to fast 20 ns ticks -> ramps mask up to 1023
+            for (int k = 0; k < 300; ++k) {
+                CHECK(bt.tick());
+                AuditSimClock::advance_ns(20);
+            }
+            CHECK(bt.check_mask() == 1023);
+            // 3. absorb() resets check_mask_ back to 0 immediately
+            auto sl = bt.slice(5, 0.005);
+            while (sl.tick()) AuditSimClock::advance_ns(20);
+            bt.absorb(sl);
+            CHECK(bt.check_mask() == 0);
+            // 3b. Medium 1 us/tick self-regulates inside [50 us, 200 us) band (mask == 63 -> 64 us polling latency)
+            for (int k = 0; k < 300; ++k) {
+                CHECK(bt.tick());
+                AuditSimClock::advance_us(1);
+            }
+            CHECK(bt.check_mask() == 63);
+            // 4. Jump to 400 us before deadline -> near-deadline decay keeps mask small
+            AuditSimClock::now_ns = 9'600'000;
+            bt.reset_poll();
+            for (int k = 0; k < 20; ++k) {
+                CHECK(bt.tick());
+                AuditSimClock::advance_us(15);
+            }
+            CHECK(bt.check_mask() == 0);
+            // 5. slice(1) with ample time: tick() consumes work==1, deadline_expired() still false until time passes!
+            auto sl1 = bt.slice(1);
+            CHECK(sl1.evaluation_tick());
+            CHECK(sl1.stopped());            // work >= limit_
+            CHECK(!sl1.deadline_expired());  // wall-clock deadline has NOT elapsed yet
+            // 6. slice(1, 0.0) on a timed parent with future deadline MUST immediately report deadline_expired() == true!
+            auto sl0 = bt.slice(1, 0.0);
+            CHECK(sl0.stopped());
+            CHECK(sl0.deadline_expired());
+            CHECK(sl0.seconds_left() <= 0.0);
+            CHECK(!sl1.deadline_expired());  // wall-clock deadline has NOT elapsed
+            AuditSimClock::now_ns = 10'000'001;
+            CHECK(sl1.deadline_expired());
+        }
+    }
+
+    // 2. A01: Dynamic intra-loop fast-to-slow bimodal black-box objective across ALL 5 continuous/surrogate engines
+    {
+        struct BimodalSphere6 {
+            mutable std::uint64_t calls = 0;
+            std::uint64_t fast_until = 64;
+            double slow_s = 0.003;
+            std::size_t size() const noexcept { return 6; }
+            double lower(std::size_t) const noexcept { return -5.0; }
+            double upper(std::size_t) const noexcept { return 5.0; }
+            double evaluate(ga::View<const double> x) const {
+                const auto idx = ++calls;
+                double s = 0.0;
+                for (double v : x) s += v * v;
+                if (idx > fast_until) {
+                    const auto t0 = ga::Budget::Clock::now();
+                    const auto tgt = t0 + std::chrono::duration_cast<ga::Budget::Clock::duration>(
+                        std::chrono::duration<double>(slow_s));
+                    while (ga::Budget::Clock::now() < tgt) {}
+                }
+                return s;
+            }
+        };
+        auto check_bimodal = [&](auto make_opt, std::uint64_t fast_n) -> int {
+            BimodalSphere6 prob;
+            prob.fast_until = fast_n;
+            auto opt = make_opt(prob);
+            const auto t0 = ga::Budget::Clock::now();
+            ga::Budget bt(t0, 0.020); // 20 ms budget: fast phase runs in <2ms, slow phase should stop in ~6 evals
+            opt.run(bt);
+            const double wall_ms = std::chrono::duration<double, std::milli>(ga::Budget::Clock::now() - t0).count();
+            CHECK(opt.has_best() && std::isfinite(opt.best_score()));
+            CHECK(prob.calls <= fast_n + 14);
+            CHECK(wall_ms < 60.0);
+            return 0;
+        };
+        CHECK(check_bimodal([](BimodalSphere6& p) {
+            ga::real::LShadeConfig c; c.init_pop = 12; c.lpsr_evaluations = 400;
+            return ga::real::LShade<BimodalSphere6>(p, 301, c);
+        }, 280) == 0);
+        CHECK(check_bimodal([](BimodalSphere6& p) {
+            return ga::real::SepCmaEs<BimodalSphere6>(p, 302);
+        }, 280) == 0);
+        CHECK(check_bimodal([](BimodalSphere6& p) {
+            ga::surrogate::BayesOptConfig c; c.init_samples = 8; c.candidates_per_step = 32; c.refit_interval = 8;
+            return ga::surrogate::BayesOpt<BimodalSphere6>(p, 303, c);
+        }, 16) == 0);
+        CHECK(check_bimodal([](BimodalSphere6& p) {
+            ga::surrogate::SurrogateLShadeConfig c; c.base.init_pop = 12; c.base.lpsr_evaluations = 400; c.pre_candidates = 4;
+            return ga::surrogate::SurrogateLShade<BimodalSphere6>(p, 304, c);
+        }, 40) == 0);
+        CHECK(check_bimodal([](BimodalSphere6& p) {
+            return ga::surrogate::SurrogateSepCmaEs<BimodalSphere6>(p, 305);
+        }, 40) == 0);
+    }
+
+    // 3. A02a/A02b/A02c + A03: Interruptible GP fit(&budget), large-lambda gen-0 expiry, and zero-phantom-tick slices
+    {
+        struct Sphere4 {
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return -3.0; }
+            double upper(std::size_t) const noexcept { return 3.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 0.0; for (double v : x) s += v * v; return s;
+            }
+        } sp4;
+
+        // 3a. A02a: RankGpModel::fit(&budget) across M = 96, 256, 512, 1024
+        for (std::size_t M : {std::size_t(96), std::size_t(256), std::size_t(512), std::size_t(1024)}) {
+            ga::surrogate::SurrogateConfig scfg;
+            scfg.max_archive = M;
+            ga::surrogate::RankGpModel gp(4, scfg);
+            gp.reset(sp4);
+            ga::Random r(400 + M);
+            double x[4];
+            for (std::size_t i = 0; i < M; ++i) {
+                for (int d = 0; d < 4; ++d) x[d] = -3.0 + 6.0 * r.unit();
+                gp.add_sample({x, 4}, sp4.evaluate({x, 4}));
+            }
+            // Pre-fit with small archive first (only on M == 96) to verify pre-expired fit preserves previous snapshot
+            if (M == 96) {
+                CHECK(gp.fit());
+                CHECK(gp.ready() && gp.fitted_size() == 96);
+                const double qx[4] = {0.5, -0.5, 0.25, -0.25};
+                double ref_mu = 0.0, ref_sd = 0.0;
+                gp.predict({qx, 4}, ref_mu, ref_sd);
+                ga::Budget b_exp(ga::Budget::Clock::now(), 0.0);
+                CHECK(!gp.fit(&b_exp));
+                CHECK(gp.ready() && gp.fitted_size() == 96);
+                // Zero-duration timed slice from a future parent deadline must also abort immediately & preserve snapshot
+                ga::Budget b_future(ga::Budget::Clock::now(), 10.0);
+                auto sl_zero_dl = b_future.slice(1, 0.0);
+                CHECK(sl_zero_dl.deadline_expired());
+                CHECK(!gp.fit(&sl_zero_dl));
+                CHECK(gp.ready() && gp.fitted_size() == 96);
+                double aft_mu = 0.0, aft_sd = 0.0;
+                gp.predict({qx, 4}, aft_mu, aft_sd);
+                CHECK(aft_mu == ref_mu && aft_sd == ref_sd);
+            }
+            // Mid-Cholesky abort test on M >= 512 with tiny deadline (100 us) -> either finishes validly or cleanly invalidates!
+            if (M >= 512) {
+                ga::Budget b_tiny(ga::Budget::Clock::now(), 0.0001);
+                const bool ok = gp.fit(&b_tiny);
+                if (!ok) {
+                    // Snapshot MUST be explicitly invalidated (never partially overwritten + ready!)
+                    CHECK(!gp.ready() && gp.fitted_size() == 0);
+                    // Recovery with a non-timed budget must succeed cleanly
+                    ga::Budget b_rec(10);
+                    CHECK(gp.fit(&b_rec) && gp.ready() && gp.fitted_size() == M);
+                    const double qx[4] = {0.1, 0.2, -0.3, 0.4};
+                    double pr_mu = 0.0, pr_sd = 0.0;
+                    gp.predict({qx, 4}, pr_mu, pr_sd);
+                    CHECK(std::isfinite(pr_mu) && std::isfinite(pr_sd) && pr_sd >= 0.0);
+                } else {
+                    CHECK(gp.ready() && gp.fitted_size() == M);
+                }
+            }
+        }
+
+        // 3b. A02c: SurrogateSepCmaEs with huge lambda = 2000 & already-expired timed budget completes 1 incumbent fast
+        {
+            ga::surrogate::SurrogateSepCmaConfig cfg;
+            cfg.base.lambda = 2000;
+            cfg.oversample_factor = 4;
+            ga::surrogate::SurrogateSepCmaEs<Sphere4> opt(sp4, 501, cfg);
+            const auto t0 = ga::Budget::Clock::now();
+            ga::Budget b0(t0, 0.0);
+            opt.run(b0);
+            const double ms = std::chrono::duration<double, std::milli>(ga::Budget::Clock::now() - t0).count();
+            // Already-expired budget produces 1 incumbent (historical contract) with 0 consumed budget ticks
+            CHECK(opt.has_best() && opt.evaluations == 1 && b0.work == 0);
+            CHECK(ms < 50.0);
+            // Resuming with Budget(3) evaluates exactly 3 more candidates cleanly
+            ga::Budget b3(3);
+            opt.run(b3);
+            CHECK(opt.evaluations == 4 && b3.work == 3);
+        }
+
+        // 3c. A03: Zero phantom ticks on timed slice(1) aborted before evaluate() + exact resume + 1-to-1 progress
+        {
+            ga::surrogate::BayesOptConfig bcfg;
+            bcfg.init_samples = 6; bcfg.candidates_per_step = 256; bcfg.refit_interval = 1;
+            ga::surrogate::BayesOpt<Sphere4> bo(sp4, 601, bcfg);
+            ga::Budget bi(6); bo.run(bi);
+            CHECK(bo.evaluations == 6 && bi.work == 6);
+            // Already-expired timed slice(1) must charge 0 phantom ticks!
+            ga::Budget parent_exp(ga::Budget::Clock::now(), 1.0);
+            auto sl_zero = parent_exp.slice(1, 1e-9);
+            bo.run(sl_zero);
+            CHECK(bo.evaluations == 6 + sl_zero.work);
+            // 15 repeated timed slice(1) calls with ample time advance 1-to-1 (work == evals == +15)
+            ga::Budget parent(ga::Budget::Clock::now(), 5.0);
+            for (int k = 0; k < 15; ++k) {
+                auto sl = parent.slice(1, 0.5);
+                bo.run(sl);
+                parent.absorb(sl);
+            }
+            CHECK(parent.work == 15 && bo.evaluations == 6 + sl_zero.work + 15);
+            // Resume with exact work budget(3)
+            const auto ev0 = bo.evaluations;
+            ga::Budget bw(3); bo.run(bw);
+            CHECK(bo.evaluations == ev0 + 3 && bw.work == 3);
+        }
+        {
+            ga::surrogate::SurrogateLShadeConfig scfg;
+            scfg.base.init_pop = 6; scfg.base.lpsr_evaluations = 40; scfg.pre_candidates = 128; scfg.refit_interval = 1;
+            ga::surrogate::SurrogateLShade<Sphere4> sal(sp4, 602, scfg);
+            ga::Budget bi(6); sal.run(bi);
+            CHECK(sal.evaluations == 6 && bi.work == 6);
+            ga::Budget parent(ga::Budget::Clock::now(), 5.0);
+            auto sl_tiny = parent.slice(1, 1e-9);
+            sal.run(sl_tiny);
+            CHECK(sal.evaluations == 6 + sl_tiny.work);
+            for (int k = 0; k < 15; ++k) {
+                auto sl = parent.slice(1, 0.5);
+                sal.run(sl);
+                parent.absorb(sl);
+            }
+            CHECK(parent.work == 15 && sal.evaluations == 6 + sl_tiny.work + 15);
+            const auto ev0 = sal.evaluations;
+            ga::Budget bw(3); sal.run(bw);
+            CHECK(sal.evaluations == ev0 + 3 && bw.work == 3);
+        }
+
+        // 3d. Anti-starvation across repeated short timed slices when GP fit exceeds slice duration (all 3 surrogate engines)
+        {
+            ga::Budget p_s(ga::Budget::Clock::now(), 15.0);
+            // BayesOpt: warm up 384 archive samples (fit ~3 ms Release / ~30 ms TSan), then 8 repeated 500 us slices -> MUST advance!
+            ga::surrogate::BayesOptConfig bsc;
+            bsc.init_samples = 384; bsc.max_archive = 384; bsc.candidates_per_step = 64; bsc.refit_interval = 1;
+            ga::surrogate::BayesOpt<Sphere4> bo_s(sp4, 701, bsc);
+            ga::Budget bi_s(384); bo_s.run(bi_s);
+            CHECK(bo_s.evaluations == 384);
+            for (int k = 0; k < 8; ++k) {
+                auto sl = p_s.slice(1, 0.0005);
+                bo_s.run(sl);
+                p_s.absorb(sl);
+            }
+            CHECK(bo_s.evaluations >= 387);
+
+            // SurrogateLShade: warm up 384 archive samples, then 8 repeated 500 us slices -> MUST advance!
+            ga::surrogate::SurrogateLShadeConfig lsc;
+            lsc.base.init_pop = 384; lsc.base.lpsr_evaluations = 500; lsc.max_archive = 384; lsc.refit_interval = 1;
+            ga::surrogate::SurrogateLShade<Sphere4> ls_s(sp4, 702, lsc);
+            ga::Budget li_s(384); ls_s.run(li_s);
+            CHECK(ls_s.evaluations == 384);
+            for (int k = 0; k < 8; ++k) {
+                auto sl = p_s.slice(1, 0.0005);
+                ls_s.run(sl);
+                p_s.absorb(sl);
+            }
+            CHECK(ls_s.evaluations >= 387);
+
+            // SurrogateSepCmaEs: warm up gen 0 (lambda=384), then 8 repeated 500 us slices -> MUST advance!
+            ga::surrogate::SurrogateSepCmaConfig csc;
+            csc.base.lambda = 384; csc.max_archive = 384; csc.oversample_factor = 2;
+            ga::surrogate::SurrogateSepCmaEs<Sphere4> cm_s(sp4, 703, csc);
+            ga::Budget ci_s(384); cm_s.run(ci_s);
+            CHECK(cm_s.evaluations == 384);
+            for (int k = 0; k < 8; ++k) {
+                auto sl = p_s.slice(1, 0.0005);
+                cm_s.run(sl);
+                p_s.absorb(sl);
+            }
+            CHECK(cm_s.evaluations >= 387);
+        }
+    }
+
+    // 4. B01 + B02 + B03 + B04 + C02 + C03: Exhaustive dual-oracle sparse TSP tie-breaks, geometries,
+    //    k values (1..64), translations (0..1e16), dense/sparse boundary (1999..2002), and dense 1e-200.
+    {
+        auto verify_tsp_dual_oracle = [](std::vector<problems::Point> const& pts, int k, bool idist,
+                                         bool exhaustive_all_verts,
+                                         problems::Tsp::SparseBuilder expected_builder) -> int {
+            problems::TspConfig cfg;
+            cfg.neighbours = k;
+            const problems::Tsp tsp(pts, idist, cfg);
+            const int N = int(pts.size());
+            CHECK(tsp.is_sparse() == (N > problems::Tsp::DENSE_LIMIT));
+            if (tsp.is_sparse() && expected_builder != problems::Tsp::SparseBuilder::none) {
+                CHECK(tsp.sparse_build_stats().builder == expected_builder);
+            }
+            std::vector<int> verts;
+            if (exhaustive_all_verts) {
+                verts.resize(static_cast<std::size_t>(N));
+                std::iota(verts.begin(), verts.end(), 0);
+            } else {
+                for (int u : {0, 1, 2, 15, 24, 63, 64, N / 3, N / 2 - 1, N / 2, N - 2, N - 1})
+                    if (u >= 0 && u < N) verts.push_back(u);
+                for (int u = 100; u < N; u += 193) verts.push_back(u);
+            }
+            std::vector<std::pair<double, int>> ref_prod(static_cast<std::size_t>(N - 1));
+            std::vector<std::uint8_t> seen_nb(static_cast<std::size_t>(N), 0);
+            for (int u : verts) {
+                // Oracle 1 (B01): exact exhaustive sort under production distance_at(u, v)
+                std::size_t m = 0;
+                for (int v = 0; v < N; ++v) if (v != u) ref_prod[m++] = {tsp.distance_at(u, v), v};
+                std::partial_sort(ref_prod.begin(), ref_prod.begin() + k, ref_prod.end());
+                for (int q = 0; q < k; ++q) {
+                    const int gv = tsp.neighbour_city(u, q);
+                    const double gd = tsp.neighbour_dist(u, q);
+                    CHECK(gv >= 0 && gv < N && gv != u);
+                    CHECK(!seen_nb[static_cast<std::size_t>(gv)]);
+                    seen_nb[static_cast<std::size_t>(gv)] = 1;
+                    CHECK(gv == ref_prod[static_cast<std::size_t>(q)].second);
+                    CHECK(gd == ref_prod[static_cast<std::size_t>(q)].first);
+                    if (q > 0) {
+                        const double pd = tsp.neighbour_dist(u, q - 1);
+                        const int pv = tsp.neighbour_city(u, q - 1);
+                        CHECK(gd > pd || (gd == pd && gv > pv));
+                    }
+                    // Oracle 2 (B01): independent std::hypot accuracy check
+                    const double hd_raw = std::hypot(pts[static_cast<std::size_t>(u)].x - pts[static_cast<std::size_t>(gv)].x,
+                                                     pts[static_cast<std::size_t>(u)].y - pts[static_cast<std::size_t>(gv)].y);
+                    const double hd = idist ? std::floor(hd_raw + 0.5) : hd_raw;
+                    if (!idist) {
+                        CHECK(std::abs(gd - hd) <= 1e-13 * std::max(hd, std::numeric_limits<double>::min()));
+                    } else if (hd < 9007199254740992.0) {
+                        CHECK(std::abs(gd - hd) <= 1.0); // half-way tie-boundary at most 1 ULP rounding diff
+                    }
+                }
+                for (int q = 0; q < k; ++q) seen_nb[static_cast<std::size_t>(tsp.neighbour_city(u, q))] = 0;
+                // Sparse alpha_near_ must equal exact prefix of near_
+                if (tsp.is_sparse()) {
+                    for (int q = 0; q < tsp.num_alpha_neighbours(); ++q) {
+                        CHECK(tsp.alpha_neighbour_city(u, q) == tsp.neighbour_city(u, q));
+                        CHECK(tsp.alpha_neighbour_dist(u, q) == tsp.neighbour_dist(u, q));
+                    }
+                }
+            }
+            return 0;
+        };
+
+        // B02: Exhaustive ALL-2025-vertex verification on a regular 45x45 lattice (massive exact ties!)
+        {
+            std::vector<problems::Point> grid45;
+            grid45.reserve(2025);
+            for (int y = 0; y < 45; ++y)
+                for (int x = 0; x < 45; ++x)
+                    grid45.push_back({double(x), double(y)});
+            CHECK(verify_tsp_dual_oracle(grid45, 16, false, true, problems::Tsp::SparseBuilder::uniform_grid) == 0);
+            CHECK(verify_tsp_dual_oracle(grid45, 24, true, false, problems::Tsp::SparseBuilder::uniform_grid) == 0);
+        }
+
+        // B02 + C02: Concentric circles, regular polygon, parallel lines, symmetric mirror pairs,
+        // integer half-way thresholds, 1-ULP-spaced points, and multiple coincident blocks across k in {1,2,7,8,16,24,64}
+        {
+            constexpr double PI = 3.14159265358979323846;
+            const int N = 2006;
+            // Concentric circles (4 rings)
+            std::vector<problems::Point> circles(static_cast<std::size_t>(N));
+            for (int i = 0; i < N; ++i) {
+                const double rad = 10.0 * double(1 + (i % 4));
+                const double ang = 2.0 * PI * double(i / 4) / double((N + 3) / 4);
+                circles[static_cast<std::size_t>(i)] = {rad * std::cos(ang), rad * std::sin(ang)};
+            }
+            for (int k : {1, 2, 7, 8, 16, 24, 64}) {
+                CHECK(verify_tsp_dual_oracle(circles, k, false, false, problems::Tsp::SparseBuilder::none) == 0);
+            }
+            // Regular polygon
+            std::vector<problems::Point> poly(static_cast<std::size_t>(N));
+            for (int i = 0; i < N; ++i) {
+                const double ang = 2.0 * PI * double(i) / double(N);
+                poly[static_cast<std::size_t>(i)] = {1000.0 * std::cos(ang), 1000.0 * std::sin(ang)};
+            }
+            CHECK(verify_tsp_dual_oracle(poly, 64, false, false, problems::Tsp::SparseBuilder::none) == 0);
+            // Parallel lines (aspect 1000:1 -> KD-tree)
+            std::vector<problems::Point> plines(static_cast<std::size_t>(N));
+            for (int i = 0; i < N; ++i) plines[static_cast<std::size_t>(i)] = {double(i / 2) * 1.0, double(i % 2) * 0.5};
+            CHECK(verify_tsp_dual_oracle(plines, 32, true, false, problems::Tsp::SparseBuilder::kdtree) == 0);
+            // Integer half-way rounding thresholds (0.4999999 / 0.5000001) + 1-ULP-spaced points
+            std::vector<problems::Point> half_ulp(static_cast<std::size_t>(N));
+            for (int i = 0; i < 40; ++i) half_ulp[static_cast<std::size_t>(i)] = {std::nextafter(1.0, 2.0) * double(i % 2) + 1.0 * double(1 - i % 2), 0.0};
+            for (int i = 40; i < N; ++i) half_ulp[static_cast<std::size_t>(i)] = {double(i - 40) * 0.5000001, (i % 3 == 0) ? 0.4999999 : 0.0};
+            CHECK(verify_tsp_dual_oracle(half_ulp, 24, true, false, problems::Tsp::SparseBuilder::kdtree) == 0);
+            // C02: Multiple coincident blocks of sizes 10, 40, 600, 600 + scattered points; k = 64 > block_size(10, 40)
+            std::vector<problems::Point> mcoinc(static_cast<std::size_t>(N));
+            for (int i = 0; i < 10; ++i) mcoinc[static_cast<std::size_t>(i)] = {0.0, 0.0};
+            for (int i = 10; i < 50; ++i) mcoinc[static_cast<std::size_t>(i)] = {10.0, 0.0};
+            for (int i = 50; i < 650; ++i) mcoinc[static_cast<std::size_t>(i)] = {100.0, 100.0};
+            for (int i = 650; i < 1250; ++i) mcoinc[static_cast<std::size_t>(i)] = {100.0, 100.0}; // split-stressing duplicate block
+            ga::Random r(707);
+            for (int i = 1250; i < N; ++i) mcoinc[static_cast<std::size_t>(i)] = {r.unit() * 200.0, r.unit() * 200.0};
+            CHECK(verify_tsp_dual_oracle(mcoinc, 64, false, false, problems::Tsp::SparseBuilder::kdtree) == 0);
+            CHECK(verify_tsp_dual_oracle(mcoinc, 16, true, false, problems::Tsp::SparseBuilder::kdtree) == 0);
+        }
+
+        // B03: Translation invariance at offsets 0, 1e9, 1e12, 1e16 (oracle evaluated on represented doubles!)
+        {
+            ga::Random r(808);
+            std::vector<problems::Point> base(2005);
+            for (auto& pt : base) pt = {r.unit() * 100.0, r.unit() * 100.0};
+            for (double shift : {0.0, 1e9, 1e12, 1e16}) {
+                std::vector<problems::Point> tr = base;
+                for (auto& pt : tr) { pt.x += shift; pt.y += shift; }
+                CHECK(verify_tsp_dual_oracle(tr, 16, false, false, problems::Tsp::SparseBuilder::none) == 0);
+            }
+        }
+
+        // B04: Dense/sparse boundary N in {1999, 2000, 2001, 2002} + dense N=2 at 1e-200 (float & int)
+        {
+            for (int N : {1999, 2000, 2001, 2002}) {
+                ga::Random r(900 + static_cast<std::uint64_t>(N));
+                std::vector<problems::Point> pts(static_cast<std::size_t>(N));
+                for (auto& pt : pts) pt = {r.unit() * 1000.0, r.unit() * 1000.0};
+                problems::TspConfig cfg; cfg.neighbours = 8;
+                const problems::Tsp tsp(pts, false, cfg);
+                CHECK(tsp.is_sparse() == (N > 2000));
+                if (N > 2000) CHECK(tsp.sparse_build_stats().dist_evals > 0);
+            }
+            // Dense N=2 at 1e-200
+            std::vector<problems::Point> tiny2 = {{0.0, 0.0}, {1e-200, 0.0}};
+            problems::Tsp tsp_f(tiny2, false), tsp_i(tiny2, true);
+            CHECK(!tsp_f.is_sparse() && !tsp_i.is_sparse());
+            CHECK(std::abs(tsp_f.distance_at(0, 1) - 1e-200) <= 1e-213);
+            int tour2[2] = {0, 1};
+            CHECK(std::abs(tsp_f.evaluate({tour2, 2}) - 2e-200) <= 1e-212);
+            CHECK(tsp_i.distance_at(0, 1) == 0.0 && tsp_i.evaluate({tour2, 2}) == 0.0);
+        }
+    }
+
+    // 5. D02 + F01 + F03: all_coincident_ auxiliary state & recombine->improve, cross-instance Workspace owner reset, PFSP partial lengths
+    {
+        ga::Random rng(999);
+        // D02: all_coincident_ with non-normalized tour, recombine->improve, expired budget
+        {
+            const int N = 2005;
+            std::vector<problems::Point> pts(static_cast<std::size_t>(N), {42.0, 42.0});
+            const problems::Tsp tsp(pts, false);
+            CHECK(tsp.sparse_build_stats().builder == problems::Tsp::SparseBuilder::coincident_fast);
+            auto ws = tsp.make_workspace();
+            std::vector<int> a(static_cast<std::size_t>(N)), b(static_cast<std::size_t>(N)), out(static_cast<std::size_t>(N));
+            tsp.initialize({a.data(), a.size()}, ws, rng, 0);
+            tsp.initialize({b.data(), b.size()}, ws, rng, 1);
+            ga::Budget bt(1000);
+            tsp.recombine({a.data(), a.size()}, {b.data(), b.size()}, {out.data(), out.size()}, ws, rng, bt);
+            // Intentionally rotate out so out[0] != 0 before improve()!
+            std::rotate(out.begin(), out.begin() + 7, out.end());
+            CHECK(out[0] != 0);
+            ws.tadj_valid = true;
+            ws.dirty_valid = true;
+            ws.last_arm_valid = true;
+            double cost = 999.0;
+            ga::Budget b_imp(100);
+            tsp.improve({out.data(), out.size()}, cost, ws, rng, b_imp);
+            CHECK(cost == 0.0 && out[0] == 0 && tsp.valid({out.data(), out.size()}, ws));
+            CHECK(!ws.dirty_valid && !ws.tadj_valid && !ws.last_arm_valid);
+            // Expired budget
+            ga::Budget b0(0);
+            double c0 = 0.0;
+            tsp.improve({out.data(), out.size()}, c0, ws, rng, b0);
+            CHECK(tsp.valid({out.data(), out.size()}, ws));
+        }
+
+        // F01: Cross-instance Workspace reuse on same-dimension Tsp & Cvrp WITHOUT initialize(0) + placement-new
+        {
+            std::vector<problems::Point> p1 = {{0,0},{10,0},{10,10},{0,10},{5,5},{2,8}};
+            std::vector<problems::Point> p2 = {{0,0},{1,100},{200,1},{50,50},{200,100},{0,100}};
+            problems::Tsp t1(p1), t2(p2);
+            CHECK(t1.instance_id() != t2.instance_id());
+            auto ws = t1.make_workspace();
+            int tour[6] = {0, 1, 2, 3, 4, 5};
+            double c1 = t1.evaluate({tour, 6});
+            ga::Budget b(500);
+            t1.improve({tour, 6}, c1, ws, rng, b);
+            ws.dirty_valid = true;
+            ws.dirty_tour_hash = t1.hash({tour, 6});
+            ws.tadj_valid = true;
+            CHECK(ws.owner_id == t1.instance_id());
+            // Reuse directly on t2 WITHOUT initialize(0) -> owner_id MUST reset stale DLB/polished/bandit state!
+            double c2 = t2.evaluate({tour, 6});
+            ga::Budget b2(500);
+            t2.improve({tour, 6}, c2, ws, rng, b2);
+            CHECK(ws.owner_id == t2.instance_id());
+            CHECK(std::abs(c2 - t2.evaluate({tour, 6})) <= 1e-9);
+            // Placement-new at identical memory address gets a distinct instance_id_
+            alignas(problems::Tsp) unsigned char storage[sizeof(problems::Tsp)];
+            auto* tp = ::new (static_cast<void*>(storage)) problems::Tsp(p1);
+            const auto id_a = tp->instance_id();
+            tp->~Tsp();
+            tp = ::new (static_cast<void*>(storage)) problems::Tsp(p2);
+            CHECK(tp->instance_id() != id_a);
+            tp->~Tsp();
+
+            // Same-dimension Cvrp cross-instance Workspace reuse resets penalty_cap
+            std::vector<problems::CvrpCustomer> cs1 = {{1,0,2},{0,1,2},{-1,0,2},{0,-1,2}};
+            std::vector<problems::CvrpCustomer> cs2 = {{100,0,2},{0,100,2},{-100,0,2},{0,-100,2}};
+            problems::Cvrp cv1(0, 0, cs1, 5), cv2(0, 0, cs2, 5);
+            CHECK(cv1.instance_id() != cv2.instance_id());
+            auto cws = cv1.make_workspace();
+            int ct[4] = {1, 2, 3, 4};
+            double cc1 = cv1.evaluate({ct, 4}, cws);
+            ga::Budget cb1(500);
+            cv1.improve({ct, 4}, cc1, cws, rng, cb1);
+            cws.penalty_cap = 99999.0;
+            CHECK(cws.owner_id == cv1.instance_id());
+            double cc2 = cv2.evaluate({ct, 4}, cws);
+            ga::Budget cb2(500);
+            cv2.improve({ct, 4}, cc2, cws, rng, cb2);
+            CHECK(cws.owner_id == cv2.instance_id() && cws.penalty_cap != 99999.0);
+        }
+
+        // F03: PFSP partial sequence lengths 0, 1, N-1, N + recovery after rejected call
+        {
+            std::vector<int> P = {2,3,4, 1,5,2, 3,2,1, 4,1,3};
+            problems::Pfsp pfsp(4, 3, P);
+            auto ws = pfsp.make_workspace();
+            int seq[4] = {0, 1, 2, 3};
+            CHECK(pfsp.makespan(nullptr, 0, ws) == 0);
+            CHECK(pfsp.makespan(seq, 1, ws) == 9);  // job 0: 2+3+4
+            CHECK(pfsp.makespan(seq, 3, ws) > 9);
+            CHECK(pfsp.makespan(seq, 4, ws) == int(std::llround(pfsp.evaluate({seq, 4}, ws))));
+            int partial[4] = {-1, -1, -1, -1};
+            CHECK(pfsp.insert_best_position({partial, 4}, 0, 0, ws) == 9 && partial[0] == 0);
+            CHECK(pfsp.insert_best_position({partial, 4}, 1, 1, ws) > 0);
+            CHECK(pfsp.insert_best_position({partial, 4}, 2, 2, ws) > 0);
+            const int full_ms = pfsp.insert_best_position({partial, 4}, 3, 3, ws);
+            CHECK(pfsp.valid({partial, 4}, ws) && full_ms == pfsp.makespan(partial, 4, ws));
+            bool threw = false;
+            try { (void)pfsp.insert_best_position({partial, 4}, 4, 0, ws); } catch (std::invalid_argument const&) { threw = true; }
+            CHECK(threw);
+            // Workspace remains healthy after rejected call
+            CHECK(pfsp.makespan(partial, 4, ws) == full_ms);
+        }
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -5817,6 +6436,7 @@ int main() {
     if (audit_v6_1_perf() != 0) return 1;
     if (audit_v6_1_hardening() != 0) return 1;
     if (audit_v6_2() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + Hardening + V6.2).\n";
+    if (audit_v6_2_hardening() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + Hardening).\n";
     return 0;
 }

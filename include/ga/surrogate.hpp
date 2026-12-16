@@ -243,7 +243,12 @@ public:
     }
 
     // Fits rank-warped targets, ARD lengthscales, and Cholesky factorization in place. Zero allocations.
-    bool fit() noexcept {
+    // Optional timed Budget* enables cooperative mid-Cholesky interruption:
+    // - If deadline has already elapsed on entry, any existing fitted snapshot is preserved untouched.
+    // - Once in-place snapshot buffers (inv_ell_, u_fit_scaled_, L_) begin updating, fitted_ is explicitly
+    //   cleared first so a mid-factorization abort never exposes a partially overwritten snapshot.
+    // - Non-timed budgets (or budget == nullptr) perform zero clock reads (bit-exact work behavior).
+    bool fit(Budget* budget = nullptr) noexcept {
         auto fail_fit = [&]() noexcept -> bool {
             fitted_ = false;
             m_fit_ = 0;
@@ -252,6 +257,7 @@ public:
             return false;
         };
         if (m_ < 4) return fail_fit();
+        if (budget && budget->deadline_expired()) return false;
 
         std::iota(order_.begin(), order_.begin() + m_, 0);
         std::sort(order_.begin(), order_.begin() + m_, [&](std::size_t a, std::size_t b) {
@@ -315,6 +321,11 @@ public:
         for (std::size_t i = 0; i < m_; ++i) {
             if (!std::isfinite(y_warped_[i])) return fail_fit();
         }
+        if (budget && budget->deadline_expired()) return false;
+
+        // Explicitly invalidate old snapshot before mutating in-place fitted buffers.
+        fitted_ = false;
+        m_fit_ = 0;
         y_min_warped_ = y_warped_[order_[0]];
 
         const double base_scale = std::sqrt(double(d_));
@@ -343,11 +354,14 @@ public:
             for (std::size_t j = 0; j < d_; ++j) si[j] = ui[j] * inv_ell_[j];
         }
 
+        const std::size_t row_chk_mask = (m_ >= 256) ? 3 : 15;
         double nug = std::max(1e-9, cfg_.nugget);
         bool spd_ok = false;
         for (int attempt = 0; attempt < 6 && !spd_ok; ++attempt) {
+            if (budget && budget->deadline_expired()) return fail_fit();
             spd_ok = true;
             for (std::size_t i = 0; i < m_; ++i) {
+                if (budget && (i & row_chk_mask) == row_chk_mask && budget->deadline_expired()) return fail_fit();
                 const double* si = u_fit_scaled_.data() + i * d_;
                 double* Li = L_.data() + i * cap_;
                 for (std::size_t j = 0; j <= i; ++j) {
@@ -370,6 +384,7 @@ public:
         if (!spd_ok) return fail_fit();
         active_nugget_ = nug;
 
+        if (budget && m_ >= 256 && budget->deadline_expired()) return fail_fit();
         double* vq = default_q_.v_q.data();
         for (std::size_t i = 0; i < m_; ++i) {
             const double* Li = L_.data() + i * cap_;
@@ -481,6 +496,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     bool lhs_built_ = false;
     bool has_best_ = false;
     bool improved_since_fit_ = false;
+    bool fallback_next_step_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -496,8 +512,10 @@ public:
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
     std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_fit_aborts = 0;
     std::uint64_t gp_snapshot_age_sum = 0;
     std::uint64_t gp_screen_steps = 0;
+    std::uint64_t abandoned_steps = 0;
 
     BayesOpt(ContinuousProblem& problem, std::uint64_t seed, BayesOptConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -539,8 +557,8 @@ public:
         }
 
         while (init_done_ < init_n_) {
-            if (init_done_ > 0 && !budget.tick()) return;
-            if (init_done_ == 0) (void)budget.tick();
+            if (init_done_ > 0 && !budget.evaluation_tick()) return;
+            if (init_done_ == 0) (void)budget.evaluation_tick();
             View<const double> xi{lhs_grid_.data() + init_done_ * n_, n_};
             const double sc = problem_.evaluate(xi);
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite BayesOpt fitness");
@@ -556,16 +574,26 @@ public:
 
         const double dycors_prob = std::min(1.0, 12.0 / double(n_));
 
-        while (!budget.stopped() && budget.tick()) {
-            if (gp_.size() >= 4 &&
+        while (!budget.stopped()) {
+            const bool bypass_surr = fallback_next_step_;
+            if (!bypass_surr && gp_.size() >= 4 &&
                 (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval ||
                  (cfg_.refit_on_improvement && improved_since_fit_))) {
                 ++gp_fit_attempts;
-                if (gp_.fit()) ++gp_fits;
-                improved_since_fit_ = false;
-                if (budget.deadline_expired()) return;
+                if (gp_.fit(&budget)) {
+                    ++gp_fits;
+                    improved_since_fit_ = false;
+                } else if (budget.deadline_expired()) {
+                    fallback_next_step_ = true;
+                    ++gp_fit_aborts;
+                    ++abandoned_steps;
+                    return;
+                } else {
+                    improved_since_fit_ = false;
+                }
             }
-            if (gp_.ready()) {
+            if (!bypass_surr && budget.deadline_expired()) { fallback_next_step_ = true; ++abandoned_steps; return; }
+            if (!bypass_surr && gp_.ready()) {
                 gp_snapshot_age_sum += gp_.samples_since_fit();
                 ++gp_screen_steps;
             }
@@ -574,8 +602,14 @@ public:
             double best_acq = -std::numeric_limits<double>::infinity();
             bool have_win = false;
 
-            for (std::size_t c = 0; c < cfg_.candidates_per_step; ++c) {
-                if ((c & 31) == 31 && budget.deadline_expired()) return;
+            const std::size_t n_cand = bypass_surr ? 1 : cfg_.candidates_per_step;
+            const std::size_t screen_mask = (gp_.fitted_size() >= 256) ? 0 : ((gp_.fitted_size() >= 96) ? 3 : 15);
+            for (std::size_t c = 0; c < n_cand; ++c) {
+                if (!bypass_surr && (c & screen_mask) == screen_mask && budget.deadline_expired()) {
+                    fallback_next_step_ = true;
+                    ++abandoned_steps;
+                    return;
+                }
                 const bool local_tr = (c < (cfg_.candidates_per_step * 3) / 4);
                 if (local_tr) {
                     std::size_t changed = 0;
@@ -601,19 +635,29 @@ public:
                     }
                 }
 
-                const double acq = use_ei ? gp_.expected_improvement({cand_.data(), n_})
-                                          : -gp_.lcb({cand_.data(), n_}, kappa);
-                ++surrogate_queries;
-                if (!have_win || (std::isfinite(acq) && acq > best_acq)) {
-                    best_acq = std::isfinite(acq) ? acq : best_acq;
+                if (bypass_surr) {
                     have_win = true;
                     copy(View<const double>{cand_.data(), n_}, View<double>{win_cand_.data(), n_});
+                } else {
+                    const double acq = use_ei ? gp_.expected_improvement({cand_.data(), n_})
+                                              : -gp_.lcb({cand_.data(), n_}, kappa);
+                    ++surrogate_queries;
+                    if (!have_win || (std::isfinite(acq) && acq > best_acq)) {
+                        best_acq = std::isfinite(acq) ? acq : best_acq;
+                        have_win = true;
+                        copy(View<const double>{cand_.data(), n_}, View<double>{win_cand_.data(), n_});
+                    }
                 }
             }
 
-            if (budget.deadline_expired()) return;
+            if (!budget.evaluation_tick()) {
+                if (budget.deadline_expired()) fallback_next_step_ = true;
+                ++abandoned_steps;
+                return;
+            }
             const double sc = problem_.evaluate({win_cand_.data(), n_});
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite BayesOpt candidate fitness");
+            fallback_next_step_ = false;
             ++evaluations;
             gp_.add_sample({win_cand_.data(), n_}, orient(sc));
 
@@ -641,7 +685,7 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
-    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits - gp_fit_aborts; }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
@@ -671,6 +715,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     std::size_t gen_cursor_ = 0, gen_n_succ_ = 0;
     double gen_max_gain_ = 0.0;
     bool gp_ready_init_ = false, gen_sorted_ = false, lpsr_started_ = false, has_best_ = false, improved_since_fit_ = false;
+    bool fallback_next_step_ = false;
     RankGpModel gp_;
     std::vector<double> pop_, next_pop_, archive_, cand_, win_trial_, fitness_, next_fitness_;
     std::vector<double> mem_f_, mem_cr_, s_f_, s_cr_, weights_;
@@ -735,8 +780,10 @@ public:
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
     std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_fit_aborts = 0;
     std::uint64_t gp_snapshot_age_sum = 0;
     std::uint64_t gp_screen_steps = 0;
+    std::uint64_t abandoned_steps = 0;
 
     SurrogateLShade(ContinuousProblem& problem, std::uint64_t seed, SurrogateLShadeConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -772,8 +819,8 @@ public:
         const std::size_t min_p = std::min(max_pop_, std::max<std::size_t>(4, cfg_.base.min_pop));
 
         while (init_done_ < max_pop_) {
-            if (init_done_ > 0 && !budget.tick()) break;
-            if (init_done_ == 0) (void)budget.tick();
+            if (init_done_ > 0 && !budget.evaluation_tick()) break;
+            if (init_done_ == 0) (void)budget.evaluation_tick();
             const std::size_t i = init_done_;
             auto xi = indiv(pop_, i);
             for (std::size_t d = 0; d < n_; ++d) {
@@ -798,11 +845,19 @@ public:
 
         while (!budget.stopped()) {
             if (!gen_sorted_) {
-                if (cfg_.refit_interval == 0 && gp_.size() >= 4 && !gp_.fresh()) {
+                if (!fallback_next_step_ && cfg_.refit_interval == 0 && gp_.size() >= 4 && !gp_.fresh()) {
                     ++gp_fit_attempts;
-                    if (gp_.fit()) ++gp_fits;
-                    improved_since_fit_ = false;
-                    if (budget.deadline_expired()) break;
+                    if (gp_.fit(&budget)) {
+                        ++gp_fits;
+                        improved_since_fit_ = false;
+                    } else if (budget.deadline_expired()) {
+                        fallback_next_step_ = true;
+                        ++gp_fit_aborts;
+                        ++abandoned_steps;
+                        break;
+                    } else {
+                        improved_since_fit_ = false;
+                    }
                 }
                 std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
                 std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
@@ -817,21 +872,31 @@ public:
                 std::min(cur_pop_, detail::safe_round_size(cfg_.base.p_best_rate * double(cur_pop_), cur_pop_)));
 
             for (; gen_cursor_ < cur_pop_; ++gen_cursor_) {
-                if (!budget.tick()) break;
+                if (budget.stopped()) break;
                 const std::size_t i = gen_cursor_;
-                if (gp_.size() >= 4) {
+                const bool bypass_surr = fallback_next_step_;
+                if (!bypass_surr && gp_.size() >= 4) {
                     const bool need_refit =
                         (cfg_.refit_interval > 0 && (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval))
                         || (cfg_.refit_on_improvement && improved_since_fit_);
                     if (need_refit) {
                         ++gp_fit_attempts;
-                        if (gp_.fit()) ++gp_fits;
-                        improved_since_fit_ = false;
-                        if (budget.deadline_expired()) break;
+                        if (gp_.fit(&budget)) {
+                            ++gp_fits;
+                            improved_since_fit_ = false;
+                        } else if (budget.deadline_expired()) {
+                            fallback_next_step_ = true;
+                            ++gp_fit_aborts;
+                            ++abandoned_steps;
+                            break;
+                        } else {
+                            improved_since_fit_ = false;
+                        }
                     }
                 }
+                if (!bypass_surr && budget.deadline_expired()) { fallback_next_step_ = true; ++abandoned_steps; break; }
                 const auto xi = indiv(pop_, i);
-                const bool use_surr = gp_.ready() && cfg_.pre_candidates > 1 && (rng_.unit() >= cfg_.epsilon_random);
+                const bool use_surr = !bypass_surr && gp_.ready() && cfg_.pre_candidates > 1 && (rng_.unit() >= cfg_.epsilon_random);
                 if (use_surr) {
                     gp_snapshot_age_sum += gp_.samples_since_fit();
                     ++gp_screen_steps;
@@ -842,9 +907,10 @@ public:
                 double best_lcb = std::numeric_limits<double>::infinity();
                 bool have_win = false;
 
+                const std::size_t screen_mask = (gp_.fitted_size() >= 256) ? 0 : ((gp_.fitted_size() >= 96) ? 3 : 15);
                 bool aborted_screen = false;
                 for (std::size_t tc = 0; tc < n_trials; ++tc) {
-                    if ((tc & 31) == 31 && budget.deadline_expired()) {
+                    if (use_surr && (tc & screen_mask) == screen_mask && budget.deadline_expired()) {
                         aborted_screen = true;
                         break;
                     }
@@ -902,9 +968,15 @@ public:
                     }
                 }
 
-                if (aborted_screen || budget.deadline_expired()) break;
+                if (aborted_screen) { fallback_next_step_ = true; ++abandoned_steps; break; }
+                if (!budget.evaluation_tick()) {
+                    if (budget.deadline_expired()) fallback_next_step_ = true;
+                    ++abandoned_steps;
+                    break;
+                }
                 const double f_trial = problem_.evaluate({win_trial_.data(), n_});
                 if (!std::isfinite(f_trial)) throw std::domain_error("nonfinite SurrogateLShade trial fitness");
+                fallback_next_step_ = false;
                 ++evaluations;
                 gp_.add_sample({win_trial_.data(), n_}, orient(f_trial));
 
@@ -1000,7 +1072,7 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
-    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits - gp_fit_aborts; }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     std::size_t population_size() const noexcept { return lpsr_started_ ? cur_pop_ : init_done_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
@@ -1032,6 +1104,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     double best_score_;
     std::uint64_t gen_ = 0;
     bool initialized_ = false, pool_drawn_ = false, gen_used_surr_ = false, has_best_ = false;
+    bool fallback_next_step_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -1047,8 +1120,10 @@ public:
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
     std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_fit_aborts = 0;
     std::uint64_t gp_snapshot_age_sum = 0;
     std::uint64_t gp_screen_steps = 0;
+    std::uint64_t abandoned_steps = 0;
 
     SurrogateSepCmaEs(ContinuousProblem& problem, std::uint64_t seed, SurrogateSepCmaConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed),
@@ -1083,62 +1158,80 @@ public:
         while (!budget.stopped() || evaluations == 0) {
             if (!pool_drawn_) {
                 gen_used_surr_ = false;
-                if (gen_ >= 1 && pool_sz_ > core_.lambda_ && gp_.size() >= 4) {
+                const bool bypass_surr = fallback_next_step_;
+                if (!bypass_surr && gen_ >= 1 && pool_sz_ > core_.lambda_ && gp_.size() >= 4) {
                     ++gp_fit_attempts;
-                    if (gp_.fit()) {
+                    if (gp_.fit(&budget)) {
                         gen_used_surr_ = true;
                         ++gp_fits;
+                    } else if (evaluations > 0 && budget.deadline_expired()) {
+                        fallback_next_step_ = true;
+                        ++gp_fit_aborts;
+                        ++abandoned_steps;
+                        break;
                     }
-                    if (evaluations > 0 && budget.deadline_expired()) break;
+                    if (evaluations > 0 && budget.deadline_expired()) {
+                        fallback_next_step_ = true;
+                        ++abandoned_steps;
+                        break;
+                    }
                     if (gen_used_surr_) {
                         gp_snapshot_age_sum += gp_.samples_since_fit();
                         ++gp_screen_steps;
                     }
                 }
-                const std::size_t draw_cnt = gen_used_surr_ ? pool_sz_ : core_.lambda_;
-
-                bool aborted = false;
-                for (std::size_t p = 0; p < draw_cnt; ++p) {
-                    if (evaluations > 0 && (p & 31) == 31 && budget.deadline_expired()) {
-                        aborted = true;
-                        break;
-                    }
-                    double* up = pool_u_.data() + p * core_.n_;
-                    double* xp = pool_samples_.data() + p * core_.n_;
-                    core_.sample_point(rng_, up, xp);
-                    if (gen_used_surr_) {
+                if (gen_used_surr_) {
+                    const std::size_t screen_mask = (gp_.fitted_size() >= 256) ? 0 : ((gp_.fitted_size() >= 96) ? 3 : 15);
+                    bool aborted = false;
+                    for (std::size_t p = 0; p < pool_sz_; ++p) {
+                        if (evaluations > 0 && (p & screen_mask) == screen_mask && budget.deadline_expired()) {
+                            aborted = true;
+                            break;
+                        }
+                        double* up = pool_u_.data() + p * core_.n_;
+                        double* xp = pool_samples_.data() + p * core_.n_;
+                        core_.sample_point(rng_, up, xp);
                         pool_lcb_[p] = gp_.lcb({xp, core_.n_});
                         ++surrogate_queries;
+                        pool_order_[p] = p;
                     }
-                    pool_order_[p] = p;
-                }
-                if (aborted) break;
+                    if (aborted) { fallback_next_step_ = true; ++abandoned_steps; break; }
 
-                if (gen_used_surr_) {
                     std::partial_sort(pool_order_.begin(), pool_order_.begin() + (core_.lambda_ - 1),
-                                      pool_order_.begin() + draw_cnt, [&](std::size_t a, std::size_t b) {
+                                      pool_order_.begin() + pool_sz_, [&](std::size_t a, std::size_t b) {
                         return pool_lcb_[a] == pool_lcb_[b] ? a < b : pool_lcb_[a] < pool_lcb_[b];
                     });
-                    const std::size_t rand_pick = (core_.lambda_ - 1) + rng_.index(draw_cnt - (core_.lambda_ - 1));
+                    const std::size_t rand_pick = (core_.lambda_ - 1) + rng_.index(pool_sz_ - (core_.lambda_ - 1));
                     std::swap(pool_order_[core_.lambda_ - 1], pool_order_[rand_pick]);
                 }
                 pool_drawn_ = true;
                 gen_cursor_ = 0;
-                if (evaluations > 0 && budget.deadline_expired()) break;
+                if (!bypass_surr && evaluations > 0 && budget.deadline_expired()) {
+                    fallback_next_step_ = true;
+                    ++abandoned_steps;
+                    break;
+                }
             }
 
             for (; gen_cursor_ < core_.lambda_; ++gen_cursor_) {
-                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.tick();
-                else if (!budget.tick()) break;
-                const std::size_t src_idx = pool_order_[gen_cursor_];
-                const double* src_u = pool_u_.data() + src_idx * core_.n_;
-                const double* src_x = pool_samples_.data() + src_idx * core_.n_;
+                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.evaluation_tick();
+                else if (!budget.evaluation_tick()) break;
                 double* uk = samples_u_.data() + gen_cursor_ * core_.n_;
-                copy(View<const double>{src_u, core_.n_}, View<double>{uk, core_.n_});
-                copy(View<const double>{src_x, core_.n_}, View<double>{cur_x_.data(), core_.n_});
+                if (gen_used_surr_) {
+                    const std::size_t src_idx = pool_order_[gen_cursor_];
+                    const double* src_u = pool_u_.data() + src_idx * core_.n_;
+                    const double* src_x = pool_samples_.data() + src_idx * core_.n_;
+                    copy(View<const double>{src_u, core_.n_}, View<double>{uk, core_.n_});
+                    copy(View<const double>{src_x, core_.n_}, View<double>{cur_x_.data(), core_.n_});
+                } else {
+                    // Lazy per-candidate sampling when surrogate screening is inactive (including gen 0):
+                    // exact same RNG order under work budgets, zero wasted draws on expired initial deadlines.
+                    core_.sample_point(rng_, uk, cur_x_.data());
+                }
 
                 const double sc = problem_.evaluate(View<const double>{cur_x_.data(), core_.n_});
                 if (!std::isfinite(sc)) throw std::domain_error("nonfinite SurrogateSepCmaEs fitness");
+                fallback_next_step_ = false;
                 fitness_[gen_cursor_] = sc;
                 ++evaluations;
                 gp_.add_sample({cur_x_.data(), core_.n_}, orient(sc));
@@ -1164,7 +1257,7 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
-    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits - gp_fit_aborts; }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     std::uint64_t generations() const noexcept { return gen_; }
     std::size_t lambda() const noexcept { return core_.lambda_; }

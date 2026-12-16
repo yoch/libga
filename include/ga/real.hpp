@@ -276,8 +276,8 @@ public:
         const std::size_t min_p = std::min(max_pop_, std::max<std::size_t>(4, cfg_.min_pop));
         // Resumable population initialization within box bounds (overflow-safe for arbitrary finite lo <= hi).
         for (std::size_t i = initialized_; i < max_pop_; ++i) {
-            if (i > 0 && !budget.tick()) break;
-            if (i == 0) (void)budget.tick();
+            if (i > 0 && !budget.evaluation_tick()) break;
+            if (i == 0) (void)budget.evaluation_tick();
             auto xi = indiv(pop_, i);
             for (std::size_t d = 0; d < n_; ++d) {
                 const double lo = problem_.lower(d), hi = problem_.upper(d);
@@ -311,7 +311,7 @@ public:
                 std::min(cur_pop_, safe_round_size(cfg_.p_best_rate * double(cur_pop_), cur_pop_)));
 
             for (; gen_cursor_ < cur_pop_; ++gen_cursor_) {
-                if (!budget.tick()) break;
+                if (!budget.evaluation_tick()) break;
                 const std::size_t i = gen_cursor_;
                 const std::size_t r_mem = rng_.index(mem_f_.size());
                 const double mu_f = mem_f_[r_mem];
@@ -867,8 +867,8 @@ public:
 
         while (!budget.stopped() || evaluations == 0) {
             for (; gen_cursor_ < core_.lambda_; ++gen_cursor_) {
-                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.tick();
-                else if (!budget.tick()) break;
+                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.evaluation_tick();
+                else if (!budget.evaluation_tick()) break;
                 double* uk = samples_u_.data() + gen_cursor_ * core_.n_;
                 core_.sample_point(rng_, uk, cur_x_.data());
                 const double sc = problem_.evaluate(View<const double>{cur_x_.data(), core_.n_});

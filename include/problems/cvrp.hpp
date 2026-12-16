@@ -1,6 +1,7 @@
 #pragma once
 #include "ga/core.hpp"
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -66,6 +67,7 @@ public:
         std::vector<std::uint32_t> seen;
         std::vector<std::array<int, 2>> edge_adj;
         int problem_n = 0;
+        std::uint64_t owner_id = 0;
         int num_routes = 0;
         std::uint32_t stamp = 1;
         double penalty_cap = 0.0;
@@ -89,7 +91,19 @@ public:
     };
 
 private:
+    std::uint64_t instance_id_ = next_instance_id();
     Workspace default_ws_;
+
+    static std::uint64_t next_instance_id() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    void sync_ws_owner(Workspace& ws) const noexcept {
+        if (ws.owner_id != instance_id_) {
+            ws.penalty_cap = 0.0;
+            ws.owner_id = instance_id_;
+        }
+    }
 
     static int validate_args(std::size_t sz, int capacity, double depot_x, double depot_y) {
         if (sz < 1 || sz > 3000 || capacity < 1 || !std::isfinite(depot_x) || !std::isfinite(depot_y) ||
@@ -198,6 +212,7 @@ public:
     }
 
     Workspace make_workspace() const { return Workspace(std::max(1, n_)); }
+    std::uint64_t instance_id() const noexcept { return instance_id_; }
     std::size_t size() const noexcept { return n_; }
     int capacity() const noexcept { return capacity_; }
     int demand(int u) const noexcept { return demands_[u]; }
@@ -349,6 +364,7 @@ public:
     void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
         validate_ws(ws, "Cvrp::initialize incompatible Workspace");
         validate_genes(ga::readonly(x), "Cvrp::initialize genome dimension mismatch");
+        sync_ws_owner(ws);
         for (int i = 0; i < n_; ++i) x[i] = i + 1;
         if (n_ <= 2) return;
         if (ordinal % 4 == 0) {
@@ -539,6 +555,7 @@ public:
                           MoveObserver&& on_move) const {
         validate_ws(ws, "Cvrp::improve incompatible Workspace");
         validate_genes(ga::readonly(x), "Cvrp::improve genome dimension mismatch");
+        sync_ws_owner(ws);
         if (n_ < 2) return;
         const double initial_cost = decode_routes(ga::readonly(x), ws);
         double best_feasible_cost = initial_cost;

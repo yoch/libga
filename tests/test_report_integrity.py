@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unified mutation test suite verifying benchmarks/v6/report.py (live), benchmarks/v4/report.py (--frozen),
-and benchmarks/v6_1/report.py (live) catch tampering/staleness even under `python3 -O`."""
+benchmarks/v6_1/report.py (live), and benchmarks/v6_2/report.py (live) catch tampering/staleness even under `python3 -O`."""
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -9,7 +9,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 def make_sandbox(td: Path) -> Path:
     sb = td / 'repo'
-    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
+    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v6_2', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
     (sb / 'tests').mkdir(parents=True, exist_ok=True)
     for tfile in ('validate.py', 'test.cpp', 'audit_test.cpp', 'multitu_a.cpp', 'multitu_b.cpp'):
@@ -25,6 +25,11 @@ def run_v6_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess
 
 def run_v6_1_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess:
     cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v6_1/report.py'), '--repo', str(sb), '--check']
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def run_v6_2_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess:
+    cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v6_2/report.py'), '--repo', str(sb), '--check']
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
@@ -44,6 +49,9 @@ def main() -> None:
             r61 = run_v6_1_check(sb, optimize=opt)
             if r61.returncode != 0:
                 raise SystemExit(f'Clean V6.1 baseline failed (optimize={opt}):\n{r61.stderr}')
+            r62 = run_v6_2_check(sb, optimize=opt)
+            if r62.returncode != 0:
+                raise SystemExit(f'Clean V6.2 baseline failed (optimize={opt}):\n{r62.stderr}')
             r4 = run_v4_frozen_check(sb, optimize=opt)
             if r4.returncode != 0:
                 raise SystemExit(f'Clean V4 frozen baseline failed (optimize={opt}):\n{r4.stderr}')
@@ -572,7 +580,119 @@ def main() -> None:
             raise SystemExit(f'Authentic unfavorable MOEA/D result was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v61_authentic_unfavorable_moead_result: PASS (integrity != forced wins)')
 
-    print('All 63 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live) killed + unfavorable-result test passed under python3 -O.')
+    # === PART 4: 10 V6.2 LIVE MUTATIONS + 1 AUTHENTIC UNFAVORABLE-RESULT ACCEPTANCE TEST (A05) ===
+    # 1. Baseline binary swapped with optimized binary (identical SHA-256!)
+    def mut_v62_swap_bin(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['binaries_sha256']['base_qual'] = d['provenance']['binaries_sha256']['opt_qual']
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_swapped_base_opt_qual', mut_v62_swap_bin)
+
+    # 2. Wrong baseline_git_sha (not V6.1 36c276e)
+    def mut_v62_bad_sha(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['baseline_git_sha'] = '64f0851e424b783a46ccd1cd480abb33616092c3'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_wrong_baseline_sha', mut_v62_bad_sha)
+
+    # 3. Tampered header after V6.2 generation
+    def mut_v62_hdr(sb: Path):
+        p = sb / 'include/ga/core.hpp'
+        p.write_text(p.read_text() + '\n// tampered\n')
+    expect_rejected(run_v6_2_check, 'v62_tampered_header', mut_v62_hdr)
+
+    # 4. Tampered V6.2 qual.cpp script after generation
+    def mut_v62_script(sb: Path):
+        p = sb / 'benchmarks/v6_2/qual.cpp'
+        p.write_text(p.read_text() + '\n// tampered\n')
+    expect_rejected(run_v6_2_check, 'v62_tampered_qual_script', mut_v62_script)
+
+    # 5. Altered TSP build median inconsistent with raw reps
+    def mut_v62_tsp_med(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['tsp_build_ab'][0]['opt_median_ms'] *= 0.5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_altered_tsp_build_median', mut_v62_tsp_med)
+
+    # 6. Dishonest fixed-work trajectory_bit_exact claim
+    def mut_v62_fw_exact(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['tsp_fixed_work'][0]['opt']['tour_fp'] ^= 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_dishonest_fixed_work_exact', mut_v62_fw_exact)
+
+    # 7. Altered surrogate timed max_overshoot_ms inconsistent with raw runs
+    def mut_v62_surr_max(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['surrogate_timed_ab'][0]['opt_max_overshoot_ms'] = 0.01
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_altered_surrogate_max_overshoot', mut_v62_surr_max)
+
+    # 8. Altered bimodal total_started_after_deadline inconsistent with raw runs
+    def mut_v62_bimodal_aft(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['bimodal_ab'][0]['opt_total_started_after_deadline'] += 3
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_altered_bimodal_post_dl', mut_v62_bimodal_aft)
+
+    # 9. Unsafe partial GP snapshot left ready after mid-Cholesky abort
+    def mut_v62_gp_unsafe(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['gp_abort'][-1]['aborted'] = True
+        d['gp_abort'][-1]['abort_stage'] = 'mid_cholesky_invalidated'
+        d['gp_abort'][-1]['ready_after_abort'] = True
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_unsafe_gp_abort_ready', mut_v62_gp_unsafe)
+
+    # 10. Altered validator overhead ratio inconsistent with raw reps
+    def mut_v62_val_ratio(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['validator_overhead_ab'][0]['overhead_ratio'] = 0.5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_altered_validator_ratio', mut_v62_val_ratio)
+
+    # 11. Swapped baseline/opt binary roles (base_builder != v61_uniform_grid) or wrong baseline_headers_digest
+    def mut_v62_base_role(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['tsp_build_ab'][0]['base_builder'] = 'uniform_grid'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_swapped_base_builder_role', mut_v62_base_role)
+
+    # 12. Fake wall time / mislabeled solver inside nested surrogate run
+    def mut_v62_wall_vs_ovsh(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        d['surrogate_timed_ab'][0]['runs'][0]['opt']['wall_ms'] = 50000.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_inconsistent_wall_vs_overshoot', mut_v62_wall_vs_ovsh)
+
+    # Positive integrity check (A05): authentic unfavorable validator overhead (1.15x consistent with raw reps) MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        row = d['validator_overhead_ab'][0]
+        row['base_reps_ns'] = [100.0] * len(row['base_reps_ns'])
+        row['opt_reps_ns'] = [115.0] * len(row['opt_reps_ns'])
+        row['base_median_ns'] = 100.0
+        row['opt_median_ns'] = 115.0
+        row['overhead_ratio'] = 1.15
+        p.write_text(json.dumps(d))
+        r_ok = run_v6_2_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic unfavorable V6.2 validator overhead was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v62_authentic_unfavorable_validator_overhead: PASS (integrity != forced wins)')
+
+    print('All 75 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 12 V6.2 live) killed + 2 unfavorable-result tests passed under python3 -O.')
 
 
 if __name__ == '__main__':
