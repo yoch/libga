@@ -5,7 +5,10 @@ All integrity checks raise ValueError explicitly (never Python `assert`), so run
 with `python3 -O` still enforces every cryptographic, schema, and arithmetic check.
 """
 from pathlib import Path
-import argparse, hashlib, json, math, random, statistics
+import argparse, hashlib, json, math, random, statistics, subprocess
+
+# Exact historical V4 FINAL commit merged into main (dc3900b) whose headers produced benchmarks/v4/provenance.json.
+V4_FROZEN_COMMIT = 'cd89a230c2ca8a0b3caa26204016ecc6e811722a'
 
 
 def require(cond: bool, msg: str) -> None:
@@ -18,7 +21,7 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify_provenance(repo: Path, root: Path, frozen: bool = False) -> dict:
+def verify_provenance(repo: Path, root: Path, frozen: bool = False, verify_git_ref: str = '') -> dict:
     prov_path = root / 'provenance.json'
     require(prov_path.is_file(), f'missing provenance file: {prov_path}')
     prov = json.loads(prov_path.read_text())
@@ -29,6 +32,20 @@ def verify_provenance(repo: Path, root: Path, frozen: bool = False) -> dict:
         disk_headers = sorted((repo / 'include').rglob('*.hpp'))
         disk_map = {str(h.relative_to(repo)): sha256_file(h) for h in disk_headers}
         require(disk_map == prov['headers_sha256'], 'header SHA-256 mismatch between include/ on disk and provenance.json')
+    elif verify_git_ref:
+        # Full historical authentication against an actual Git commit object (e.g. V4_FROZEN_COMMIT).
+        lst = subprocess.run(['git', '-C', str(repo), 'ls-tree', '-r', '--name-only', verify_git_ref, 'include'],
+                             capture_output=True, text=True)
+        require(lst.returncode == 0, f'git ref {verify_git_ref} not available in repository')
+        ref_headers = sorted(p for p in lst.stdout.splitlines() if p.endswith('.hpp'))
+        ref_map = {}
+        for rel in ref_headers:
+            blob = subprocess.run(['git', '-C', str(repo), 'show', f'{verify_git_ref}:{rel}'],
+                                  capture_output=True)
+            require(blob.returncode == 0, f'failed to read {verify_git_ref}:{rel}')
+            ref_map[rel] = hashlib.sha256(blob.stdout).hexdigest()
+        require(ref_map == prov['headers_sha256'],
+                f'header SHA-256 mismatch between git ref {verify_git_ref} and benchmarks/v4/provenance.json')
     expected_digest = hashlib.sha256(json.dumps(prov['headers_sha256'], sort_keys=True).encode()).hexdigest()
     require(prov['headers_digest'] == expected_digest, 'provenance headers_digest mismatch')
     return prov
@@ -314,9 +331,9 @@ def verify_new_apps(root: Path, prov: dict) -> dict:
     return new_apps
 
 
-def run_report(repo: Path, check_only: bool = False, frozen: bool = False) -> dict:
+def run_report(repo: Path, check_only: bool = False, frozen: bool = False, verify_git_ref: str = '') -> dict:
     root = repo / 'benchmarks/v4'
-    prov = verify_provenance(repo, root, frozen=frozen)
+    prov = verify_provenance(repo, root, frozen=frozen, verify_git_ref=verify_git_ref)
     val, standalone = verify_validation_and_standalone(repo, root, prov)
     verify_sanitizers(root, prov)
     fin_48s = analyze_paired(root / 'results/final.jsonl', root, prov, expected_work=0)
@@ -585,8 +602,10 @@ def main() -> None:
     p.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
     p.add_argument('--check', action='store_true', help='Verify integrity without rewriting docs/summary')
     p.add_argument('--frozen', action='store_true', help='Verify frozen V4 historical snapshot without requiring include/ on disk to equal V4 headers')
+    p.add_argument('--verify-git-ref', nargs='?', const=V4_FROZEN_COMMIT, default='',
+                   help=f'With --frozen, also authenticate provenance headers_sha256 against git commit (default: {V4_FROZEN_COMMIT})')
     args = p.parse_args()
-    summary = run_report(args.repo.resolve(), check_only=args.check, frozen=args.frozen)
+    summary = run_report(args.repo.resolve(), check_only=args.check, frozen=args.frozen, verify_git_ref=args.verify_git_ref)
     print(json.dumps(summary, indent=2))
 
 

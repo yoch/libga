@@ -1,21 +1,15 @@
 #!/usr/bin/env python3
-"""Reproducible V5+V6 benchmark campaign with independent verification, raw per-run provenance, and zero-allocation checks."""
-import argparse, hashlib, json, math, os, platform, random, statistics, subprocess, time
+"""Reproducible V5+V6 benchmark campaign with canonical manifest, witness verification, full source provenance, and zero-allocation checks."""
+import argparse, decimal, hashlib, json, math, os, platform, random, statistics, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[1]
 DATA = REPO / 'benchmarks/data'
-
-CORPUS_FILES = (
-    'benchmarks/data/pfsp-50x10.txt',
-    'benchmarks/data/pfsp-100x10.txt',
-    'benchmarks/data/vrptw-solomon50.txt',
-    'benchmarks/data/vrptw-solomon100.txt',
-    'benchmarks/data/gcp-120-k10.col',
-    'benchmarks/data/gcp-dsjc140-k18.col',
-    'benchmarks/data/ranking-bm25f-50q.txt',
-    'benchmarks/v2/data/final-1-uniform-300.txt',
+sys.path.insert(0, str(ROOT))
+from report import (  # noqa: E402
+    CAMPAIGN_MANIFEST, EXPECTED_BINARIES, EXPECTED_CORPORA,
+    compute_source_maps, eval_ranking_ndcg, eval_surrogate_witness, load_ranking_corpus,
 )
 
 
@@ -55,43 +49,55 @@ def verify_vrptw(stdout: str, nodes, cap: int, rep_dist: float, rep_tw: float):
     if len(lines) - 1 != out_r:
         raise ValueError('VRPTW route count mismatch')
     seen = set()
-    tot_d = 0.0
-    tot_tw = 0.0
     dep = nodes[0]
-    for rline in lines[1:]:
-        seq = list(map(int, rline))
-        if seq[0] != 0 or seq[-1] != 0:
-            raise ValueError('VRPTW route missing depot endpoints')
-        load = 0
-        t = dep[3] + dep[5]
-        prev = 0
-        for u in seq[1:-1]:
-            if u < 1 or u >= len(nodes) or u in seen:
-                raise ValueError(f'VRPTW invalid/duplicate customer {u}')
-            seen.add(u)
-            nd = nodes[u]
-            load += nd[2]
-            d = math.hypot(nodes[prev][0] - nd[0], nodes[prev][1] - nd[1])
-            tot_d += d
-            arr = max(t + d, nd[3])
-            if arr > nd[4]:
-                tot_tw += arr - nd[4]
-                arr = nd[4]
-            t = arr + nd[5]
-            prev = u
-        if load > cap:
-            raise ValueError(f'VRPTW capacity violated: {load} > {cap}')
-        db = math.hypot(nodes[prev][0] - dep[0], nodes[prev][1] - dep[1])
-        tot_d += db
-        if t + db > dep[4]:
-            tot_tw += (t + db) - dep[4]
+    with decimal.localcontext() as ctx:
+        ctx.prec = 120
+        D = decimal.Decimal.from_float
+        dep_ready = D(dep[3])
+        dep_due = D(dep[4])
+        dep_srv = D(dep[5])
+        tot_d = decimal.Decimal(0)
+        tot_tw = decimal.Decimal(0)
+        for rline in lines[1:]:
+            seq = list(map(int, rline))
+            if seq[0] != 0 or seq[-1] != 0:
+                raise ValueError('VRPTW route missing depot endpoints')
+            load = 0
+            t = dep_ready + dep_srv
+            prev = 0
+            for u in seq[1:-1]:
+                if u < 1 or u >= len(nodes) or u in seen:
+                    raise ValueError(f'VRPTW invalid/duplicate customer {u}')
+                seen.add(u)
+                nd = nodes[u]
+                load += nd[2]
+                d = D(math.hypot(nodes[prev][0] - nd[0], nodes[prev][1] - nd[1]))
+                tot_d += d
+                arr = t + d
+                r_u = D(nd[3])
+                d_u = D(nd[4])
+                if arr < r_u:
+                    arr = r_u
+                if arr > d_u:
+                    tot_tw += arr - d_u
+                    arr = d_u
+                t = arr + D(nd[5])
+                prev = u
+            if load > cap:
+                raise ValueError(f'VRPTW capacity violated: {load} > {cap}')
+            db = D(math.hypot(nodes[prev][0] - dep[0], nodes[prev][1] - dep[1]))
+            tot_d += db
+            if t + db > dep_due:
+                tot_tw += (t + db) - dep_due
+        tot_d_f = float(tot_d)
+        tot_tw_f = float(tot_tw)
     if len(seen) != len(nodes) - 1:
         raise ValueError('VRPTW missed customers')
-    if abs(tot_d - out_d) > 1e-5 * max(1.0, tot_d) or abs(tot_d - rep_dist) > 1e-5 * max(1.0, tot_d):
-        raise ValueError(f'VRPTW dist mismatch: {tot_d} vs {out_d} vs {rep_dist}')
-    if abs(tot_tw - out_tw) > 1e-5 or abs(tot_tw - rep_tw) > 1e-5:
-        raise ValueError(f'VRPTW tw mismatch: {tot_tw} vs {out_tw} vs {rep_tw}')
-    return tot_d, tot_tw
+    if abs(tot_d_f - out_d) > 1e-5 * max(1.0, tot_d_f) or abs(tot_d_f - rep_dist) > 1e-5 * max(1.0, tot_d_f):
+        raise ValueError(f'VRPTW dist mismatch: {tot_d_f} vs {out_d} vs {rep_dist}')
+    if abs(tot_tw_f - out_tw) > 1e-5 or abs(tot_tw_f - rep_tw) > 1e-5:
+        raise ValueError(f'VRPTW tw mismatch: {tot_tw_f} vs {out_tw} vs {rep_tw}')
+    return tot_d_f, tot_tw_f
 
 
 def verify_gcp(stdout: str, v_cnt: int, k_col: int, edges, rep_conf: int) -> int:
@@ -112,44 +118,49 @@ def main():
     p.add_argument('--build-san', type=Path, required=True)
     p.add_argument('--build-tsan', type=Path, required=True)
     p.add_argument('--standalone', type=Path, required=True)
+    p.add_argument('--compile-flags', default='Release -std=c++17 -O3 -Werror')
     args = p.parse_args()
 
     b = args.build.resolve()
     cg_bin = args.standalone.resolve()
     comp = subprocess.run(['c++', '--version'], capture_output=True, text=True, check=True).stdout.splitlines()[0]
 
-    binaries_map = {
-        name: sha256_file(b / name)
-        for name in ('tsp', 'pfsp', 'vrptw', 'gcp', 'ranking', 'surrogate')
-    }
-    corpus_map = {rel: sha256_file(REPO / rel) for rel in CORPUS_FILES}
+    binaries_map = {name: sha256_file(b / name) for name in EXPECTED_BINARIES}
+    corpus_map = {rel: sha256_file(REPO / rel) for rel in EXPECTED_CORPORA}
+    src_maps = compute_source_maps(REPO)
 
     results = {
         'platform': platform.platform(),
         'machine': platform.machine(),
         'compiler': comp,
+        'compile_flags': args.compile_flags,
+        'sources_digest': src_maps['sources_digest'],
         'binaries': binaries_map,
         'corpus_sha256': corpus_map,
     }
 
-    # 1. Sparse TSP (N=2500 & N=4000, strictly above DENSE_LIMIT=2000): GA vs Multi-start Local Search
+    # 1. Sparse TSP (strictly following CAMPAIGN_MANIFEST)
     sparse_tsp = []
-    for n, gseed, sec in [(2500, 952500, 1.5), (4000, 954000, 2.0)]:
+    for spec in CAMPAIGN_MANIFEST['sparse_tsp']:
+        n, gseed, sec = spec['n'], spec['gen_seed'], spec['seconds']
         rng = random.Random(gseed)
         pts = [(round(rng.uniform(0, 10000)), round(rng.uniform(0, 10000))) for _ in range(n)]
         raw = f'{n}\n' + ''.join(f'{x} {y}\n' for x, y in pts)
         ga_l, loc_l, gpx_s, runs = [], [], [], []
-        for seed in [701, 702, 703]:
+        for seed in spec['seeds']:
             res_s = {}
             for mode in (['ga', 'local'] if (seed & 1) else ['local', 'ga']):
                 cmd = [str(b / 'tsp'), '--seed', str(seed), '--seconds', str(sec), '--json']
                 if mode == 'local':
                     cmd += ['--mode', 'local']
+                t0 = time.perf_counter()
                 r = subprocess.run(cmd, input=raw, capture_output=True, text=True, check=True)
+                wall = time.perf_counter() - t0
                 st = json.loads(r.stderr)
                 if st['loop_allocations'] != 0 or not st.get('sparse', False):
                     raise ValueError(f'Sparse TSP check failed on N={n}: {st}')
                 verify_tsp(r.stdout, pts, st['length'])
+                st['wall_observed'] = wall
                 res_s[mode] = st
             gl = res_s['ga']['length']
             ll = res_s['local']['length']
@@ -158,10 +169,12 @@ def main():
             ga_l.append(gl); loc_l.append(ll); gpx_s.append(gs)
             runs.append({
                 'seed': seed, 'ga_length': gl, 'local_length': ll,
+                'ga_elapsed': res_s['ga'].get('elapsed', res_s['ga']['wall_observed']),
+                'local_elapsed': res_s['local'].get('elapsed', res_s['local']['wall_observed']),
                 'gain_percent': gain, 'gpx_success': gs, 'sparse': True, 'loop_allocations': 0,
             })
         sparse_tsp.append({
-            'name': f'sparse-uniform-{n}', 'n': n, 'seconds': sec, 'seeds': 3,
+            'name': spec['name'], 'n': n, 'gen_seed': gseed, 'seconds': sec, 'seeds': len(spec['seeds']),
             'local_mean': statistics.mean(loc_l), 'ga_mean': statistics.mean(ga_l),
             'mean_gain_percent': statistics.mean(r['gain_percent'] for r in runs),
             'mean_gpx_success': statistics.mean(gpx_s),
@@ -170,15 +183,16 @@ def main():
         })
     results['sparse_tsp'] = sparse_tsp
 
-    # 2. PFSP (pfsp-50x10, pfsp-100x10): full Taillard memetic vs --no-ls
+    # 2. PFSP
     pfsp_res = []
-    for fname, sec in [('pfsp-50x10.txt', 0.25), ('pfsp-100x10.txt', 0.40)]:
-        raw = (DATA / fname).read_text()
+    for spec in CAMPAIGN_MANIFEST['pfsp']:
+        sec = spec['seconds']
+        raw = (REPO / spec['corpus']).read_text()
         toks = list(map(int, raw.split()))
         n_j, m_m = toks[0], toks[1]
         proc = [toks[2 + i * m_m:2 + (i + 1) * m_m] for i in range(n_j)]
         c_full, c_nols, runs = [], [], []
-        for seed in range(201, 206):
+        for seed in spec['seeds']:
             r1 = subprocess.run([str(b / 'pfsp'), '--seed', str(seed), '--seconds', str(sec), '--json'],
                                 input=raw, capture_output=True, text=True, check=True)
             r2 = subprocess.run([str(b / 'pfsp'), '--seed', str(seed), '--seconds', str(sec), '--no-ls', '--json'],
@@ -191,10 +205,11 @@ def main():
             c_full.append(cf); c_nols.append(cn)
             runs.append({
                 'seed': seed, 'full_makespan': cf, 'no_ls_makespan': cn,
+                'full_elapsed': s1['elapsed'], 'no_ls_elapsed': s2['elapsed'],
                 'gain_percent': 100.0 * (1.0 - cf / cn), 'loop_allocations': 0,
             })
         pfsp_res.append({
-            'name': fname.replace('.txt', ''), 'jobs': n_j, 'machines': m_m, 'seconds': sec, 'seeds': 5,
+            'name': spec['name'], 'jobs': n_j, 'machines': m_m, 'seconds': sec, 'seeds': len(spec['seeds']),
             'full_mean': statistics.mean(c_full), 'full_min': min(c_full),
             'no_ls_mean': statistics.mean(c_nols),
             'mean_gain_percent': statistics.mean(r['gain_percent'] for r in runs),
@@ -203,16 +218,17 @@ def main():
         })
     results['pfsp'] = pfsp_res
 
-    # 3. VRPTW (vrptw-solomon50, vrptw-solomon100): full HGS-VRPTW vs --no-ls
+    # 3. VRPTW (records feasibility of BOTH full and --no-ls variants)
     vrptw_res = []
-    for fname, sec in [('vrptw-solomon50.txt', 0.30), ('vrptw-solomon100.txt', 0.60)]:
-        raw = (DATA / fname).read_text()
+    for spec in CAMPAIGN_MANIFEST['vrptw']:
+        sec = spec['seconds']
+        raw = (REPO / spec['corpus']).read_text()
         lines = [l.split() for l in raw.splitlines() if l.strip()]
         n_c, cap = int(lines[0][0]), int(lines[0][1])
         dep = (float(lines[1][0]), float(lines[1][1]), 0, float(lines[1][2]), float(lines[1][3]), float(lines[1][4]))
         nodes = [dep] + [(float(l[0]), float(l[1]), int(l[2]), float(l[3]), float(l[4]), float(l[5])) for l in lines[2:]]
-        d_full, d_nols, r_full, runs, feas_cnt = [], [], [], [], 0
-        for seed in range(301, 306):
+        d_full, d_nols, r_full, runs, feas_cnt, nols_feas_cnt = [], [], [], [], 0, 0
+        for seed in spec['seeds']:
             r1 = subprocess.run([str(b / 'vrptw'), '--seed', str(seed), '--seconds', str(sec), '--json'],
                                 input=raw, capture_output=True, text=True, check=True)
             r2 = subprocess.run([str(b / 'vrptw'), '--seed', str(seed), '--seconds', str(sec), '--no-ls', '--json'],
@@ -223,29 +239,34 @@ def main():
             dist1, tw1 = verify_vrptw(r1.stdout, nodes, cap, s1['distance'], s1['time_warp'])
             dist2, tw2 = verify_vrptw(r2.stdout, nodes, cap, s2['distance'], s2['time_warp'])
             feas = (tw1 <= 1e-9 and s1.get('capacity_excess', 0) == 0 and s1.get('feasible') is True)
+            nols_feas = (tw2 <= 1e-9 and s2.get('capacity_excess', 0) == 0 and s2.get('feasible') is True)
             if feas:
                 feas_cnt += 1
+            if nols_feas:
+                nols_feas_cnt += 1
             d_full.append(dist1); d_nols.append(dist2); r_full.append(s1['routes'])
             runs.append({
                 'seed': seed, 'full_dist': dist1, 'full_routes': s1['routes'], 'full_tw': tw1,
-                'feasible': feas, 'no_ls_dist': dist2, 'no_ls_tw': tw2,
+                'feasible': feas, 'full_elapsed': s1['elapsed'],
+                'no_ls_dist': dist2, 'no_ls_tw': tw2, 'no_ls_feasible': nols_feas, 'no_ls_elapsed': s2['elapsed'],
                 'gain_percent': 100.0 * (1.0 - dist1 / dist2), 'loop_allocations': 0,
             })
         vrptw_res.append({
-            'name': fname.replace('.txt', ''), 'customers': n_c, 'capacity': cap, 'seconds': sec, 'seeds': 5,
+            'name': spec['name'], 'customers': n_c, 'capacity': cap, 'seconds': sec, 'seeds': len(spec['seeds']),
             'full_mean_dist': statistics.mean(d_full), 'full_min_dist': min(d_full),
             'full_mean_routes': statistics.mean(r_full), 'feasible_runs': feas_cnt,
-            'no_ls_mean_dist': statistics.mean(d_nols),
+            'no_ls_mean_dist': statistics.mean(d_nols), 'no_ls_feasible_runs': nols_feas_cnt,
             'mean_gain_percent': statistics.mean(r['gain_percent'] for r in runs),
             'zero_hot_allocations': True,
             'runs': runs,
         })
     results['vrptw'] = vrptw_res
 
-    # 4. GCP (gcp-120-k10.col, gcp-dsjc140-k18.col): HEA (GPX+TabuCol) vs uniform crossover vs Tabu-only
+    # 4. GCP
     gcp_res = []
-    for fname, sec in [('gcp-120-k10.col', 0.30), ('gcp-dsjc140-k18.col', 0.60)]:
-        raw = (DATA / fname).read_text()
+    for spec in CAMPAIGN_MANIFEST['gcp']:
+        sec = spec['seconds']
+        raw = (REPO / spec['corpus']).read_text()
         V, K, edges = 0, 0, []
         for l in raw.splitlines():
             s = l.strip()
@@ -261,9 +282,13 @@ def main():
                 edges.append((min(u, v), max(u, v)))
         edges = sorted(set(edges))
         c_hea, c_uni, c_tabu, runs = [], [], [], []
-        for seed in range(401, 406):
+        for seed in spec['seeds']:
             row = {'seed': seed, 'loop_allocations': 0}
-            for extra, bucket, key in [([], c_hea, 'hea_conflicts'), (['--uniform-crossover'], c_uni, 'uniform_conflicts'), (['--mode', 'tabu'], c_tabu, 'tabu_conflicts')]:
+            for extra, bucket, key, ekey in [
+                ([], c_hea, 'hea_conflicts', 'hea_elapsed'),
+                (['--uniform-crossover'], c_uni, 'uniform_conflicts', 'uniform_elapsed'),
+                (['--mode', 'tabu'], c_tabu, 'tabu_conflicts', 'tabu_elapsed'),
+            ]:
                 r = subprocess.run([str(b / 'gcp'), '--seed', str(seed), '--seconds', str(sec), '--json'] + extra,
                                    input=raw, capture_output=True, text=True, check=True)
                 st = json.loads(r.stderr)
@@ -272,10 +297,11 @@ def main():
                 c_val = verify_gcp(r.stdout, V, K, edges, st['conflicts'])
                 bucket.append(c_val)
                 row[key] = c_val
+                row[ekey] = st['elapsed']
             runs.append(row)
         gcp_res.append({
-            'name': fname.replace('.col', ''), 'vertices': V, 'edges': len(edges), 'colors': K,
-            'seconds': sec, 'seeds': 5,
+            'name': spec['name'], 'vertices': V, 'edges': len(edges), 'colors': K,
+            'seconds': sec, 'seeds': len(spec['seeds']),
             'hea_mean_conflicts': statistics.mean(c_hea), 'hea_zero_runs': sum(x == 0 for x in c_hea),
             'uniform_mean_conflicts': statistics.mean(c_uni), 'uniform_zero_runs': sum(x == 0 for x in c_uni),
             'tabu_mean_conflicts': statistics.mean(c_tabu), 'tabu_zero_runs': sum(x == 0 for x in c_tabu),
@@ -284,20 +310,30 @@ def main():
         })
     results['gcp'] = gcp_res
 
-    # 5. Ranking Calibration (ranking-bm25f-50q.txt, exact 200 real evals x 5 seeds across all 6 solvers)
-    rk_raw = (DATA / 'ranking-bm25f-50q.txt').read_text()
+    # 5. Ranking Calibration (with 17-digit witness weight vectors verified independently!)
+    rk_spec = CAMPAIGN_MANIFEST['ranking_200evals']
+    rk_path = REPO / rk_spec['corpus']
+    rk_raw = rk_path.read_text()
+    _, _, rk_topk, rk_queries = load_ranking_corpus(rk_path)
     rk_solvers = {}
-    for sol in ('lshade', 'sepcma', 'brkga', 'bo', 'sa-lshade', 'sa-sepcma'):
+    for sol in rk_spec['solvers']:
         vals, sqs, runs = [], [], []
-        for seed in range(501, 506):
-            r = subprocess.run([str(b / 'ranking'), '--solver', sol, '--work', '200', '--seed', str(seed), '--json'],
+        for seed in rk_spec['seeds']:
+            r = subprocess.run([str(b / 'ranking'), '--solver', sol, '--work', str(rk_spec['work']),
+                                '--seed', str(seed), '--json'],
                                input=rk_raw, capture_output=True, text=True, check=True)
             st = json.loads(r.stderr)
-            if st['loop_allocations'] != 0 or st['evaluations'] != 200:
-                raise ValueError(f'Ranking {sol} failed strict 200-eval/zero-alloc check: {st}')
+            if st['loop_allocations'] != 0 or st['evaluations'] != rk_spec['work']:
+                raise ValueError(f'Ranking {sol} failed strict {rk_spec["work"]}-eval/zero-alloc check: {st}')
+            out_lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+            weights = [float(tok) for tok in out_lines[1].split()]
+            recomp = eval_ranking_ndcg(rk_queries, rk_topk, weights)
+            if abs(recomp - st['ndcg']) > 1e-11:
+                raise ValueError(f'Ranking witness mismatch for {sol} seed={seed}: {recomp} vs {st["ndcg"]}')
             vals.append(st['ndcg']); sqs.append(st.get('surrogate_queries', 0))
             runs.append({
-                'seed': seed, 'ndcg': st['ndcg'], 'evaluations': st['evaluations'],
+                'seed': seed, 'ndcg': st['ndcg'], 'verified_ndcg': recomp, 'weights': weights,
+                'evaluations': st['evaluations'], 'elapsed': st['elapsed'],
                 'surrogate_queries': st.get('surrogate_queries', 0), 'loop_allocations': 0,
             })
         rk_solvers[sol] = {
@@ -305,24 +341,31 @@ def main():
             'mean_surrogate_queries': statistics.mean(sqs), 'zero_hot_allocations': True,
             'runs': runs,
         }
-    results['ranking_200evals'] = {'work': 200, 'seeds': 5, 'solvers': rk_solvers}
+    results['ranking_200evals'] = {'work': rk_spec['work'], 'seeds': len(rk_spec['seeds']), 'solvers': rk_solvers}
 
-    # 6. Surrogate Expensive Black-Box Suite (150 real evals x 5 seeds: BO / SA-L-SHADE / SA-sep-CMA vs L-SHADE / sep-CMA)
+    # 6. Surrogate Expensive Black-Box Suite (with 17-digit best_x witness vectors verified independently!)
+    sb_spec = CAMPAIGN_MANIFEST['surrogate_150evals']
     surr_bench = {}
-    for bench in ('hartmann6', 'oscillator8', 'ackley10', 'rosenbrock10'):
+    for bench in sb_spec['benchmarks']:
         surr_bench[bench] = {}
-        for sol in ('bo', 'sa-lshade', 'sa-sepcma', 'lshade', 'sepcma'):
+        for sol in sb_spec['solvers']:
             vals, sqs, runs = [], [], []
-            for seed in range(601, 606):
+            for seed in sb_spec['seeds']:
                 r = subprocess.run([str(b / 'surrogate'), '--benchmark', bench, '--solver', sol,
-                                    '--work', '150', '--seed', str(seed), '--json'],
+                                    '--work', str(sb_spec['work']), '--seed', str(seed), '--json'],
                                    capture_output=True, text=True, check=True)
                 st = json.loads(r.stderr)
-                if st['loop_allocations'] != 0 or st['evaluations'] != 150:
+                if st['loop_allocations'] != 0 or st['evaluations'] != sb_spec['work']:
                     raise ValueError(f'Surrogate {bench}/{sol} failed check: {st}')
+                out_lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+                best_x = [float(tok) for tok in out_lines[1].split()]
+                recomp = eval_surrogate_witness(bench, best_x)
+                if abs(recomp - st['best_score']) > 1e-8 * max(1.0, abs(recomp)):
+                    raise ValueError(f'Surrogate witness mismatch for {bench}/{sol} seed={seed}: {recomp} vs {st["best_score"]}')
                 vals.append(st['best_score']); sqs.append(st.get('surrogate_queries', 0))
                 runs.append({
-                    'seed': seed, 'best_score': st['best_score'], 'evaluations': st['evaluations'],
+                    'seed': seed, 'best_score': st['best_score'], 'verified_score': recomp, 'best_x': best_x,
+                    'evaluations': st['evaluations'], 'elapsed': st['elapsed'],
                     'surrogate_queries': st.get('surrogate_queries', 0), 'loop_allocations': 0,
                 })
             surr_bench[bench][sol] = {
@@ -330,7 +373,7 @@ def main():
                 'mean_surrogate_queries': statistics.mean(sqs), 'zero_hot_allocations': True,
                 'runs': runs,
             }
-    results['surrogate_150evals'] = {'work': 150, 'seeds': 5, 'benchmarks': surr_bench}
+    results['surrogate_150evals'] = {'work': sb_spec['work'], 'seeds': len(sb_spec['seeds']), 'benchmarks': surr_bench}
 
     (ROOT / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
 
@@ -359,20 +402,25 @@ def main():
     }
     (ROOT / 'standalone.json').write_text(json.dumps(standalone, indent=2) + '\n')
 
-    # Provenance & structured fail-fast sanitizers.txt
-    headers = sorted((REPO / 'include').rglob('*.hpp'))
-    headers_sha = {str(h.relative_to(REPO)): sha256_file(h) for h in headers}
-    headers_digest = hashlib.sha256(json.dumps(headers_sha, sort_keys=True).encode()).hexdigest()
+    # Full Source + Binary + Corpus Provenance & structured fail-fast sanitizers.txt
     prov = {
         'platform': platform.platform(),
         'machine': platform.machine(),
         'compiler': comp,
+        'compile_flags': args.compile_flags,
         'tsp_sha256': binaries_map['tsp'],
         'binaries_sha256': dict(binaries_map),
         'corpus_sha256': dict(corpus_map),
         'standalone_sha256': sha256_file(cg_bin),
-        'headers_digest': headers_digest,
-        'headers_sha256': headers_sha,
+        'headers_digest': src_maps['headers_digest'],
+        'headers_sha256': src_maps['headers_sha256'],
+        'apps_digest': src_maps['apps_digest'],
+        'apps_sha256': src_maps['apps_sha256'],
+        'scripts_digest': src_maps['scripts_digest'],
+        'scripts_sha256': src_maps['scripts_sha256'],
+        'tests_digest': src_maps['tests_digest'],
+        'tests_sha256': src_maps['tests_sha256'],
+        'sources_digest': src_maps['sources_digest'],
     }
     (ROOT / 'provenance.json').write_text(json.dumps(prov, indent=2) + '\n')
 
@@ -385,13 +433,14 @@ def main():
     san_out = san_out.replace(str(args.build_san.resolve()), 'build-san')
     tsan_out = tsan_out.replace(str(args.build_tsan.resolve()), 'build-tsan')
     san_txt = (
-        f'headers_digest: {headers_digest}\n'
+        f'headers_digest: {src_maps["headers_digest"]}\n'
+        f'sources_digest: {src_maps["sources_digest"]}\n'
         f'tsp_sha256: {prov["tsp_sha256"]}\n'
         f'=== ASAN+UBSAN (GA_SANITIZE=ON) ===\n{san_out}\n'
         f'=== TSAN (-fsanitize=thread) ===\n{tsan_out}\n'
     )
     (ROOT / 'sanitizers.txt').write_text(san_txt)
-    print(f'V5+V6 evaluation complete! headers_digest={headers_digest[:12]} standalone_bytes={len(src_bytes)}')
+    print(f'V5+V6 evaluation complete! sources_digest={src_maps["sources_digest"][:12]} standalone_bytes={len(src_bytes)}')
 
 
 if __name__ == '__main__':

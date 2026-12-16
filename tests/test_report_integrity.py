@@ -9,8 +9,12 @@ REPO = Path(__file__).resolve().parents[1]
 
 def make_sandbox(td: Path) -> Path:
     sb = td / 'repo'
-    for rel in ('include', 'codingame', 'benchmarks/data', 'benchmarks/v6', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
+    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v6', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
+    (sb / 'tests').mkdir(parents=True, exist_ok=True)
+    for tfile in ('validate.py', 'test.cpp', 'audit_test.cpp', 'multitu_a.cpp', 'multitu_b.cpp'):
+        shutil.copy2(REPO / 'tests' / tfile, sb / 'tests' / tfile)
+    shutil.copy2(REPO / 'CMakeLists.txt', sb / 'CMakeLists.txt')
     return sb
 
 
@@ -158,6 +162,120 @@ def main() -> None:
         p.write_text(p.read_text() + '\n// extra\n')
     expect_rejected(run_v6_check, 'v6_tampered_codingame_export', mut_v6_cg)
 
+    # 16. Tampered CLI app source file (R2-BENCH-03)
+    def mut_v6_app_src(sb: Path):
+        p = sb / 'apps/ranking.cpp'
+        p.write_text(p.read_text() + '\n// app modified\n')
+    expect_rejected(run_v6_check, 'v6_tampered_app_source', mut_v6_app_src)
+
+    # 17. Tampered benchmark script source (R2-BENCH-03)
+    def mut_v6_script_src(sb: Path):
+        p = sb / 'benchmarks/v6/eval.py'
+        p.write_text(p.read_text() + '\n# script modified\n')
+    expect_rejected(run_v6_check, 'v6_tampered_script_source', mut_v6_script_src)
+
+    # 18. Manifest tampering: wrong sparse TSP N (R2-BENCH-01)
+    def mut_v6_manifest_n(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        d['sparse_tsp'][0]['n'] = 15000
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_wrong_manifest_sparse_n', mut_v6_manifest_n)
+
+    # 19. Manifest tampering: wrong budget seconds (R2-BENCH-01)
+    def mut_v6_manifest_sec(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        d['sparse_tsp'][0]['seconds'] = 0.01
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_wrong_manifest_budget_sec', mut_v6_manifest_sec)
+
+    # 20. Manifest tampering: wrong VRPTW capacity (R2-BENCH-01)
+    def mut_v6_manifest_cap(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        d['vrptw'][0]['capacity'] = 999
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_wrong_manifest_vrptw_cap', mut_v6_manifest_cap)
+
+    # 21. Tampered Ranking witness vector (R2-BENCH-02)
+    def mut_v6_ranking_witness(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        d['ranking_200evals']['solvers']['bo']['runs'][0]['weights'][0] = -0.5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_tampered_ranking_witness', mut_v6_ranking_witness)
+
+    # 22. Tampered Surrogate oscillator8 witness vector (R2-BENCH-02)
+    def mut_v6_surrogate_witness(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        d['surrogate_150evals']['benchmarks']['oscillator8']['sa-lshade']['runs'][0]['best_x'][0] = 0.51
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_tampered_surrogate_witness', mut_v6_surrogate_witness)
+
+    # 23. Tampered VRPTW no_ls_feasible_runs count (R2-VRPTW-03)
+    def mut_v6_vrptw_nols_feas(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        cur = d['vrptw'][0]['no_ls_feasible_runs']
+        d['vrptw'][0]['no_ls_feasible_runs'] = 0 if cur > 0 else 5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_tampered_vrptw_nols_feasible', mut_v6_vrptw_nols_feas)
+
+    # 24. Tampered C++ test source file (Codex #13)
+    def mut_v6_test_src(sb: Path):
+        p = sb / 'tests/audit_test.cpp'
+        p.write_text(p.read_text() + '\n// test tampered\n')
+    expect_rejected(run_v6_check, 'v6_tampered_test_source', mut_v6_test_src)
+
+    # 25. Contradictory verified_ndcg field in Ranking run (Codex #12)
+    def mut_v6_verified_ndcg(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        d['ranking_200evals']['solvers']['bo']['runs'][0]['verified_ndcg'] = 99.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_contradictory_verified_ndcg', mut_v6_verified_ndcg)
+
+    # 26. Negative surrogate_queries with matching mean (Codex #12)
+    def mut_v6_neg_sq(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        for r in d['ranking_200evals']['solvers']['bo']['runs']:
+            r['surrogate_queries'] = -5
+        d['ranking_200evals']['solvers']['bo']['mean_surrogate_queries'] = -5.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_negative_surrogate_queries', mut_v6_neg_sq)
+
+    # 27. Spoofed sanitizer suite failure inside sanitizers.txt (Codex #12)
+    def mut_v6_spoofed_san(sb: Path):
+        p = sb / 'benchmarks/v6/sanitizers.txt'
+        p.write_text(p.read_text().replace('Test #2: audit ............................   Passed',
+                                           'Test #2: audit ............................***Failed', 1))
+    expect_rejected(run_v6_check, 'v6_spoofed_sanitizer_suite', mut_v6_spoofed_san)
+
+    # 28. Contradictory compile_flags between results.json and provenance.json (Codex #12)
+    def mut_v6_compile_flags(sb: Path):
+        p = sb / 'benchmarks/v6/results.json'
+        d = json.loads(p.read_text())
+        d['compile_flags'] = 'Debug -O0'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_mismatched_compile_flags', mut_v6_compile_flags)
+
+    # 29. Contradictory validation.json standalone.compiles == False (Codex #12 R2)
+    def mut_v6_val_compiles(sb: Path):
+        p = sb / 'benchmarks/v6/validation.json'
+        d = json.loads(p.read_text())
+        d['standalone']['compiles'] = False
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_check, 'v6_validation_compiles_false', mut_v6_val_compiles)
+
+    # 30. Sanitizer log with explicit ThreadSanitizer warning despite passing summary (Codex #12 R2)
+    def mut_v6_san_tsan_warn(sb: Path):
+        p = sb / 'benchmarks/v6/sanitizers.txt'
+        p.write_text(p.read_text() + '\nWARNING: ThreadSanitizer: data race\n')
+    expect_rejected(run_v6_check, 'v6_sanitizer_tsan_warning', mut_v6_san_tsan_warn)
+
     # === PART 2: 13 V4 HISTORICAL FROZEN MUTATIONS (H03 / Codex #11) ===
     # 16. Internal V4 provenance headers_digest tampering
     def mut_v4_prov_digest(sb: Path):
@@ -270,7 +388,7 @@ def main() -> None:
         p.write_text(json.dumps(d))
     expect_rejected(run_v4_frozen_check, 'v4_final_meta_corpus_sha_mismatch', mut_v4_corpus_sha)
 
-    print('All 28 report integrity mutations (15 V5+V6 live + 13 V4 frozen) killed under python3 -O.')
+    print('All 43 report integrity mutations (30 V5+V6 live + 13 V4 frozen) killed under python3 -O.')
 
 
 if __name__ == '__main__':

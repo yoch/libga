@@ -875,6 +875,11 @@ if (sz < 1 || sz > std::size_t(MAX_CITIES) || cfg.neighbours < 1 || cfg.lk_depth
 throw std::invalid_argument("TSP size out of range, positive neighbours and lk_depth in 0..7 required");
 return int(sz);
 }
+static double euclid_distance(double dx, double dy) noexcept {
+const double m = std::max(std::abs(dx), std::abs(dy));
+if (m == 0.0) return 0.0;
+return (m > 1e-150 && m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+}
 const double* row_or_null(int u) const noexcept { return dist_.data() + std::size_t(u) * n_; }
 static double dist_row(const double* row, int, int v) noexcept { return row[v]; }
 static std::uint64_t undirected_edge_zobrist(int u, int v) noexcept {
@@ -1954,9 +1959,7 @@ if (!std::isfinite(std::hypot(max_x - min_x, max_y - min_y)))
 throw std::invalid_argument("overflowing TSP distance");
 {
 for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
-const double dx = points[i].x - points[j].x, dy = points[i].y - points[j].y;
-const double m = std::max(std::abs(dx), std::abs(dy));
-const double d = (m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+const double d = euclid_distance(points[i].x - points[j].x, points[i].y - points[j].y);
 if (!std::isfinite(d)) throw std::invalid_argument("overflowing TSP distance");
 dist_[std::size_t(i) * n_ + j] = dist_[std::size_t(j) * n_ + i] = integer_distances ? std::floor(d + 0.5) : d;
 }

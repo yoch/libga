@@ -93,7 +93,7 @@ python3 tools/export_codingame.py
 c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o travelling-salesman
 ```
 
-L'export autonome ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v5.cpp](codingame/travelling_salesman_v5.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome sous la limite CodinGame de 100 Ko (99 397 octets). La copie figée V4 [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp) reste à 98 692 octets.
+L'export autonome ([codingame/travelling_salesman.cpp](codingame/travelling_salesman.cpp), copie figée [codingame/travelling_salesman_v5.cpp](codingame/travelling_salesman_v5.cpp)) supprime automatiquement les blocs `#ifndef GA_CODINGAME` et applique une minification légère (commentaires et indentation) dès que le seuil de 100 Ko est atteint, pour un fichier autonome sous la limite CodinGame de 100 Ko (99 503 octets). La copie figée V4 [codingame/travelling_salesman_v4.cpp](codingame/travelling_salesman_v4.cpp) reste à 98 692 octets.
 
 ## Contrôles mémoire et validation globale
 
