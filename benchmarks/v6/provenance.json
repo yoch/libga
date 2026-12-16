@@ -23,10 +23,10 @@
     "benchmarks/v2/data/final-1-uniform-300.txt": "0e5d99b2583b8806c6cfc02b070ef85604f7cc0f40cf4135e65b32c133b07e08"
   },
   "standalone_sha256": "3939c194ba156dbbf6d1bc1470df7cef1502606892c621c26846fb53dc621109",
-  "headers_digest": "c2e8fd20db7efb0114888d24309e7204aaf2a5e84a941e6d6e35350978bb6f4e",
+  "headers_digest": "f5a9b5b9d6b807dafe1b3069176d5e06b671bb93756a9c3ecdfc3c4817e53d50",
   "headers_sha256": {
     "include/ga/alloc_tracker.hpp": "36316a9b6e3027995f03db84c1927894d2e0f0d4cf4ef166c51c64f548ec36bb",
-    "include/ga/batch.hpp": "12bdb7c58167850a3825c1b7b84d502629bd0841cfee3a564ba70ca29b960f8a",
+    "include/ga/batch.hpp": "70d63ec3783cd571098fbcf787d1deeba44c936344ca18fee9234052bb8f4364",
     "include/ga/constrained.hpp": "5a17a111543bfacc6536be457740d6c7d56a480667e4e63402eeb989f2978fd7",
     "include/ga/core.hpp": "fe762b0b136590838a2a188aea1711c4b3dfbf9570fedc5b49dd240914366db3",
     "include/ga/linkage.hpp": "2ae59f06d3d706da3d56431db68e0ba4e324a14c0cf164694b73a89b28070536",
@@ -67,12 +67,12 @@
     "tests/validate.py": "98d4abe073d26d970c2db4a80037ad582a9905ba57ba04c6f0a30b961d1bc50f",
     "tools/export_codingame.py": "877099a703f0c84ca051f9d2752ec90483246018bcb4b98e503bbd7082e44a61"
   },
-  "tests_digest": "03b7d96289a14a7b7759646a74ca7b6c852e33b0da1293e09b57a187f6a326ab",
+  "tests_digest": "75aacb4594bdc1fec2e75b4dc8414ec8857adb236b4952a5a941c2473caa91f7",
   "tests_sha256": {
     "tests/test.cpp": "2caadcca2efaf542dcc4c3ea096aeddd23bfcfc49298e9bc371275bf65716cfe",
-    "tests/audit_test.cpp": "1cc6408eadbf063e211a23790a1f554bd6f996c368c6a5e4886fb0e34146ba50",
+    "tests/audit_test.cpp": "c4afc53f95bc858ddc4f60999773bc0b3f5c2e6883a3e76c58966c878571ec3d",
     "tests/multitu_a.cpp": "fee692cc4a660abcb59059276b9528f68e7638234f68717c2fb38d7f14b35911",
     "tests/multitu_b.cpp": "adca5e7b7628a03a1f58299fda9b004f8e975971c3e842ba14993cf4eed2b3e0"
   },
-  "sources_digest": "5bf5250166278e0328e7b57b43b4f27a01ea9be03467cde991f1698266f5c282"
+  "sources_digest": "8f3e6562e0d1c9dcaea260ef033395087f8acfc1bc416209d000fe8ba43f8452"
 }

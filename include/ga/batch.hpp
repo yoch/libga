@@ -11,6 +11,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace ga::surrogate {
@@ -101,6 +102,20 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     bool lhs_built_ = false, has_best_ = false, improved_since_fit_ = false, fallback_next_step_ = false;
 
     static constexpr std::size_t max_tell_batch_ = 256;
+
+    template<class P, class = void> struct has_const_eval : std::false_type {};
+    template<class P> struct has_const_eval<P, std::void_t<decltype(std::declval<const P&>().evaluate(std::declval<View<const double>>()))>> : std::true_type {};
+
+    // Single shared non-inlined evaluation entry point so main thread (run / eval_wave) and worker threads
+    // execute identical compiled FP instructions (preventing compiler-dependent FMA contraction drift across threads).
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    static double invoke_eval_const(ContinuousProblem const& p, View<const double> x) {
+        return p.evaluate(x);
+    }
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -635,7 +650,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                                 double sc = 0.0;
                                 std::exception_ptr ep;
                                 try {
-                                    sc = p->evaluate(View<const double>{x, d});
+                                    sc = invoke_eval_const(*p, View<const double>{x, d});
                                 } catch (...) {
                                     ep = std::current_exception();
                                 }
@@ -688,7 +703,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                 double sc = 0.0;
                 std::exception_ptr ep;
                 try {
-                    sc = p.evaluate(View<const double>{x_ptr + slot * d, d});
+                    sc = invoke_eval_const(p, View<const double>{x_ptr + slot * d, d});
                 } catch (...) {
                     ep = std::current_exception();
                 }
@@ -952,7 +967,11 @@ public:
                 ++eval_attempts;
                 double sc = 0.0;
                 try {
-                    sc = problem_.evaluate(xi);
+                    if constexpr (has_const_eval<ContinuousProblem>::value) {
+                        sc = invoke_eval_const(problem_, xi);
+                    } else {
+                        sc = problem_.evaluate(xi);
+                    }
                 } catch (...) {
                     ++eval_failed;
                     throw;

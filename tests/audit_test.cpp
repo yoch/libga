@@ -8662,9 +8662,9 @@ static int audit_v8_0a() {
             o_seq.run(b1);
             CHECK(ga::alloc::current() == a0);
             o_par.run_parallel(b2, 4);
-            CHECK(o_seq.evaluations == 28 && o_par.evaluations == 28 &&
-                  o_seq.best_score() == o_par.best_score() &&
-                  o_seq.gp_incremental_fits() > 0 && o_seq.gp_full_fits() > 0);
+            CHECK(o_seq.evaluations == 28 && o_par.evaluations == 28);
+            CHECK(o_seq.gp_incremental_fits() > 0 && o_seq.gp_full_fits() > 0);
+            CHECK(o_seq.best_score() == o_par.best_score());
         }
         // Legacy diversity_penalization = false overrides diversity_mode to none
         {
