@@ -281,7 +281,11 @@ public:
         }
     }
 
-    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+    // MoveObserver (ProbeObserver) receives (u, old_pos, best_pos, old_cmax, new_cmax, examined_pos, pruned_pos, ws)
+    // right after each job insertion probe is evaluated & applied (and its cached full_heads/full_tails updated).
+    template<class ProbeObserver>
+    void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
+                          ProbeObserver&& on_probe) const {
         if (!config_.local_search || n_ < 2 || budget.stopped()) {
             cost = double(makespan(x.data, n_, ws));
             return;
@@ -376,10 +380,13 @@ public:
                 }
 
                 // 3. Exact insertion scan across pos = 0 .. L with exact monotonic lower-bound early abort
+                const int old_cmax = best_cmax;
                 int cand_best = best_cmax;
                 int best_pos = -1;
+                int examined_pos = 0, pruned_pos = 0;
                 for (int pos = 0; pos <= L; ++pos) {
                     if (pos == old_pos) continue;
+                    ++examined_pos;
                     const int* eprev = (pos == 0) ? nullptr
                                      : ((pos - 1 < old_pos) ? (ws.full_heads.data() + std::size_t(pos - 1) * m_)
                                                             : (ws.heads.data() + std::size_t(pos - 1) * m_));
@@ -396,7 +403,9 @@ public:
                         if (path_len >= cand_best) { pruned = true; break; }
                         if (path_len > cmax) cmax = path_len;
                     }
-                    if (!pruned) {
+                    if (pruned) {
+                        ++pruned_pos;
+                    } else {
                         cand_best = cmax;
                         best_pos = pos;
                     }
@@ -416,6 +425,7 @@ public:
                     improved = true;
                     ++ws.local_moves;
                 }
+                on_probe(u, old_pos, best_pos, old_cmax, best_cmax, examined_pos, pruned_pos, ws);
             }
             if (!improved && config_.swap_polish && n_ >= 3 && !budget.stopped()) {
                 for (int i = 0; i + 1 < n_; ++i) {
@@ -436,6 +446,10 @@ public:
 finish_pfsp:
         std::copy(ws.seq.begin(), ws.seq.begin() + n_, x.begin());
         cost = double(best_cmax);
+    }
+    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        improve_observed(x, cost, ws, rng, budget,
+                         [](int, int, int, int, int, int, int, Workspace const&) noexcept {});
     }
     void improve(ga::Genes x, double& cost, ga::Random& rng, ga::Budget& budget) {
         improve(x, cost, default_ws_, rng, budget);

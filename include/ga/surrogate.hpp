@@ -198,7 +198,8 @@ public:
     std::size_t fitted_size() const noexcept { return fitted_ ? m_fit_ : 0; }
     std::uint64_t samples_since_fit() const noexcept { return samples_since_fit_; }
     std::size_t capacity() const noexcept { return cap_; }
-    // True whenever a valid fitted snapshot exists (may be slightly stale if add_sample() was called after fit()).
+    // True whenever a valid immutable fitted snapshot exists (may be slightly stale if add_sample() was called
+    // after fit(); V6.1 migration note: callers requiring a fit over every recorded sample should check fresh()).
     bool ready() const noexcept { return fitted_ && m_fit_ >= 4; }
     // True strictly when fitted on all currently recorded samples (zero pending samples since last fit()).
     bool fresh() const noexcept { return fitted_ && m_fit_ >= 4 && samples_since_fit_ == 0; }
@@ -491,6 +492,9 @@ public:
     std::uint64_t evaluations = 0;
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
+    std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_snapshot_age_sum = 0;
+    std::uint64_t gp_screen_steps = 0;
 
     BayesOpt(ContinuousProblem& problem, std::uint64_t seed, BayesOptConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -552,8 +556,13 @@ public:
             if (gp_.size() >= 4 &&
                 (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval ||
                  (cfg_.refit_on_improvement && improved_since_fit_))) {
+                ++gp_fit_attempts;
                 if (gp_.fit()) ++gp_fits;
                 improved_since_fit_ = false;
+            }
+            if (gp_.ready()) {
+                gp_snapshot_age_sum += gp_.samples_since_fit();
+                ++gp_screen_steps;
             }
             const bool use_ei = ((evaluations & 3) != 3);
             const double kappa = 0.5 + 1.5 * rng_.unit();
@@ -625,6 +634,8 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
 };
@@ -716,6 +727,9 @@ public:
     std::uint64_t evaluations = 0;
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
+    std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_snapshot_age_sum = 0;
+    std::uint64_t gp_screen_steps = 0;
 
     SurrogateLShade(ContinuousProblem& problem, std::uint64_t seed, SurrogateLShadeConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -777,6 +791,7 @@ public:
         while (!budget.stopped()) {
             if (!gen_sorted_) {
                 if (cfg_.refit_interval == 0 && gp_.size() >= 4 && !gp_.fresh()) {
+                    ++gp_fit_attempts;
                     if (gp_.fit()) ++gp_fits;
                     improved_since_fit_ = false;
                 }
@@ -800,12 +815,17 @@ public:
                         (cfg_.refit_interval > 0 && (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval))
                         || (cfg_.refit_on_improvement && improved_since_fit_);
                     if (need_refit) {
+                        ++gp_fit_attempts;
                         if (gp_.fit()) ++gp_fits;
                         improved_since_fit_ = false;
                     }
                 }
                 const auto xi = indiv(pop_, i);
                 const bool use_surr = gp_.ready() && cfg_.pre_candidates > 1 && (rng_.unit() >= cfg_.epsilon_random);
+                if (use_surr) {
+                    gp_snapshot_age_sum += gp_.samples_since_fit();
+                    ++gp_screen_steps;
+                }
                 const std::size_t n_trials = use_surr ? cfg_.pre_candidates : 1;
 
                 double win_F = 0.5, win_CR = 0.8;
@@ -964,6 +984,8 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     std::size_t population_size() const noexcept { return lpsr_started_ ? cur_pop_ : init_done_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
@@ -1008,6 +1030,9 @@ public:
     std::uint64_t evaluations = 0;
     std::uint64_t surrogate_queries = 0;
     std::uint64_t gp_fits = 0;
+    std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_snapshot_age_sum = 0;
+    std::uint64_t gp_screen_steps = 0;
 
     SurrogateSepCmaEs(ContinuousProblem& problem, std::uint64_t seed, SurrogateSepCmaConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed),
@@ -1042,9 +1067,12 @@ public:
             if (!pool_drawn_) {
                 gen_used_surr_ = false;
                 if (gen_ >= 1 && pool_sz_ > core_.lambda_ && gp_.size() >= 4) {
+                    ++gp_fit_attempts;
                     if (gp_.fit()) {
                         gen_used_surr_ = true;
                         ++gp_fits;
+                        gp_snapshot_age_sum += gp_.samples_since_fit();
+                        ++gp_screen_steps;
                     }
                 }
                 const std::size_t draw_cnt = gen_used_surr_ ? pool_sz_ : core_.lambda_;
@@ -1109,6 +1137,8 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
+    std::uint64_t gp_fit_failures() const noexcept { return gp_fit_attempts - gp_fits; }
+    std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     std::uint64_t generations() const noexcept { return gen_; }
     std::size_t lambda() const noexcept { return core_.lambda_; }
     double sigma() const noexcept { return core_.sigma_; }

@@ -2,6 +2,7 @@
 #include "ga/core.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -92,8 +93,13 @@ private:
     int capacity_;
     VrptwConfig config_;
     double time_origin_ = 0.0;
-    std::uint64_t instance_digest_ = 0;
+    std::uint64_t instance_id_ = 0;
     std::vector<VrptwNode> nodes_; // size n_ + 1 (index 0 = depot, original user coordinates/windows)
+
+    static std::uint64_t next_instance_id() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
     std::vector<double> rel_ready_, rel_due_; // time-origin normalized windows [ready - t0, due - t0]
     std::vector<double> dist_;     // (n_ + 1) x (n_ + 1)
     std::vector<Neighbor> near_;   // (n_ + 1) x k_
@@ -109,13 +115,15 @@ public:
         // SREX secondary parent snapshot
         std::vector<int> srex_nodes, srex_start, srex_len, srex_ord;
         std::vector<double> srex_angle;
-        std::vector<int> node_route, node_pos, temp, order;
+        std::vector<int> node_route, node_pos, temp, order, split_chain;
         std::vector<std::uint32_t> seen;
         std::vector<int> pred_a, succ_a;
+        int problem_n = 0;
         int num_routes = 0;
         std::uint32_t stamp = 1;
         // Content-verified 4-way set-associative Split cache (zero heap allocations in hot loop).
-        // Keyed by exact full giant-tour equality (never pointer address or unverified hash).
+        // Bound deterministically to each Vrptw instance via unique monotonic instance_id_ (never a
+        // probabilistic hash) and keyed by exact full giant-tour equality.
         static constexpr int CACHE_WAYS = 4;
         struct SplitCacheSlot {
             std::uint64_t tour_hash = 0;
@@ -125,6 +133,7 @@ public:
             int num_routes = 0;
             bool valid = false;
         };
+        bool cache_enabled = true;
         int cache_sets = 0;
         std::vector<SplitCacheSlot> split_cache;
         std::vector<int> cache_keys;     // [CACHE_WAYS * cache_sets * n] exact giant tour keys
@@ -133,15 +142,22 @@ public:
         std::uint64_t cache_clock = 0;
         std::uint64_t split_calls = 0, split_cache_hits = 0, local_moves = 0;
 
+        void invalidate_cache() noexcept {
+            for (auto& sl : split_cache) sl.valid = false;
+            cache_owner_id = 0;
+        }
+
         explicit Workspace(int n) :
-            dp_v(n + 1, 0.0), dp_pred(n + 1, 0),
+            dp_v((n >= 1 ? n : throw std::invalid_argument("Vrptw::Workspace requires n >= 1")) + 1, 0.0),
+            dp_pred(n + 1, 0),
             route_nodes(std::max(1, n * 2), 0),
             r_start(n + 1, 0), r_len(n + 1, 0), r_order(n + 1, 0), r_seg_off(n + 1, 0), r_angle(n + 1, 0.0),
             r_seg(n + 1), all_pref(2 * n + 3), all_suff(2 * n + 3),
             all_pref_tmp(2 * n + 3), all_suff_tmp(2 * n + 3), pref_tmp(n + 3), suff_tmp(n + 3),
             srex_nodes(std::max(1, n), 0), srex_start(n + 1, 0), srex_len(n + 1, 0), srex_ord(n + 1, 0), srex_angle(n + 1, 0.0),
-            node_route(n + 1, -1), node_pos(n + 1, -1), temp(n + 1, 0), order(n, 0), seen(n + 1, 0),
+            node_route(n + 1, -1), node_pos(n + 1, -1), temp(n + 1, 0), order(n, 0), split_chain(n + 1, 0), seen(n + 1, 0),
             pred_a(n + 1, 0), succ_a(n + 1, 0),
+            problem_n(n),
             cache_sets(n <= 512 ? 32 : 8),
             split_cache(std::size_t(cache_sets) * CACHE_WAYS),
             cache_keys(std::size_t(cache_sets) * CACHE_WAYS * std::size_t(std::max(1, n)), 0),
@@ -191,28 +207,53 @@ private:
         return h ? h : 1;
     }
 
+    void validate_ws(Workspace const& ws, const char* ctx) const {
+        if (ws.problem_n != n_ ||
+            ws.dp_v.size() != static_cast<std::size_t>(n_ + 1) ||
+            ws.dp_pred.size() != static_cast<std::size_t>(n_ + 1) ||
+            ws.split_chain.size() != static_cast<std::size_t>(n_ + 1) ||
+            ws.seen.size() != static_cast<std::size_t>(n_ + 1) ||
+            ws.cache_sets <= 0 || (ws.cache_sets & (ws.cache_sets - 1)) != 0 ||
+            ws.split_cache.size() != static_cast<std::size_t>(ws.cache_sets) * Workspace::CACHE_WAYS ||
+            ws.cache_keys.size() != ws.split_cache.size() * static_cast<std::size_t>(n_) ||
+            ws.cache_r_starts.size() != ws.split_cache.size() * static_cast<std::size_t>(n_ + 1))
+            throw std::invalid_argument(ctx);
+    }
+
+    void validate_genes(ga::ConstGenes x, const char* ctx) const {
+        if (x.size != static_cast<std::size_t>(n_))
+            throw std::invalid_argument(ctx);
+    }
+
     // Looks up or computes exact Split decomposition for giant tour x in ws's content-verified cache.
+    // Preconditions: x.size == n_ and ws belongs to a dimension-n_ Vrptw (validated via validate_ws/validate_genes);
+    // x must not alias ws.cache_keys (aliasing ws.temp, ws.order, or ws.route_nodes is safe because predecessor
+    // reconstruction uses dedicated ws.split_chain).
     // Returns slot index >= 0 on valid finite Split, or -1 if Split cost is non-finite or chain invalid
-    // (invalid results are never cached). Zero heap allocations; noexcept.
-    int lookup_or_split(ga::ConstGenes x, Workspace& ws) const noexcept {
-        if (ws.cache_owner_id != instance_digest_) {
-            for (auto& sl : ws.split_cache) sl.valid = false;
-            ws.cache_owner_id = instance_digest_;
+    // (invalid results are never cached). Zero heap allocations on valid inputs.
+    int lookup_or_split(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Vrptw incompatible Workspace");
+        validate_genes(x, "Vrptw genome dimension mismatch");
+        if (ws.cache_owner_id != instance_id_) {
+            ws.invalidate_cache();
+            ws.cache_owner_id = instance_id_;
         }
+        const std::size_t n_sz = static_cast<std::size_t>(n_);
         const std::uint64_t th = giant_tour_hash(x);
         const int set_idx = int(th & std::uint64_t(ws.cache_sets - 1));
         const int base_slot = set_idx * Workspace::CACHE_WAYS;
-        const std::size_t n_sz = std::size_t(n_);
 
-        for (int w = 0; w < Workspace::CACHE_WAYS; ++w) {
-            const int s = base_slot + w;
-            auto& slot = ws.split_cache[std::size_t(s)];
-            if (slot.valid && slot.tour_hash == th) {
-                const int* kptr = ws.cache_keys.data() + std::size_t(s) * n_sz;
-                if (std::equal(x.begin(), x.end(), kptr)) {
-                    ++ws.split_cache_hits;
-                    slot.lru_stamp = ++ws.cache_clock;
-                    return s;
+        if (ws.cache_enabled) {
+            for (int w = 0; w < Workspace::CACHE_WAYS; ++w) {
+                const int s = base_slot + w;
+                auto& slot = ws.split_cache[std::size_t(s)];
+                if (slot.valid && slot.tour_hash == th) {
+                    const int* kptr = ws.cache_keys.data() + std::size_t(s) * n_sz;
+                    if (std::equal(x.begin(), x.end(), kptr)) {
+                        ++ws.split_cache_hits;
+                        slot.lru_stamp = ++ws.cache_clock;
+                        return s;
+                    }
                 }
             }
         }
@@ -223,16 +264,19 @@ private:
         while (cur > 0) {
             const int prev = ws.dp_pred[cur];
             if (prev < 0 || prev >= cur || r_cnt >= n_) return -1;
-            ws.temp[r_cnt++] = prev;
+            ws.split_chain[r_cnt++] = prev;
             cur = prev;
         }
 
-        int victim = base_slot;
-        for (int w = 0; w < Workspace::CACHE_WAYS; ++w) {
-            const int s = base_slot + w;
-            if (!ws.split_cache[std::size_t(s)].valid) { victim = s; break; }
-            if (ws.split_cache[std::size_t(s)].lru_stamp < ws.split_cache[std::size_t(victim)].lru_stamp)
-                victim = s;
+        int victim = 0;
+        if (ws.cache_enabled) {
+            victim = base_slot;
+            for (int w = 0; w < Workspace::CACHE_WAYS; ++w) {
+                const int s = base_slot + w;
+                if (!ws.split_cache[std::size_t(s)].valid) { victim = s; break; }
+                if (ws.split_cache[std::size_t(s)].lru_stamp < ws.split_cache[std::size_t(victim)].lru_stamp)
+                    victim = s;
+            }
         }
 
         int* kptr = ws.cache_keys.data() + std::size_t(victim) * n_sz;
@@ -240,8 +284,8 @@ private:
         int* rptr = ws.cache_r_starts.data() + std::size_t(victim) * std::size_t(n_ + 1);
         std::uint64_t rh = 0;
         for (int r = 0; r < r_cnt; ++r) {
-            const int s_i = ws.temp[r_cnt - 1 - r];
-            const int e_i = (r + 1 < r_cnt) ? ws.temp[r_cnt - 2 - r] : n_;
+            const int s_i = ws.split_chain[r_cnt - 1 - r];
+            const int e_i = (r + 1 < r_cnt) ? ws.split_chain[r_cnt - 2 - r] : n_;
             rptr[r] = s_i;
             int prev_u = 0;
             for (int p = s_i; p < e_i; ++p) {
@@ -256,10 +300,10 @@ private:
         auto& slot = ws.split_cache[std::size_t(victim)];
         slot.tour_hash = th;
         slot.route_hash = rh ? rh : 1;
-        slot.lru_stamp = ++ws.cache_clock;
+        slot.lru_stamp = ws.cache_enabled ? ++ws.cache_clock : 0;
         slot.cost = cost;
         slot.num_routes = r_cnt;
-        slot.valid = true;
+        slot.valid = ws.cache_enabled;
         return victim;
     }
 
@@ -327,29 +371,10 @@ public:
             if (!std::isfinite(d)) throw std::invalid_argument("overflowing VRPTW distance");
             dist_[std::size_t(i) * V + j] = dist_[std::size_t(j) * V + i] = integer_distances ? std::floor(d + 0.5) : d;
         }
-        // Compute deterministic content digest binding Split cache entries to this instance's exact data/penalties.
-        {
-            auto hash_double = [](double v) noexcept -> std::uint64_t {
-                if (v == 0.0) v = 0.0; // normalize -0.0
-                std::uint64_t bits = 0;
-                static_assert(sizeof(bits) == sizeof(v));
-                std::memcpy(&bits, &v, sizeof(bits));
-                return bits;
-            };
-            std::uint64_t h = ga::mix64(static_cast<std::uint64_t>(n_) ^ (static_cast<std::uint64_t>(capacity_) << 24)
-                                        ^ (integer_distances ? UINT64_C(0x55aa55aa) : 0));
-            h = ga::mix64(h ^ hash_double(config_.tw_penalty));
-            h = ga::mix64(h ^ hash_double(config_.cap_penalty));
-            for (int u = 0; u < V; ++u) {
-                h = ga::mix64(h ^ hash_double(nodes_[u].x));
-                h = ga::mix64(h ^ hash_double(nodes_[u].y));
-                h = ga::mix64(h ^ static_cast<std::uint64_t>(nodes_[u].demand));
-                h = ga::mix64(h ^ hash_double(nodes_[u].ready));
-                h = ga::mix64(h ^ hash_double(nodes_[u].due));
-                h = ga::mix64(h ^ hash_double(nodes_[u].service));
-            }
-            instance_digest_ = h ? h : 1;
-        }
+        // Deterministic unique instance token binding Split cache entries to this immutable Problem instance.
+        // Copies of the same immutable Vrptw preserve instance_id_; every distinct construction (including
+        // destruction + reconstruction at the same memory address) receives a strictly fresh monotonic ID.
+        instance_id_ = next_instance_id();
         if (k_ > 0) {
             std::vector<int> cand(n_);
             for (int u = 1; u <= n_; ++u) {
@@ -367,6 +392,7 @@ public:
     }
 
     Workspace make_workspace() const { return Workspace(n_); }
+    std::uint64_t instance_id() const noexcept { return instance_id_; }
     std::size_t size() const noexcept { return n_; }
     int capacity() const noexcept { return capacity_; }
     double time_origin() const noexcept { return time_origin_; }
@@ -466,6 +492,7 @@ public:
     }
 
     bool valid(ga::ConstGenes x, Workspace& ws) const {
+        validate_ws(ws, "Vrptw::valid incompatible Workspace");
         if (x.size != std::size_t(n_)) return false;
         const std::uint32_t st = next_stamp(ws);
         for (int u : x) {
@@ -478,7 +505,13 @@ public:
 
     // Exact penalized Split DP over all 2^(n-1) capacity-feasible partitions of giant tour x.
     // Hard vehicle capacity (`load <= capacity_`) is the sole exact monotonic pruning bound.
-    double split_cost(ga::ConstGenes x, Workspace& ws, bool record_pred = false) const noexcept {
+    double split_cost(ga::ConstGenes x, Workspace& ws, bool record_pred = false) const {
+        validate_ws(ws, "Vrptw::split_cost incompatible Workspace");
+        validate_genes(x, "Vrptw::split_cost genome dimension mismatch");
+        for (int i = 0; i < n_; ++i) {
+            if (x[i] < 1 || x[i] > n_)
+                throw std::invalid_argument("Vrptw::split_cost customer id out of range");
+        }
         ++ws.split_calls;
         const Segment dep_s = singleton(0);
         const Segment dep_e = depot_end();
@@ -539,11 +572,11 @@ public:
         return slot.cost;
     }
 
-    double evaluate(ga::ConstGenes x, Workspace& ws) const noexcept {
+    double evaluate(ga::ConstGenes x, Workspace& ws) const {
         const int slot_idx = lookup_or_split(x, ws);
         return (slot_idx >= 0) ? ws.split_cache[std::size_t(slot_idx)].cost : ws.dp_v[n_];
     }
-    double evaluate(ga::ConstGenes x) noexcept { return evaluate(x, default_ws_); }
+    double evaluate(ga::ConstGenes x) { return evaluate(x, default_ws_); }
 
     std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const {
         const int slot_idx = lookup_or_split(x, ws);
@@ -559,6 +592,9 @@ public:
 
     // Exact directed-arc route-set distance: distance(a, b) == 0 iff a and b decode to the exact same directed routes.
     double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const {
+        validate_ws(ws, "Vrptw::distance incompatible Workspace");
+        validate_genes(a, "Vrptw::distance genome a dimension mismatch");
+        validate_genes(b, "Vrptw::distance genome b dimension mismatch");
         if (n_ < 2) return 0.0;
         const int sa = lookup_or_split(a, ws);
         if (sa < 0) {
@@ -600,6 +636,8 @@ public:
     }
 
     void initialize(ga::Genes x, Workspace& ws, ga::Random& rng, std::size_t ordinal) const {
+        validate_ws(ws, "Vrptw::initialize incompatible Workspace");
+        validate_genes(ga::readonly(x), "Vrptw::initialize genome dimension mismatch");
         for (int i = 0; i < n_; ++i) x[i] = i + 1;
         if (n_ <= 2) return;
         if (ordinal == 0) {
@@ -649,6 +687,10 @@ public:
 
     // Genuine angular-sector SREX (Nagata & Bräysy / Vidal) alternating with Giant-Tour OX.
     void recombine(ga::ConstGenes a, ga::ConstGenes b, ga::Genes out, Workspace& ws, ga::Random& rng, ga::Budget&) const {
+        validate_ws(ws, "Vrptw::recombine incompatible Workspace");
+        validate_genes(a, "Vrptw::recombine parent a dimension mismatch");
+        validate_genes(b, "Vrptw::recombine parent b dimension mismatch");
+        validate_genes(ga::readonly(out), "Vrptw::recombine child dimension mismatch");
         if (n_ < 3) { ga::copy(a, out); return; }
         int out_p = 0;
 
@@ -758,6 +800,8 @@ public:
     template<class MoveObserver>
     void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
                           MoveObserver&& on_move) const {
+        validate_ws(ws, "Vrptw::improve incompatible Workspace");
+        validate_genes(ga::readonly(x), "Vrptw::improve genome dimension mismatch");
         if (!config_.local_search || n_ < 2 || budget.stopped()) {
             cost = evaluate(ga::readonly(x), ws);
             return;
