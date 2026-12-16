@@ -87,7 +87,27 @@ Each executable reads a standard instance from `stdin`, prints the best solution
 
 ## Using `libga` in Your C++ Project
 
-Add `include/` to your include path and compile with `-std=c++17`. No library linking required.
+`libga` is header-only (C++17, zero external dependencies). Add `include/` directly to your include path, or consume the exported CMake target `libga::libga` via `FetchContent` or `cmake --install` + `find_package`:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(libga
+  GIT_REPOSITORY https://github.com/yoch/libga.git
+  GIT_TAG        v6.2.0
+)
+FetchContent_MakeAvailable(libga) # builds header-only target only (apps/tests off by default)
+target_link_libraries(my_app PRIVATE libga::libga)
+```
+
+Or install system-wide / into a local prefix:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --install build --prefix /usr/local
+# Downstream CMakeLists.txt:
+#   find_package(libga 6.2 CONFIG REQUIRED)
+#   target_link_libraries(my_app PRIVATE libga::libga)
+```
 
 ### Example 1 — Expensive continuous optimization (15 lines)
 
@@ -187,7 +207,7 @@ Detailed campaign reports: [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-
 
 ## Testing, Sanitizers, and Verification
 
-CI runs 6 configurations on every commit under `-Werror`: Linux GCC Release, Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), Linux Clang TSan (fail-fast), and macOS AppleClang Release.
+CI runs 5 Linux configurations on every push and pull request under `-Werror`: Linux GCC Release (including CLI validation, standalone export, `cmake --install` + `find_package(libga)` consumer smoke test, `--verify-git-ref`, and 79 integrity mutations), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
 
 ```sh
 # 1. Fail-fast AddressSanitizer + UndefinedBehaviorSanitizer build
