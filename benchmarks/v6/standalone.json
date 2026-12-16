@@ -5,7 +5,7 @@
   "source_sha256": "cdd846bbcd678f3afa53f8653104c8fa567f28f7e653cd00d1521d6409403dad",
   "binary_sha256": "3939c194ba156dbbf6d1bc1470df7cef1502606892c621c26846fb53dc621109",
   "instance": "final-1-uniform-300",
-  "wall": 5.0863934170338325,
+  "wall": 4.8046844999771565,
   "length": 130239.82218807984,
   "stderr_empty": true
 }

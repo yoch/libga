@@ -27,6 +27,7 @@ struct SurrogateMoeadConfig {
     std::size_t refit_interval = 4;     // Amortized refit interval (in real evaluations)
     bool refit_on_improvement = true;   // Also refit immediately when an ideal-point objective improves
     bool use_surrogate_screening = true;// true => GP LCB Tchebycheff screening; false => random pick among pre_candidates (E01 ablation)
+    std::size_t ard_refit_interval = 8; // Hold ARD lengthscales up to K non-improving samples for O(M^2) incremental Cholesky
 };
 
 // Surrogate-Assisted MOEA/D (SA-MOEA/D): combines normalized MOEA/D Tchebycheff decomposition with M independent
@@ -51,8 +52,9 @@ template<class ContinuousMultiObjProblem> class SurrogateMoeaD {
     std::size_t n_, m_, pop_, T_, init_done_ = 0, step_cursor_ = 0;
     bool lhs_built_ = false, perm_ready_ = false, improved_since_fit_ = false, fallback_next_step_ = false;
     std::vector<RankGpModel> gps_;
+    RankGpModel::BlockScratch block_q_;
     std::vector<double> pop_x_, objs_, weights_, ideal_, nadir_, ideal_warped_;
-    std::vector<double> lhs_grid_, cand_x_, win_x_, child_objs_;
+    std::vector<double> lhs_grid_, cand_x_, cand_tile_, mu_tile_, var_tile_, tch_tile_, win_x_, child_objs_;
     std::vector<std::size_t> lhs_perm_, neighbors_, perm_, upd_order_;
 
     bool all_gps_ready() const noexcept {
@@ -136,9 +138,10 @@ public:
     SurrogateMoeaD(ContinuousMultiObjProblem& problem, std::uint64_t seed, SurrogateMoeadConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed),
         n_(problem.size()), m_(problem.num_objectives()),
-        pop_(cfg.subproblems), T_(std::min(cfg.subproblems, std::max<std::size_t>(2, cfg.neighborhood))) {
+        pop_(cfg.subproblems), T_(std::min(cfg.subproblems, std::max<std::size_t>(2, cfg.neighborhood))),
+        block_q_(1, 1) {
         if (!n_ || m_ < 2 || m_ > 16 || pop_ < 4 || cfg.max_replacements < 1 || cfg.pre_candidates < 1 ||
-            cfg.refit_interval < 1 ||
+            cfg.refit_interval < 1 || cfg.ard_refit_interval < 1 ||
             !std::isfinite(cfg.neighbor_mating_prob) || cfg.neighbor_mating_prob < 0.0 || cfg.neighbor_mating_prob > 1.0 ||
             !std::isfinite(cfg.de_f) || cfg.de_f <= 0.0 || cfg.de_f > 2.0 ||
             !std::isfinite(cfg.de_cr) || cfg.de_cr < 0.0 || cfg.de_cr > 1.0 ||
@@ -151,8 +154,9 @@ public:
         gps_.reserve(m_);
         for (std::size_t j = 0; j < m_; ++j) {
             gps_.emplace_back(n_, SurrogateConfig{
-                cfg.max_archive, TargetTransform::standardized, cfg.lcb_kappa, 1e-5, true});
+                cfg.max_archive, TargetTransform::standardized, cfg.lcb_kappa, 1e-5, true, cfg.ard_refit_interval});
         }
+        block_q_ = gps_[0].make_block_scratch();
         pop_x_.assign(detail::checked_mul(pop_, n_), 0.0);
         objs_.assign(detail::checked_mul(pop_, m_), std::numeric_limits<double>::infinity());
         weights_.assign(detail::checked_mul(pop_, m_), 0.0);
@@ -162,6 +166,10 @@ public:
         lhs_grid_.assign(detail::checked_mul(pop_, n_), 0.0);
         lhs_perm_.assign(pop_, 0);
         cand_x_.assign(n_, 0.0);
+        cand_tile_.assign(detail::checked_mul(RankGpModel::block_width, n_), 0.0);
+        mu_tile_.assign(RankGpModel::block_width, 0.0);
+        var_tile_.assign(RankGpModel::block_width, 1.0);
+        tch_tile_.assign(RankGpModel::block_width, -std::numeric_limits<double>::infinity());
         win_x_.assign(n_, 0.0);
         child_objs_.assign(m_, 0.0);
         neighbors_.assign(detail::checked_mul(pop_, T_), 0);
@@ -251,10 +259,11 @@ public:
                         any_gp_stale() ||
                         (cfg_.refit_on_improvement && improved_since_fit_);
                     if (need_refit) {
+                        const bool refresh_ard = cfg_.refit_on_improvement && improved_since_fit_;
                         for (std::size_t j = 0; j < m_; ++j) {
-                            if (gps_[j].fresh()) continue;
+                            if (gps_[j].fresh() && !refresh_ard) continue;
                             ++gp_fit_attempts;
-                            const FitStatus fst = gps_[j].fit_status(&budget);
+                            const FitStatus fst = gps_[j].fit_status(&budget, refresh_ard);
                             if (fst == FitStatus::success) {
                                 ++gp_fits;
                             } else if (fst == FitStatus::cancelled) {
@@ -281,9 +290,7 @@ public:
                 const bool use_surr = !bypass_surr && all_gps_ready() && cfg_.pre_candidates > 1;
                 const std::size_t n_trials = (fallback_next_step_ ? 1 : cfg_.pre_candidates);
                 const std::size_t rand_pick = (!use_surr && n_trials > 1) ? rng_.index(n_trials) : 0;
-                const std::size_t screen_mask = (gps_[0].fitted_size() >= 256 || m_ >= 8)
-                    ? 0 : ((gps_[0].fitted_size() >= 96 || m_ >= 4) ? 3 : 15);
-                const std::size_t trial_mask = use_surr ? screen_mask : ((n_ >= 64) ? 7 : 31);
+                const std::size_t trial_mask = (n_ >= 64) ? 7 : 31;
                 if (use_surr) {
                     // Anchor screening at the true historical ideal_[j] mapped into each GP's standardized space (A07)
                     for (std::size_t j = 0; j < m_; ++j) {
@@ -295,11 +302,7 @@ public:
                 bool have_win = false;
                 bool aborted_screen = false;
 
-                for (std::size_t tc = 0; tc < n_trials; ++tc) {
-                    if (n_trials > 1 && (tc & trial_mask) == trial_mask && budget.deadline_expired()) {
-                        aborted_screen = true;
-                        break;
-                    }
+                auto gen_mo_trial = [&](std::size_t tc, double* dst) {
                     const bool use_nb = (rng_.unit() < cfg_.neighbor_mating_prob);
                     const std::size_t mate_pool = use_nb ? T_ : pop_;
                     const std::size_t r1 = rng_.index(mate_pool);
@@ -313,7 +316,6 @@ public:
                     const std::size_t j_rand = rng_.index(n_);
                     const bool use_de = (n_trials == 1) ? ((evaluations & 1u) == 0u) : ((tc & 1u) == 0u);
                     if (use_de) {
-                        // Overflow-safe DE + Gaussian mutation in normalized [0, 1] box coordinates
                         const double F = cfg_.de_f * (0.7 + 0.6 * rng_.unit());
                         for (std::size_t d = 0; d < n_; ++d) {
                             const double lo = problem_.lower(d), hi = problem_.upper(d);
@@ -328,10 +330,9 @@ public:
                             if (rng_.unit() < cfg_.mut_prob) {
                                 u_val += rng_.normal() * cfg_.mut_sigma;
                             }
-                            cand_x_[d] = real::safe_lerp(lo, hi, real::clamp_box(u_val, 0.0, 1.0));
+                            dst[d] = real::safe_lerp(lo, hi, real::clamp_box(u_val, 0.0, 1.0));
                         }
                     } else {
-                        // Overflow-safe per-dimension SBX + polynomial mutation in normalized [0, 1] box coordinates
                         const double p_mut = std::max(cfg_.mut_prob, 1.0 / double(n_));
                         for (std::size_t d = 0; d < n_; ++d) {
                             const double lo = problem_.lower(d), hi = problem_.upper(d);
@@ -355,34 +356,57 @@ public:
                                     : (1.0 - std::pow(2.0 * (1.0 - u), 1.0 / 21.0));
                                 u_val += dq;
                             }
-                            cand_x_[d] = real::safe_lerp(lo, hi, real::clamp_box(u_val, 0.0, 1.0));
+                            dst[d] = real::safe_lerp(lo, hi, real::clamp_box(u_val, 0.0, 1.0));
                         }
                     }
+                };
 
-                    if (!use_surr) {
+                if (!use_surr) {
+                    for (std::size_t tc = 0; tc < n_trials; ++tc) {
+                        if (n_trials > 1 && (tc & trial_mask) == trial_mask && budget.deadline_expired()) {
+                            aborted_screen = true;
+                            break;
+                        }
+                        gen_mo_trial(tc, cand_x_.data());
                         if (tc == rand_pick) {
                             copy(View<const double>{cand_x_.data(), n_}, View<double>{win_x_.data(), n_});
                             have_win = true;
                         }
-                    } else {
-                        // Standardized LCB Tchebycheff scalarization anchored at true historical ideal (A07)
-                        double tch = -std::numeric_limits<double>::infinity();
+                    }
+                } else {
+                    const std::size_t tile_cap = (gps_[0].fitted_size() >= 512 || m_ >= 8) ? 8 : RankGpModel::block_width;
+                    for (std::size_t tc0 = 0; tc0 < n_trials; tc0 += tile_cap) {
+                        if (tc0 > 0 && budget.deadline_expired()) {
+                            aborted_screen = true;
+                            break;
+                        }
+                        const std::size_t b_cnt = std::min(tile_cap, n_trials - tc0);
+                        for (std::size_t b = 0; b < b_cnt; ++b) {
+                            gen_mo_trial(tc0 + b, cand_tile_.data() + b * n_);
+                            tch_tile_[b] = -std::numeric_limits<double>::infinity();
+                        }
                         for (std::size_t j = 0; j < m_; ++j) {
                             if (m_ >= 4 && (j & 3) == 3 && budget.deadline_expired()) {
                                 aborted_screen = true;
                                 break;
                             }
                             const double wj = (wi[j] < 1e-6) ? 1e-6 : wi[j];
-                            const double lcb_j = gps_[j].lcb({cand_x_.data(), n_}, cfg_.lcb_kappa);
-                            ++surrogate_queries;
-                            const double val = wj * (lcb_j - ideal_warped_[j]);
-                            if (val > tch) tch = val;
+                            gps_[j].predict_block({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                  {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
+                            surrogate_queries += b_cnt;
+                            for (std::size_t b = 0; b < b_cnt; ++b) {
+                                const double lcb_j = RankGpModel::lcb_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), cfg_.lcb_kappa);
+                                const double val = wj * (lcb_j - ideal_warped_[j]);
+                                if (val > tch_tile_[b]) tch_tile_[b] = val;
+                            }
                         }
                         if (aborted_screen) break;
-                        if (!have_win || (std::isfinite(tch) && tch < best_tch)) {
-                            best_tch = tch;
-                            have_win = true;
-                            copy(View<const double>{cand_x_.data(), n_}, View<double>{win_x_.data(), n_});
+                        for (std::size_t b = 0; b < b_cnt; ++b) {
+                            if (!have_win || (std::isfinite(tch_tile_[b]) && tch_tile_[b] < best_tch)) {
+                                best_tch = tch_tile_[b];
+                                have_win = true;
+                                copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_x_.data(), n_});
+                            }
                         }
                     }
                 }
@@ -439,6 +463,16 @@ public:
     std::size_t population_size() const noexcept { return init_done_; }
     std::size_t num_objectives() const noexcept { return m_; }
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
+    std::uint64_t gp_full_fits() const noexcept {
+        std::uint64_t tot = 0;
+        for (auto const& gp : gps_) tot += gp.full_fits();
+        return tot;
+    }
+    std::uint64_t gp_incremental_fits() const noexcept {
+        std::uint64_t tot = 0;
+        for (auto const& gp : gps_) tot += gp.incremental_fits();
+        return tot;
+    }
     View<const double> individual(std::size_t i) const {
         if (i >= init_done_) throw std::out_of_range("SurrogateMoeaD::individual index out of range");
         return {pop_x_.data() + i * n_, n_};

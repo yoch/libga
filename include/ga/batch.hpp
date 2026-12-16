@@ -15,6 +15,12 @@
 
 namespace ga::surrogate {
 
+enum class BatchDiversityMode : std::uint8_t {
+    posterior_schur = 0, // Exact conditioned posterior Schur-complement variance update (Kriging Believer)
+    prior_kernel = 1,    // V7 legacy approximate prior-kernel local penalization sqrt(max(0, 1 - k(x, x_r)^2))
+    none = 2             // No inter-slot diversity penalization (ablation; distinct coordinates still enforced)
+};
+
 struct BatchBayesOptConfig {
     std::size_t batch_size = 4;             // Number of parallel candidates proposed per batch (q >= 1)
     std::size_t init_samples = 0;           // 0 => auto clamp(2 * dim + 2, 8, 40)
@@ -25,11 +31,13 @@ struct BatchBayesOptConfig {
     double max_trust_radius = 0.80;
     std::size_t refit_interval = 1;         // Refit GP whenever >= refit_interval new samples arrived since last fit
     bool refit_on_improvement = true;
-    bool diversity_penalization = true;     // Approximate kernel-correlation variance deflation between batch slots
+    bool diversity_penalization = true;     // false overrides diversity_mode to BatchDiversityMode::none (V7 backward compatibility)
     bool exclude_history_duplicates = false;// Best-effort active-archive duplicate avoidance (subject to max_archive eviction; not applied in LHS; falls back if pool exhausted)
+    BatchDiversityMode diversity_mode = BatchDiversityMode::posterior_schur;
+    std::size_t ard_refit_interval = 16;    // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
 };
 
-// Parallel q-Batch Trust-Region Bayesian Optimizer (TuRBO-q) with Approximate Kernel-Correlation Local Penalization:
+// Parallel q-Batch Trust-Region Bayesian Optimizer (TuRBO-q) with Exact Conditioned Posterior Schur-Complement Batch Acquisition:
 // - Exposes two strictly isolated execution protocols:
 //     1) Built-in internal execution: run(budget) and run_parallel(budget, num_threads).
 //     2) Strict ordered synchronous External Ask/Tell protocol:
@@ -42,11 +50,13 @@ struct BatchBayesOptConfig {
 //        * Partial cancel_ask() or partial tell_batch(k < ext_k) preserves the accepted prefix, rolls back the LHS
 //          cursor to the exact raw index of the first unreceived distinct LHS slot (leaving raw duplicates skipped
 //          between already-accepted slots consumed), and closes the partial batch cleanly.
-// - Diversity penalization (A05, R2-B05): slot 0 selects the top acquisition candidate (EI or shifted LCB); subsequent
-//   slots j = 1..q-1 exclude exact coordinate duplicates (O(q^2 * C * d) worst-case pairwise checks across batch slots)
-//   and deflate each candidate's acquisition by prod_{r < j} sqrt(max(0, 1 - k(x_c, x_r)^2)) using the fitted ARD
-//   Matérn-5/2 prior kernel (an O(q * C * d) approximate local penalization, NOT the exact conditioned posterior
-//   Schur complement over archive D).
+// - Diversity selection modes (V8.0a):
+//     * posterior_schur (default): caches v_D(x_c) = L_D^{-1} k(x_c, X_D) once during slot 0 and incrementally
+//       updates the exact conditioned posterior variance v_{D U S}(x_c) = max(0, v_D(x_c) - ||w_B(x_c)||^2) via a
+//       q x q block Cholesky factor L_B of (Sigma_D(S, S) + sigma_n^2 I), directly recomputing exact Kriging-Believer
+//       EI (with -LCB tie-break when EI collapses to 0) or -LCB in O(q * C * (M + d + q)) with zero allocations.
+//     * prior_kernel (V7 legacy): approximate local penalization prod_{r < j} sqrt(max(0, 1 - k(x_c, x_r)^2)).
+//     * none: ablation without inter-slot penalization (exact pairwise coordinate distinctness still enforced).
 // - Preserves pending internal batches across split Budget(work) calls and across exceptions/nonfinite failures:
 //   * Fixed-work runs produce BIT-FOR-BIT IDENTICAL ordered commit trajectories across any chunking and num_threads >= 1.
 //   * Timed run_parallel() enforces a cooperative wave-level deadline contract (R2-A04): at most one parallel wave of
@@ -64,7 +74,10 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     Random rng_;
     std::size_t n_, q_, init_n_, init_asked_ = 0;
     RankGpModel gp_;
+    RankGpModel::QueryScratch q_scratch_;
+    RankGpModel::BlockScratch block_q_;
     std::vector<double> cand_pool_, cand_acq_, cand_pen_, best_;
+    std::vector<double> cand_mu_, cand_var_, cand_v_, cand_wb_, batch_L_, tile_mu_, tile_var_;
     std::vector<double> batch_x_, batch_scores_;
     std::vector<std::uint8_t> cand_picked_, batch_valid_, lhs_is_dup_;
     std::vector<std::size_t> lhs_perm_, wave_slots_;
@@ -96,6 +109,10 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     static double orient(double sc) noexcept {
         if constexpr (Direction == Objective::minimize) return sc;
         else return -sc;
+    }
+
+    BatchDiversityMode effective_diversity_mode() const noexcept {
+        return cfg_.diversity_penalization ? cfg_.diversity_mode : BatchDiversityMode::none;
     }
 
     bool coord_equal(const double* a, const double* b) const noexcept {
@@ -265,15 +282,14 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         const std::size_t n_cand = bypass_surr ? k_req : cfg_.candidates_per_step;
         const bool use_ei = ((batches_completed & 3) != 3);
         const double kappa = 0.5 + 1.5 * rng_.unit();
-        const std::size_t screen_mask = (gp_.fitted_size() >= 256) ? 0 : ((gp_.fitted_size() >= 96) ? 3 : 15);
+        const BatchDiversityMode div_mode = effective_diversity_mode();
+        const bool use_schur = !bypass_surr && gp_.ready() && (div_mode == BatchDiversityMode::posterior_schur);
+        const std::size_t gp_cap = gp_.capacity();
+        const std::size_t m_fit = gp_.fitted_size();
+        const std::size_t tile_cap = (m_fit >= 512) ? 8 : RankGpModel::block_width;
+        const double y_min_w = gp_.y_min_warped();
 
-        double min_raw_acq = std::numeric_limits<double>::infinity();
-        for (std::size_t c = 0; c < n_cand; ++c) {
-            if (!bypass_surr && budget && (c & screen_mask) == screen_mask && budget->deadline_expired()) {
-                fallback_next_step_ = true;
-                ++abandoned_steps;
-                return 0;
-            }
+        auto gen_pool_cand = [&](std::size_t c) {
             double* xc = cand_pool_.data() + c * n_;
             const bool fine_tr = has_best_ && (c < n_cand / 4);
             const bool local_tr = has_best_ && (c < (n_cand * 3) / 4);
@@ -300,23 +316,99 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                     xc[d] = real::safe_lerp(lo, hi, rng_.unit());
                 }
             }
-
             cand_picked_[c] = 0;
             cand_pen_[c] = 1.0;
             if (cfg_.exclude_history_duplicates && gp_.contains_point({xc, n_})) {
                 cand_picked_[c] = 1;
                 cand_acq_[c] = -1e30;
-                continue;
             }
-            if (bypass_surr || !gp_.ready()) {
-                cand_acq_[c] = 1.0;
-                min_raw_acq = 0.0;
-            } else {
-                const double acq = use_ei ? gp_.expected_improvement({xc, n_})
-                                          : -gp_.lcb({xc, n_}, kappa);
-                ++surrogate_queries;
-                cand_acq_[c] = std::isfinite(acq) ? acq : -1e30;
-                if (cand_acq_[c] < min_raw_acq) min_raw_acq = cand_acq_[c];
+        };
+
+        double min_raw_acq = std::numeric_limits<double>::infinity();
+        if (bypass_surr || !gp_.ready()) {
+            for (std::size_t c = 0; c < n_cand; ++c) {
+                gen_pool_cand(c);
+                if (!cand_picked_[c]) {
+                    cand_acq_[c] = 1.0;
+                    min_raw_acq = 0.0;
+                }
+            }
+        } else {
+            for (std::size_t c0 = 0; c0 < n_cand; c0 += tile_cap) {
+                if (c0 > 0 && budget && budget->deadline_expired()) {
+                    fallback_next_step_ = true;
+                    ++abandoned_steps;
+                    return 0;
+                }
+                const std::size_t b_cnt = std::min(tile_cap, n_cand - c0);
+                std::size_t active_cnt = 0;
+                for (std::size_t b = 0; b < b_cnt; ++b) {
+                    gen_pool_cand(c0 + b);
+                    if (!cand_picked_[c0 + b]) ++active_cnt;
+                }
+                if (active_cnt == 0) continue;
+                if (active_cnt == b_cnt) {
+                    // Zero-copy contiguous 16-wide SIMD-packed TRSM across the entire tile
+                    if (use_schur && k_req > 1) {
+                        gp_.predict_block_with_v(
+                            {cand_pool_.data() + c0 * n_, b_cnt * n_}, b_cnt,
+                            {cand_mu_.data() + c0, b_cnt}, {cand_var_.data() + c0, b_cnt},
+                            {cand_v_.data() + c0 * gp_cap, b_cnt * gp_cap}, gp_cap, block_q_);
+                        surrogate_queries += b_cnt;
+                        for (std::size_t b = 0; b < b_cnt; ++b) {
+                            const std::size_t c = c0 + b;
+                            if (!std::isfinite(cand_mu_[c])) cand_mu_[c] = 1e30;
+                            if (!std::isfinite(cand_var_[c]) || cand_var_[c] < 0.0) cand_var_[c] = 0.0;
+                        }
+                    } else {
+                        gp_.predict_block(
+                            {cand_pool_.data() + c0 * n_, b_cnt * n_}, b_cnt,
+                            {tile_mu_.data(), b_cnt}, {tile_var_.data(), b_cnt}, block_q_);
+                        surrogate_queries += b_cnt;
+                        for (std::size_t b = 0; b < b_cnt; ++b) {
+                            const std::size_t c = c0 + b;
+                            const double mu = std::isfinite(tile_mu_[b]) ? tile_mu_[b] : 1e30;
+                            const double var = (std::isfinite(tile_var_[b]) && tile_var_[b] >= 0.0) ? tile_var_[b] : 0.0;
+                            if (use_schur) {
+                                cand_mu_[c] = mu;
+                                cand_var_[c] = var;
+                            } else {
+                                const double sd = std::sqrt(var);
+                                const double acq = use_ei ? RankGpModel::ei_from_moments(mu, sd, y_min_w)
+                                                          : -RankGpModel::lcb_from_moments(mu, sd, kappa);
+                                cand_acq_[c] = std::isfinite(acq) ? acq : -1e30;
+                                if (cand_acq_[c] < min_raw_acq) min_raw_acq = cand_acq_[c];
+                            }
+                        }
+                    }
+                } else {
+                    // Sparse tile when history-duplicate filtering removed part of the tile
+                    for (std::size_t b = 0; b < b_cnt; ++b) {
+                        const std::size_t c = c0 + b;
+                        if (cand_picked_[c]) continue;
+                        const double* xc = cand_pool_.data() + c * n_;
+                        if (use_schur) {
+                            double mu = 0.0, var = 1.0;
+                            if (k_req > 1) {
+                                gp_.predict_with_v({xc, n_}, mu, var,
+                                                   View<double>{cand_v_.data() + c * gp_cap, gp_cap}, q_scratch_);
+                            } else {
+                                double sd = 1.0;
+                                gp_.predict({xc, n_}, mu, sd, q_scratch_);
+                                var = sd * sd;
+                            }
+                            ++surrogate_queries;
+                            cand_mu_[c] = std::isfinite(mu) ? mu : 1e30;
+                            cand_var_[c] = (std::isfinite(var) && var >= 0.0) ? var : 0.0;
+                        } else {
+                            const double acq = use_ei ? gp_.expected_improvement({xc, n_}, q_scratch_)
+                                                      : -gp_.lcb({xc, n_}, q_scratch_, kappa);
+                            ++surrogate_queries;
+                            cand_acq_[c] = std::isfinite(acq) ? acq : -1e30;
+                            if (cand_acq_[c] < min_raw_acq) min_raw_acq = cand_acq_[c];
+                        }
+                    }
+                }
             }
         }
 
@@ -342,49 +434,145 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             return selected;
         }
 
-        // Shift acquisition strictly positive so multiplicative kernel-correlation deflation preserves ordering
-        const double shift = (min_raw_acq <= 0.0) ? (-min_raw_acq + 1e-9) : 0.0;
-        for (std::size_t c = 0; c < n_cand; ++c) cand_acq_[c] = std::max(1e-12, cand_acq_[c] + shift);
-
         std::size_t selected = 0;
-        const std::size_t defl_mask = (n_ >= 16) ? 15 : 63;
-        for (std::size_t slot = 0; slot < k_req; ++slot) {
-            if (slot > 0 && budget && budget->deadline_expired()) {
-                fallback_next_step_ = true;
-                ++abandoned_steps;
-                return 0;
-            }
-            std::size_t best_c = n_cand;
-            double best_val = -std::numeric_limits<double>::infinity();
-            for (std::size_t c = 0; c < n_cand; ++c) {
-                if (cand_picked_[c]) continue;
-                const double* xc = cand_pool_.data() + c * n_;
-                bool dup = false;
-                for (std::size_t s = 0; s < selected; ++s) {
-                    if (coord_equal(xc, batch_x_out.data + s * n_)) { dup = true; break; }
+        if (use_schur) {
+            // Exact conditioned posterior Schur-complement batch selection (Kriging Believer):
+            // Slot 0 uses v_D(x_c); each subsequent slot updates v_{D U S}(x_c) = max(0, v_D(x_c) - ||w_B(x_c)||^2)
+            // via the incremental q x q Cholesky factor L_B of (Sigma_D(S, S) + sigma_n^2 I) and re-evaluates exact
+            // EI (with -LCB tie-break when EI collapses to 0) or -LCB directly from (mu_D(x_c), sqrt(v_{D U S}(x_c))).
+            const double nug = std::max(1e-9, gp_.active_nugget());
+            const std::size_t schur_mask = (m_fit >= 256 || n_ >= 16) ? 7 : 31;
+            for (std::size_t slot = 0; slot < k_req; ++slot) {
+                if (slot > 0 && budget && budget->deadline_expired()) {
+                    fallback_next_step_ = true;
+                    ++abandoned_steps;
+                    return 0;
                 }
-                if (dup) { cand_picked_[c] = 1; continue; }
-                const double v = cand_acq_[c] * cand_pen_[c];
-                if (v > best_val) { best_val = v; best_c = c; }
-            }
-            if (best_c == n_cand) break; // No more distinct unvisited candidates in pool
-            cand_picked_[best_c] = 1;
-            const double* x_win = cand_pool_.data() + best_c * n_;
-            copy(View<const double>{x_win, n_}, View<double>{batch_x_out.data + selected * n_, n_});
-            ++selected;
-
-            // Approximate kernel-correlation local penalization: sqrt(max(0, 1 - k(x_c, x_win)^2))
-            if (cfg_.diversity_penalization && selected < k_req) {
+                std::size_t best_c = n_cand;
+                bool best_pos_ei = false;
+                double best_val = -std::numeric_limits<double>::infinity();
+                double best_tie = -std::numeric_limits<double>::infinity();
                 for (std::size_t c = 0; c < n_cand; ++c) {
                     if (cand_picked_[c]) continue;
-                    if (budget && (c & defl_mask) == defl_mask && budget->deadline_expired()) {
-                        fallback_next_step_ = true;
-                        ++abandoned_steps;
-                        return 0;
+                    const double mu = cand_mu_[c];
+                    const double sd = std::sqrt(cand_var_[c]);
+                    if (use_ei) {
+                        const double ei = RankGpModel::ei_from_moments(mu, sd, y_min_w);
+                        const double nlcb = -RankGpModel::lcb_from_moments(mu, sd, kappa);
+                        const bool pos_ei = std::isfinite(ei) && (ei > 0.0);
+                        bool take = false;
+                        if (best_c == n_cand) {
+                            take = true;
+                        } else if (pos_ei) {
+                            take = !best_pos_ei || (ei > best_val) ||
+                                   (ei == best_val && std::isfinite(nlcb) && nlcb > best_tie);
+                        } else if (!best_pos_ei) {
+                            take = std::isfinite(nlcb) && nlcb > best_tie;
+                        }
+                        if (take) {
+                            best_c = c;
+                            best_pos_ei = pos_ei;
+                            best_val = pos_ei ? ei : 0.0;
+                            best_tie = std::isfinite(nlcb) ? nlcb : -std::numeric_limits<double>::infinity();
+                        }
+                    } else {
+                        const double nlcb = -RankGpModel::lcb_from_moments(mu, sd, kappa);
+                        if (best_c == n_cand || (std::isfinite(nlcb) && nlcb > best_val)) {
+                            best_c = c;
+                            best_val = std::isfinite(nlcb) ? nlcb : -std::numeric_limits<double>::infinity();
+                        }
                     }
-                    const double k_val = gp_.kernel_corr({cand_pool_.data() + c * n_, n_}, {x_win, n_});
-                    const double defl = std::sqrt(std::max(0.0, 1.0 - k_val * k_val));
-                    cand_pen_[c] *= defl;
+                }
+                if (best_c == n_cand) break; // No more distinct unvisited candidates in pool
+                cand_picked_[best_c] = 1;
+                const double* x_win = cand_pool_.data() + best_c * n_;
+                copy(View<const double>{x_win, n_}, View<double>{batch_x_out.data + selected * n_, n_});
+                const std::size_t s = selected;
+                ++selected;
+
+                if (selected < k_req) {
+                    const double* v_win = cand_v_.data() + best_c * gp_cap;
+                    const double* wb_win = cand_wb_.data() + best_c * q_;
+                    double* Ls = batch_L_.data() + s * q_;
+                    for (std::size_t r = 0; r < s; ++r) Ls[r] = wb_win[r];
+                    const double diag = std::sqrt(cand_var_[best_c] + nug);
+                    Ls[s] = diag;
+                    const double inv_diag = 1.0 / diag;
+
+                    for (std::size_t c = 0; c < n_cand; ++c) {
+                        if (cand_picked_[c]) continue;
+                        if (budget && (c & schur_mask) == schur_mask && budget->deadline_expired()) {
+                            fallback_next_step_ = true;
+                            ++abandoned_steps;
+                            return 0;
+                        }
+                        const double* xc = cand_pool_.data() + c * n_;
+                        if (coord_equal(xc, x_win)) {
+                            cand_picked_[c] = 1;
+                            continue;
+                        }
+                        const double cov_d = gp_.posterior_cov_from_v(
+                            {xc, n_}, {cand_v_.data() + c * gp_cap, m_fit},
+                            {x_win, n_}, {v_win, m_fit});
+                        double* wb_c = cand_wb_.data() + c * q_;
+                        double num = cov_d;
+                        for (std::size_t r = 0; r < s; ++r) num -= wb_c[r] * Ls[r];
+                        const double w_s = num * inv_diag;
+                        if (std::isfinite(w_s)) {
+                            wb_c[s] = w_s;
+                            cand_var_[c] = std::max(0.0, cand_var_[c] - w_s * w_s);
+                        } else {
+                            wb_c[s] = 0.0;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Legacy V7 approximate prior-kernel local penalization (or none ablation).
+            // Shift acquisition strictly positive so multiplicative deflation preserves ordering.
+            const double shift = (min_raw_acq <= 0.0) ? (-min_raw_acq + 1e-9) : 0.0;
+            for (std::size_t c = 0; c < n_cand; ++c) cand_acq_[c] = std::max(1e-12, cand_acq_[c] + shift);
+
+            const std::size_t defl_mask = (n_ >= 16) ? 15 : 63;
+            for (std::size_t slot = 0; slot < k_req; ++slot) {
+                if (slot > 0 && budget && budget->deadline_expired()) {
+                    fallback_next_step_ = true;
+                    ++abandoned_steps;
+                    return 0;
+                }
+                std::size_t best_c = n_cand;
+                double best_val = -std::numeric_limits<double>::infinity();
+                for (std::size_t c = 0; c < n_cand; ++c) {
+                    if (cand_picked_[c]) continue;
+                    const double v = cand_acq_[c] * cand_pen_[c];
+                    if (v > best_val) { best_val = v; best_c = c; }
+                }
+                if (best_c == n_cand) break; // No more distinct unvisited candidates in pool
+                cand_picked_[best_c] = 1;
+                const double* x_win = cand_pool_.data() + best_c * n_;
+                copy(View<const double>{x_win, n_}, View<double>{batch_x_out.data + selected * n_, n_});
+                ++selected;
+
+                if (selected < k_req) {
+                    const bool apply_prior_pen = (div_mode == BatchDiversityMode::prior_kernel);
+                    for (std::size_t c = 0; c < n_cand; ++c) {
+                        if (cand_picked_[c]) continue;
+                        if (budget && (c & defl_mask) == defl_mask && budget->deadline_expired()) {
+                            fallback_next_step_ = true;
+                            ++abandoned_steps;
+                            return 0;
+                        }
+                        const double* xc = cand_pool_.data() + c * n_;
+                        if (coord_equal(xc, x_win)) {
+                            cand_picked_[c] = 1;
+                            continue;
+                        }
+                        if (apply_prior_pen) {
+                            const double k_val = gp_.kernel_corr({xc, n_}, {x_win, n_});
+                            const double defl = std::sqrt(std::max(0.0, 1.0 - k_val * k_val));
+                            cand_pen_[c] *= defl;
+                        }
+                    }
                 }
             }
         }
@@ -551,10 +739,16 @@ public:
         init_n_(cfg.init_samples ? cfg.init_samples
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
         gp_(std::max<std::size_t>(1, problem.size()),
-            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0, 1e-5, true}),
+            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval}),
+        q_scratch_(gp_.make_query_scratch()),
+        block_q_(gp_.make_block_scratch()),
         tr_radius_(cfg.init_trust_radius) {
+        const bool valid_div_mode =
+            cfg.diversity_mode == BatchDiversityMode::posterior_schur ||
+            cfg.diversity_mode == BatchDiversityMode::prior_kernel ||
+            cfg.diversity_mode == BatchDiversityMode::none;
         if (!n_ || !q_ || q_ > 256 || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < q_ ||
-            cfg.candidates_per_step < 8 || cfg.refit_interval < 1 ||
+            cfg.candidates_per_step < 8 || cfg.refit_interval < 1 || cfg.ard_refit_interval < 1 || !valid_div_mode ||
             !std::isfinite(cfg.min_trust_radius) || !std::isfinite(cfg.init_trust_radius) || !std::isfinite(cfg.max_trust_radius) ||
             !(cfg.min_trust_radius > 0.0 && cfg.min_trust_radius <= cfg.init_trust_radius && cfg.init_trust_radius <= cfg.max_trust_radius))
             throw std::invalid_argument("BatchBayesOpt invalid configuration");
@@ -563,6 +757,17 @@ public:
         cand_acq_.assign(cfg_.candidates_per_step, 0.0);
         cand_pen_.assign(cfg_.candidates_per_step, 1.0);
         cand_picked_.assign(cfg_.candidates_per_step, 0);
+        tile_mu_.assign(RankGpModel::block_width, 0.0);
+        tile_var_.assign(RankGpModel::block_width, 1.0);
+        if (effective_diversity_mode() == BatchDiversityMode::posterior_schur) {
+            cand_mu_.assign(cfg_.candidates_per_step, 0.0);
+            cand_var_.assign(cfg_.candidates_per_step, 1.0);
+            if (q_ > 1) {
+                cand_v_.assign(detail::checked_mul(cfg_.candidates_per_step, gp_.capacity()), 0.0);
+                cand_wb_.assign(detail::checked_mul(cfg_.candidates_per_step, q_), 0.0);
+                batch_L_.assign(detail::checked_mul(q_, q_), 0.0);
+            }
+        }
         batch_x_.assign(detail::checked_mul(q_, n_), 0.0);
         ext_batch_x_.assign(detail::checked_mul(q_, n_), 0.0);
         ext_lhs_slot_start_.assign(q_, 0);
@@ -723,11 +928,7 @@ public:
             if (pending_done_ >= pending_k_) {
                 bool from_lhs = false;
                 const std::size_t k = ask_internal({batch_x_.data(), q_ * n_}, q_, (evaluations > 0) ? &budget : nullptr, from_lhs);
-                if (k == 0) {
-            if (ext_active_)
-                throw std::logic_error("BatchBayesOpt::tell_batch(k=0) cannot close an active external batch; call cancel_ask()");
-            return;
-        }
+                if (k == 0) return;
                 pending_k_ = k;
                 pending_done_ = 0;
                 pending_had_best_ = has_best_;
@@ -806,11 +1007,7 @@ public:
             if (pending_done_ >= pending_k_) {
                 bool from_lhs = false;
                 const std::size_t k = ask_internal({batch_x_.data(), q_ * n_}, q_, (evaluations > 0) ? &budget : nullptr, from_lhs);
-                if (k == 0) {
-            if (ext_active_)
-                throw std::logic_error("BatchBayesOpt::tell_batch(k=0) cannot close an active external batch; call cancel_ask()");
-            return;
-        }
+                if (k == 0) return;
                 pending_k_ = k;
                 pending_done_ = 0;
                 pending_had_best_ = has_best_;
@@ -871,7 +1068,10 @@ public:
 
     bool has_best() const noexcept { return has_best_; }
     std::size_t batch_size() const noexcept { return q_; }
+    BatchDiversityMode diversity_mode() const noexcept { return effective_diversity_mode(); }
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
+    std::uint64_t gp_full_fits() const noexcept { return gp_.full_fits(); }
+    std::uint64_t gp_incremental_fits() const noexcept { return gp_.incremental_fits(); }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
 };

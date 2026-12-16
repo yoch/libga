@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified mutation test suite verifying benchmarks/v6/report.py (live), benchmarks/v4/report.py (--frozen),
-benchmarks/v6_1/report.py (live), benchmarks/v6_2/report.py (live), and benchmarks/v7/report.py (live)
-catch tampering/staleness even under `python3 -O`."""
+benchmarks/v6_1/report.py (live), benchmarks/v6_2/report.py (live), benchmarks/v7/report.py (live),
+and benchmarks/v8_0a/report.py (live) catch tampering/staleness even under `python3 -O`."""
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -10,7 +10,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 def make_sandbox(td: Path) -> Path:
     sb = td / 'repo'
-    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v7', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v6_2', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
+    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v8_0a', 'benchmarks/v7', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v6_2', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
     (sb / 'tests').mkdir(parents=True, exist_ok=True)
     for tfile in ('validate.py', 'test.cpp', 'audit_test.cpp', 'multitu_a.cpp', 'multitu_b.cpp'):
@@ -39,6 +39,13 @@ def run_v7_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+def run_v8_0a_check(sb: Path, optimize: bool = True, check_md: bool = False) -> subprocess.CompletedProcess:
+    cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v8_0a/report.py'), '--repo', str(sb), '--check']
+    if check_md:
+        cmd.append('--check-md')
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
 def run_v4_frozen_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess:
     cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v4/report.py'), '--repo', str(sb), '--frozen', '--check']
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -61,6 +68,9 @@ def main() -> None:
             r7 = run_v7_check(sb, optimize=opt)
             if r7.returncode != 0:
                 raise SystemExit(f'Clean V7 baseline failed (optimize={opt}):\n{r7.stderr}')
+            r8a = run_v8_0a_check(sb, optimize=opt, check_md=True)
+            if r8a.returncode != 0:
+                raise SystemExit(f'Clean V8.0a baseline failed (optimize={opt}):\n{r8a.stderr}')
             r4 = run_v4_frozen_check(sb, optimize=opt)
             if r4.returncode != 0:
                 raise SystemExit(f'Clean V4 frozen baseline failed (optimize={opt}):\n{r4.stderr}')
@@ -1212,7 +1222,161 @@ def main() -> None:
             raise SystemExit(f'Authentic V7 zero-admissible samo_timed row was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v7_authentic_samo_timed_zero_admissible: PASS (R2-A03)')
 
-    print('All 112 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 33 V7 live) killed + 5 positive acceptance tests passed under python3 -O.')
+    # === PART 6: 16 V8.0a LIVE MUTATIONS + 1 POSITIVE ACCEPTANCE TEST ===
+    # 1. Tampered V8.0a header on disk
+    def mut_v8a_hdr(sb: Path):
+        p = sb / 'include/ga/surrogate.hpp'
+        p.write_text(p.read_text() + '\n// v8.0a tampered\n')
+    expect_rejected(run_v8_0a_check, 'v8a_header_tamper', mut_v8a_hdr)
+
+    # 2. Tampered V8.0a qual.cpp on disk
+    def mut_v8a_qual(sb: Path):
+        p = sb / 'benchmarks/v8_0a/qual.cpp'
+        p.write_text(p.read_text() + '\n// qual tampered\n')
+    expect_rejected(run_v8_0a_check, 'v8a_qual_source_tamper', mut_v8a_qual)
+
+    # 3. Altered baseline_git_sha (not pinned v7.0.0 e8c2788)
+    def mut_v8a_base_sha(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['baseline_git_sha'] = '0' * 40
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wrong_baseline_git_sha', mut_v8a_base_sha)
+
+    # 4. Identical base_qual and opt_qual binary SHA-256 (baseline swap)
+    def mut_v8a_bin_swap(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['binaries_sha256']['base_qual'] = d['provenance']['binaries_sha256']['opt_qual']
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_binary_role_swap', mut_v8a_bin_swap)
+
+    # 5. Tampered baseline_headers_digest
+    def mut_v8a_base_hdrs(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['baseline_headers_digest'] = 'a' * 64
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wrong_baseline_headers_digest', mut_v8a_base_hdrs)
+
+    # 6. Non-zero loop allocations in GP microbenchmark
+    def mut_v8a_micro_alloc(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['gp_micro_ab'][0]['opt_loop_allocations'] = 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_micro_nonzero_allocs', mut_v8a_micro_alloc)
+
+    # 7. Forged GP microbenchmark speedup inconsistent with raw reps
+    def mut_v8a_micro_spd(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['gp_micro_ab'][-1]['total_speedup_median'] += 2.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_micro_forged_speedup', mut_v8a_micro_spd)
+
+    # 8. Missing incremental fits in GP microbenchmark
+    def mut_v8a_micro_inc(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['gp_micro_ab'][0]['opt_incremental_fits'] = 0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_micro_zero_incremental_fits', mut_v8a_micro_inc)
+
+    # 9. Engine A/B non-zero hot-loop allocations
+    def mut_v8a_eng_alloc(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['engines_ab'][0]['runs'][0]['opt']['loop_allocations'] = 2
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_nonzero_allocs', mut_v8a_eng_alloc)
+
+    # 10. Engine A/B zero incremental fits on V8.0a side
+    def mut_v8a_eng_inc(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        for x in d['engines_ab'][0]['runs']:
+            x['opt']['gp_incremental_fits'] = 0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_zero_incremental_fits', mut_v8a_eng_inc)
+
+    # 11. Engine A/B forged speedup_median inconsistent with medians
+    def mut_v8a_eng_spd(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['engines_ab'][0]['speedup_median'] += 1.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_forged_speedup', mut_v8a_eng_spd)
+
+    # 12. Batch diversity W/T/L mismatch vs raw per-seed scores
+    def mut_v8a_div_wtl(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        w, t, l = d['batch_diversity_ab'][0]['schur_vs_prior_kernel_wtl']
+        d['batch_diversity_ab'][0]['schur_vs_prior_kernel_wtl'] = [w + 1, t, max(0, l - 1)]
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_batch_div_forged_wtl', mut_v8a_div_wtl)
+
+    # 13. Batch diversity zero intra-batch distance (degenerate duplicate batch)
+    def mut_v8a_div_dist(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['batch_diversity_ab'][0]['modes']['posterior_schur']['runs'][0]['mean_min_norm_dist'] = 0.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_batch_div_zero_min_dist', mut_v8a_div_dist)
+
+    # 14. Batch diversity altered median_score inconsistent with raw runs
+    def mut_v8a_div_med(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['batch_diversity_ab'][0]['modes']['posterior_schur']['median_score'] -= 0.5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_batch_div_altered_median', mut_v8a_div_med)
+
+    # 15. Constrained plateau dishonest feasible_count
+    def mut_v8a_plat_cnt(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['constrained_plateau_ab'][0]['opt_feasible_count'] = 9
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_plateau_dishonest_feasible_count', mut_v8a_plat_cnt)
+
+    # 16. Constrained plateau non-null first_feasible_eval on infeasible run
+    def mut_v8a_plat_ffe(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        row = d['constrained_plateau_ab'][0]
+        row['runs'][0]['base']['feasible'] = False
+        row['runs'][0]['base']['first_feasible_eval'] = 12
+        row['base_feasible_count'] -= 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_plateau_infeasible_with_first_eval', mut_v8a_plat_ffe)
+
+    # 17. Tampered docs/REPORT-V8-0a.md caught by --check-md
+    def mut_v8a_md(sb: Path):
+        p = sb / 'docs/REPORT-V8-0a.md'
+        p.write_text(p.read_text() + '\n<!-- tampered -->\n')
+    expect_rejected(lambda sb, optimize=True: run_v8_0a_check(sb, optimize=optimize, check_md=True),
+                    'v8a_report_md_out_of_sync', mut_v8a_md)
+
+    # Positive integrity check 6 (V8.0a): authentic unfavorable 0/10 feasible plateau row MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        row = d['constrained_plateau_ab'][1]
+        for x in row['runs']:
+            x['opt']['feasible'] = False
+            x['opt']['first_feasible_eval'] = None
+        row['opt_feasible_count'] = 0
+        row['opt_median_first_feasible_eval'] = None
+        p.write_text(json.dumps(d))
+        r_ok = run_v8_0a_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic unfavorable V8.0a 0/10 plateau row was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v8a_authentic_zero_feasible_plateau_row: PASS (integrity != forced wins)')
+
+    print('All 129 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 33 V7 live + 17 V8.0a live) killed + 6 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':
