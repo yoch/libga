@@ -22,7 +22,7 @@ struct GcpConfig {
 // - Self-loops (u == v) are rejected explicitly (uncolorable); duplicate/reversed undirected edges are deduplicated.
 // - Galinier & Hao (1999) Hybrid Evolutionary Algorithm (HEA):
 //   * Greedy Partition Crossover (GPX) alternating maximum-cardinality color classes from Parent A and B
-//   * Incremental TabuCol with O(1) per-pair delta lookup (`adj_col[v * K + c]`), O(N*K) move scan, O(deg(v)) move update
+//   * Incremental TabuCol with O(1) per-pair delta lookup (`adj_col[v * K + c]`), dense conflicting-vertex list O(|C|*K) move scan, O(deg(v)) move update
 //   * O(n + k) color-partition canonicalization, canonical-invariant hash() and same() breaking K! symmetry
 // Zero heap allocations inside run(); const-safe with Workspace for concurrent multi-thread sharing.
 class Gcp {
@@ -33,8 +33,11 @@ class Gcp {
 
 public:
     struct Workspace {
-        std::vector<int> adj_col;   // [n * k] neighbors of v having color c
-        std::vector<int> tabu;      // [n * k] iteration until color c is tabu for vertex v
+        std::vector<int> adj_col;    // [n * k] neighbors of v having color c
+        std::vector<int> tabu;       // [n * k] iteration until color c is tabu for vertex v
+        std::vector<int> conf_verts; // dense list of currently conflicting vertices (adj_col[v*k + x[v]] > 0)
+        std::vector<int> conf_pos;   // inverse index into conf_verts, or -1 if non-conflicting
+        int conf_cnt = 0;
         std::vector<int> best_x;
         std::vector<int> sz_a, sz_b, used_a, used_b, relabel, relabel_b;
         std::vector<std::uint32_t> assigned;
@@ -44,6 +47,8 @@ public:
         Workspace(int n, int k) :
             adj_col(std::size_t(n) * k, 0),
             tabu(std::size_t(n) * k, 0),
+            conf_verts(n, 0),
+            conf_pos(n, -1),
             best_x(n, 0),
             sz_a(k, 0), sz_b(k, 0), used_a(k, 0), used_b(k, 0),
             relabel(k, -1), relabel_b(k, -1), assigned(n, 0) {}
@@ -275,6 +280,23 @@ public:
         }
         std::fill(ws.adj_col.begin(), ws.adj_col.end(), 0);
         std::fill(ws.tabu.begin(), ws.tabu.end(), 0);
+        std::fill(ws.conf_pos.begin(), ws.conf_pos.end(), -1);
+        ws.conf_cnt = 0;
+        auto add_conf = [&](int v) noexcept {
+            if (ws.conf_pos[v] < 0) {
+                ws.conf_pos[v] = ws.conf_cnt;
+                ws.conf_verts[ws.conf_cnt++] = v;
+            }
+        };
+        auto rem_conf = [&](int v) noexcept {
+            const int pos = ws.conf_pos[v];
+            if (pos >= 0) {
+                const int last_v = ws.conf_verts[--ws.conf_cnt];
+                ws.conf_verts[pos] = last_v;
+                ws.conf_pos[last_v] = pos;
+                ws.conf_pos[v] = -1;
+            }
+        };
         int cur_conf = 0;
         for (int v = 0; v < n_; ++v) {
             const int cv = x[v];
@@ -283,6 +305,7 @@ public:
                 ++ws.adj_col[std::size_t(v) * k_ + x[u]];
                 if (u > v && x[u] == cv) ++cur_conf;
             }
+            if (ws.adj_col[std::size_t(v) * k_ + cv] > 0) add_conf(v);
         }
         if (cur_conf == 0) {
             canonicalize(x, ws);
@@ -297,17 +320,17 @@ public:
             if (!budget.tick()) break;
             int best_v = -1, best_c = -1, best_delta = std::numeric_limits<int>::max(), ties = 0;
             int fb_v = -1, fb_c = -1, fb_delta = std::numeric_limits<int>::max(), fb_ties = 0;
-            int num_conf_verts = 0;
+            const int num_conf_verts = ws.conf_cnt;
 
-            for (int v = 0; v < n_; ++v) {
+            for (int ci = 0; ci < num_conf_verts; ++ci) {
+                const int v = ws.conf_verts[ci];
                 const int old_c = x[v];
                 const int* row = ws.adj_col.data() + std::size_t(v) * k_;
                 const int v_conf = row[old_c];
-                if (v_conf == 0) continue;
-                ++num_conf_verts;
                 const int* trow = ws.tabu.data() + std::size_t(v) * k_;
                 for (int c = 0; c < k_; ++c) if (c != old_c) {
                     const int delta = row[c] - v_conf;
+                    if (delta > best_delta && delta > fb_delta) continue;
                     const bool is_tabu = (trow[c] > iter);
                     if (!is_tabu || (cur_conf + delta < best_conf)) {
                         if (delta < best_delta) { best_delta = delta; best_v = v; best_c = c; ties = 1; }
@@ -327,10 +350,15 @@ public:
             const int tenure = config_.tabu_base_tenure + int(0.6 * num_conf_verts) + int(rng.index(10));
             ws.tabu[std::size_t(best_v) * k_ + old_c] = iter + tenure;
 
+            if (ws.adj_col[std::size_t(best_v) * k_ + best_c] == 0) rem_conf(best_v);
+            else add_conf(best_v);
             for (int e = adj_start_[best_v]; e < adj_start_[best_v + 1]; ++e) {
                 const int u = adj_[e];
-                --ws.adj_col[std::size_t(u) * k_ + old_c];
-                ++ws.adj_col[std::size_t(u) * k_ + best_c];
+                int* urow = ws.adj_col.data() + std::size_t(u) * k_;
+                --urow[old_c];
+                ++urow[best_c];
+                if (x[u] == old_c && urow[old_c] == 0) rem_conf(u);
+                else if (x[u] == best_c && urow[best_c] == 1) add_conf(u);
             }
             ++ws.tabu_moves;
 

@@ -103,28 +103,30 @@ public:
     };
 
 private:
-    std::size_t d_, cap_, m_ = 0;
-    std::uint64_t step_ = 0;
+    std::size_t d_, cap_, m_ = 0, m_fit_ = 0;
+    std::uint64_t step_ = 0, samples_since_fit_ = 0;
     SurrogateConfig cfg_;
     bool fitted_ = false;
     double y_min_warped_ = 0.0;
     double active_nugget_ = 1e-5;
 
     std::vector<double> lo_, hi_, span_;
-    std::vector<double> u_arch_;      // [cap_ * d_] normalized archive coordinates in [0, 1]^d
-    std::vector<double> y_oriented_;  // [cap_] oriented objective (smaller = better)
-    std::vector<std::uint64_t> age_;  // [cap_] insertion timestamp for hybrid elite+recency eviction
-    std::vector<double> y_warped_;    // [cap_] rank-normal or z-score target
-    std::vector<double> ell_;         // [d_] ARD lengthscales in [0, 1]^d
-    std::vector<double> L_;           // [cap_ * cap_] lower-triangular Cholesky factor
-    std::vector<double> alpha_;       // [cap_] L^{-T} L^{-1} y_warped_
-    std::vector<std::size_t> order_;  // [cap_] rank sorting scratch
+    std::vector<double> u_arch_;       // [cap_ * d_] normalized archive coordinates in [0, 1]^d
+    std::vector<double> u_fit_scaled_; // [cap_ * d_] immutable snapshot of fitted points pre-scaled by 1/ell_
+    std::vector<double> y_oriented_;   // [cap_] oriented objective (smaller = better)
+    std::vector<std::uint64_t> age_;   // [cap_] insertion timestamp for hybrid elite+recency eviction
+    std::vector<double> y_warped_;     // [cap_] rank-normal or z-score target
+    std::vector<double> ell_, inv_ell_;// [d_] ARD lengthscales and precomputed reciprocals
+    std::vector<double> L_;            // [cap_ * cap_] lower-triangular Cholesky factor
+    std::vector<double> inv_L_diag_;   // [cap_] precomputed 1 / L[i, i]
+    std::vector<double> alpha_;        // [cap_] L^{-T} L^{-1} y_warped_
+    std::vector<std::size_t> order_;   // [cap_] rank sorting scratch
     QueryScratch default_q_;
 
-    double matern52(const double* ua, const double* ub) const noexcept {
+    double matern52_scaled(const double* sa, const double* sb) const noexcept {
         double r2 = 0.0;
         for (std::size_t j = 0; j < d_; ++j) {
-            const double diff = (ua[j] - ub[j]) / ell_[j];
+            const double diff = sa[j] - sb[j];
             r2 += diff * diff;
         }
         const double r = std::sqrt(r2);
@@ -153,11 +155,15 @@ public:
         hi_.assign(d_, 1.0);
         span_.assign(d_, 1.0);
         u_arch_.assign(detail::checked_mul(cap_, d_), 0.0);
+        u_fit_scaled_.assign(detail::checked_mul(cap_, d_), 0.0);
         y_oriented_.assign(cap_, 0.0);
         age_.assign(cap_, 0);
         y_warped_.assign(cap_, 0.0);
-        ell_.assign(d_, std::sqrt(double(d_)) * 0.35);
+        const double init_ell = std::sqrt(double(d_)) * 0.35;
+        ell_.assign(d_, init_ell);
+        inv_ell_.assign(d_, 1.0 / init_ell);
         L_.assign(detail::checked_mul(cap_, cap_), 0.0);
+        inv_L_diag_.assign(cap_, 1.0);
         alpha_.assign(cap_, 0.0);
         order_.assign(cap_, 0);
         default_q_ = QueryScratch(d_, cap_);
@@ -171,22 +177,31 @@ public:
             throw std::invalid_argument("RankGpModel::reset problem dimension mismatch");
         detail::validate_box_bounds(problem, d_);
         m_ = 0;
+        m_fit_ = 0;
         step_ = 0;
+        samples_since_fit_ = 0;
         fitted_ = false;
         y_min_warped_ = 0.0;
         std::fill(alpha_.begin(), alpha_.end(), 0.0);
+        const double init_ell = std::sqrt(double(d_)) * 0.35;
         for (std::size_t j = 0; j < d_; ++j) {
             lo_[j] = problem.lower(j);
             hi_[j] = problem.upper(j);
             span_[j] = hi_[j] - lo_[j];
-            ell_[j] = std::sqrt(double(d_)) * 0.35;
+            ell_[j] = init_ell;
+            inv_ell_[j] = 1.0 / init_ell;
         }
     }
 
     std::size_t dim() const noexcept { return d_; }
     std::size_t size() const noexcept { return m_; }
+    std::size_t fitted_size() const noexcept { return fitted_ ? m_fit_ : 0; }
+    std::uint64_t samples_since_fit() const noexcept { return samples_since_fit_; }
     std::size_t capacity() const noexcept { return cap_; }
-    bool ready() const noexcept { return fitted_ && m_ >= 4; }
+    // True whenever a valid fitted snapshot exists (may be slightly stale if add_sample() was called after fit()).
+    bool ready() const noexcept { return fitted_ && m_fit_ >= 4; }
+    // True strictly when fitted on all currently recorded samples (zero pending samples since last fit()).
+    bool fresh() const noexcept { return fitted_ && m_fit_ >= 4 && samples_since_fit_ == 0; }
     double active_nugget() const noexcept { return active_nugget_; }
 
     // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations on valid inputs.
@@ -221,13 +236,16 @@ public:
         to_unit_checked(x, u_arch_.data() + slot * d_, "RankGpModel::add_sample dimension mismatch");
         y_oriented_[slot] = oriented_y;
         age_[slot] = ++step_;
-        fitted_ = false;
+        // Preserve any previously fitted immutable snapshot (u_fit_scaled_, L_, alpha_, m_fit_) for amortized refit;
+        // callers requiring an exact fresh model check fresh() or call fit().
+        ++samples_since_fit_;
     }
 
     // Fits rank-warped targets, ARD lengthscales, and Cholesky factorization in place. Zero allocations.
     bool fit() noexcept {
         auto fail_fit = [&]() noexcept -> bool {
             fitted_ = false;
+            m_fit_ = 0;
             y_min_warped_ = 0.0;
             std::fill(alpha_.begin(), alpha_.end(), 0.0);
             return false;
@@ -317,20 +335,31 @@ public:
             std::fill(ell_.begin(), ell_.end(), 0.35 * base_scale);
         }
 
+        for (std::size_t j = 0; j < d_; ++j) inv_ell_[j] = 1.0 / ell_[j];
+        for (std::size_t i = 0; i < m_; ++i) {
+            const double* ui = u_arch_.data() + i * d_;
+            double* si = u_fit_scaled_.data() + i * d_;
+            for (std::size_t j = 0; j < d_; ++j) si[j] = ui[j] * inv_ell_[j];
+        }
+
         double nug = std::max(1e-9, cfg_.nugget);
         bool spd_ok = false;
         for (int attempt = 0; attempt < 6 && !spd_ok; ++attempt) {
             spd_ok = true;
             for (std::size_t i = 0; i < m_; ++i) {
-                const double* ui = u_arch_.data() + i * d_;
+                const double* si = u_fit_scaled_.data() + i * d_;
+                double* Li = L_.data() + i * cap_;
                 for (std::size_t j = 0; j <= i; ++j) {
-                    double sum = (i == j) ? (1.0 + nug) : matern52(ui, u_arch_.data() + j * d_);
-                    for (std::size_t k = 0; k < j; ++k) sum -= L_[i * cap_ + k] * L_[j * cap_ + k];
+                    const double* Lj = L_.data() + j * cap_;
+                    double sum = (i == j) ? (1.0 + nug) : matern52_scaled(si, u_fit_scaled_.data() + j * d_);
+                    for (std::size_t k = 0; k < j; ++k) sum -= Li[k] * Lj[k];
                     if (i == j) {
                         if (sum <= 1e-13 || !std::isfinite(sum)) { spd_ok = false; break; }
-                        L_[i * cap_ + i] = std::sqrt(sum);
+                        const double diag = std::sqrt(sum);
+                        Li[i] = diag;
+                        inv_L_diag_[i] = 1.0 / diag;
                     } else {
-                        L_[i * cap_ + j] = sum / L_[j * cap_ + j];
+                        Li[j] = sum * inv_L_diag_[j];
                     }
                 }
                 if (!spd_ok) break;
@@ -340,20 +369,24 @@ public:
         if (!spd_ok) return fail_fit();
         active_nugget_ = nug;
 
+        double* vq = default_q_.v_q.data();
         for (std::size_t i = 0; i < m_; ++i) {
+            const double* Li = L_.data() + i * cap_;
             double s = y_warped_[i];
-            for (std::size_t k = 0; k < i; ++k) s -= L_[i * cap_ + k] * default_q_.v_q[k];
-            const double vi = s / L_[i * cap_ + i];
+            for (std::size_t k = 0; k < i; ++k) s -= Li[k] * vq[k];
+            const double vi = s * inv_L_diag_[i];
             if (!std::isfinite(vi)) return fail_fit();
-            default_q_.v_q[i] = vi;
+            vq[i] = vi;
         }
         for (std::size_t ii = m_; ii-- > 0;) {
-            double s = default_q_.v_q[ii];
+            double s = vq[ii];
             for (std::size_t k = ii + 1; k < m_; ++k) s -= L_[k * cap_ + ii] * alpha_[k];
-            const double ai = s / L_[ii * cap_ + ii];
+            const double ai = s * inv_L_diag_[ii];
             if (!std::isfinite(ai)) return fail_fit();
             alpha_[ii] = ai;
         }
+        m_fit_ = m_;
+        samples_since_fit_ = 0;
         fitted_ = true;
         return true;
     }
@@ -365,18 +398,25 @@ public:
             throw std::invalid_argument("RankGpModel::predict incompatible QueryScratch");
         to_unit_checked(x, q.u_q.data(), "RankGpModel::predict input dimension mismatch");
         if (!ready()) { mean_out = 0.0; std_out = 1.0; return; }
+        double* uq = q.u_q.data();
+        for (std::size_t j = 0; j < d_; ++j) uq[j] *= inv_ell_[j];
+        double* kq = q.k_q.data();
+        double* vq = q.v_q.data();
+        const double* alpha = alpha_.data();
+        const double* inv_d = inv_L_diag_.data();
         double mu = 0.0;
-        for (std::size_t i = 0; i < m_; ++i) {
-            const double ki = matern52(q.u_q.data(), u_arch_.data() + i * d_);
-            q.k_q[i] = ki;
-            mu += ki * alpha_[i];
+        for (std::size_t i = 0; i < m_fit_; ++i) {
+            const double ki = matern52_scaled(uq, u_fit_scaled_.data() + i * d_);
+            kq[i] = ki;
+            mu += ki * alpha[i];
         }
         double v_norm2 = 0.0;
-        for (std::size_t i = 0; i < m_; ++i) {
-            double s = q.k_q[i];
-            for (std::size_t k = 0; k < i; ++k) s -= L_[i * cap_ + k] * q.v_q[k];
-            const double vi = s / L_[i * cap_ + i];
-            q.v_q[i] = vi;
+        for (std::size_t i = 0; i < m_fit_; ++i) {
+            const double* Li = L_.data() + i * cap_;
+            double s = kq[i];
+            for (std::size_t k = 0; k < i; ++k) s -= Li[k] * vq[k];
+            const double vi = s * inv_d[i];
+            vq[i] = vi;
             v_norm2 += vi * vi;
         }
         mean_out = mu;
@@ -416,6 +456,8 @@ struct BayesOptConfig {
     double init_trust_radius = 0.35;    // Fraction of box span [lo, hi]
     double min_trust_radius = 0.015;
     double max_trust_radius = 0.80;
+    std::size_t refit_interval = 1;     // Refit GP every K new samples (1 = exact every step)
+    bool refit_on_improvement = true;   // When refit_interval > 1, also refit immediately after a new incumbent
 };
 
 // Lightweight Trust-Region Bayesian Optimizer (TuRBO / DYCORS + Rank-Warped Matérn-5/2 GP).
@@ -434,6 +476,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     std::size_t succ_streak_ = 0, fail_streak_ = 0;
     bool lhs_built_ = false;
     bool has_best_ = false;
+    bool improved_since_fit_ = false;
 
     bool better(double a, double b) const noexcept {
         if constexpr (Direction == Objective::minimize) return a < b;
@@ -447,6 +490,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
 public:
     std::uint64_t evaluations = 0;
     std::uint64_t surrogate_queries = 0;
+    std::uint64_t gp_fits = 0;
 
     BayesOpt(ContinuousProblem& problem, std::uint64_t seed, BayesOptConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -454,7 +498,7 @@ public:
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
         gp_(std::max<std::size_t>(1, problem.size()), SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0, 1e-5, true}),
         tr_radius_(cfg.init_trust_radius) {
-        if (!n_ || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 ||
+        if (!n_ || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 || cfg.refit_interval < 1 ||
             !std::isfinite(cfg.min_trust_radius) || !std::isfinite(cfg.init_trust_radius) || !std::isfinite(cfg.max_trust_radius) ||
             !(cfg.min_trust_radius > 0.0 && cfg.min_trust_radius <= cfg.init_trust_radius && cfg.init_trust_radius <= cfg.max_trust_radius))
             throw std::invalid_argument("BayesOpt invalid configuration");
@@ -505,7 +549,12 @@ public:
         const double dycors_prob = std::min(1.0, 12.0 / double(n_));
 
         while (!budget.stopped() && budget.tick()) {
-            gp_.fit();
+            if (gp_.size() >= 4 &&
+                (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval ||
+                 (cfg_.refit_on_improvement && improved_since_fit_))) {
+                if (gp_.fit()) ++gp_fits;
+                improved_since_fit_ = false;
+            }
             const bool use_ei = ((evaluations & 3) != 3);
             const double kappa = 0.5 + 1.5 * rng_.unit();
             double best_acq = -std::numeric_limits<double>::infinity();
@@ -556,6 +605,7 @@ public:
                 best_score_ = sc;
                 copy(View<const double>{win_cand_.data(), n_}, View<double>{best_.data(), n_});
                 has_best_ = true;
+                improved_since_fit_ = true;
                 ++succ_streak_;
                 fail_streak_ = 0;
                 if (succ_streak_ >= 3) {
@@ -585,6 +635,8 @@ struct SurrogateLShadeConfig {
     std::size_t max_archive = 96;
     double lcb_kappa = 0.75;
     double epsilon_random = 0.10;       // 10% unfiltered evaluation preventing surrogate blind-spots
+    std::size_t refit_interval = 4;     // 0 = once per generation; K >= 1 = every K new samples (default 4: amortized GP refit)
+    bool refit_on_improvement = true;   // Also trigger GP refit immediately after a new global best
 };
 
 // Surrogate-Assisted L-SHADE (SA-L-SHADE): generates K current-to-pbest/1/bin trials per slot, selects the single
@@ -600,7 +652,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     std::size_t n_, max_pop_, cur_pop_, max_arch_, cur_max_arch_, cur_arch_ = 0, mem_idx_ = 0, init_done_ = 0;
     std::size_t gen_cursor_ = 0, gen_n_succ_ = 0;
     double gen_max_gain_ = 0.0;
-    bool gp_ready_init_ = false, gen_sorted_ = false, lpsr_started_ = false, has_best_ = false;
+    bool gp_ready_init_ = false, gen_sorted_ = false, lpsr_started_ = false, has_best_ = false, improved_since_fit_ = false;
     RankGpModel gp_;
     std::vector<double> pop_, next_pop_, archive_, cand_, win_trial_, fitness_, next_fitness_;
     std::vector<double> mem_f_, mem_cr_, s_f_, s_cr_, weights_;
@@ -663,6 +715,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
 public:
     std::uint64_t evaluations = 0;
     std::uint64_t surrogate_queries = 0;
+    std::uint64_t gp_fits = 0;
 
     SurrogateLShade(ContinuousProblem& problem, std::uint64_t seed, SurrogateLShadeConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -723,7 +776,10 @@ public:
 
         while (!budget.stopped()) {
             if (!gen_sorted_) {
-                gp_.fit();
+                if (cfg_.refit_interval == 0 && gp_.size() >= 4 && !gp_.fresh()) {
+                    if (gp_.fit()) ++gp_fits;
+                    improved_since_fit_ = false;
+                }
                 std::iota(order_.begin(), order_.begin() + cur_pop_, 0);
                 std::sort(order_.begin(), order_.begin() + cur_pop_, [&](std::size_t a, std::size_t b) {
                     return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
@@ -739,7 +795,15 @@ public:
             for (; gen_cursor_ < cur_pop_; ++gen_cursor_) {
                 if (!budget.tick()) break;
                 const std::size_t i = gen_cursor_;
-                if (!gp_.ready() && gp_.size() >= 6) gp_.fit();
+                if (gp_.size() >= 4) {
+                    const bool need_refit =
+                        (cfg_.refit_interval > 0 && (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval))
+                        || (cfg_.refit_on_improvement && improved_since_fit_);
+                    if (need_refit) {
+                        if (gp_.fit()) ++gp_fits;
+                        improved_since_fit_ = false;
+                    }
+                }
                 const auto xi = indiv(pop_, i);
                 const bool use_surr = gp_.ready() && cfg_.pre_candidates > 1 && (rng_.unit() >= cfg_.epsilon_random);
                 const std::size_t n_trials = use_surr ? cfg_.pre_candidates : 1;
@@ -812,6 +876,7 @@ public:
                     best_score_ = f_trial;
                     copy(View<const double>{win_trial_.data(), n_}, View<double>{best_.data(), n_});
                     has_best_ = true;
+                    improved_since_fit_ = true;
                 }
 
                 if (better(f_trial, fitness_[i])) {
@@ -942,6 +1007,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
 public:
     std::uint64_t evaluations = 0;
     std::uint64_t surrogate_queries = 0;
+    std::uint64_t gp_fits = 0;
 
     SurrogateSepCmaEs(ContinuousProblem& problem, std::uint64_t seed, SurrogateSepCmaConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed),
@@ -974,7 +1040,13 @@ public:
 
         while (!budget.stopped() || evaluations == 0) {
             if (!pool_drawn_) {
-                gen_used_surr_ = (gen_ >= 1) && (pool_sz_ > core_.lambda_) && gp_.fit();
+                gen_used_surr_ = false;
+                if (gen_ >= 1 && pool_sz_ > core_.lambda_ && gp_.size() >= 4) {
+                    if (gp_.fit()) {
+                        gen_used_surr_ = true;
+                        ++gp_fits;
+                    }
+                }
                 const std::size_t draw_cnt = gen_used_surr_ ? pool_sz_ : core_.lambda_;
 
                 for (std::size_t p = 0; p < draw_cnt; ++p) {

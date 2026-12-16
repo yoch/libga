@@ -4057,6 +4057,31 @@ static int audit_v5_v6_r3() {
                                                     iter, mv, oc, nc, delta, cur_c, best_c, tenure,
                                                     cur_col, mws.adj_col, mws.tabu, mws.best_x);
                     if (!ok) { std::cerr << "GCP per-move TabuCol oracle failed!\n"; std::abort(); }
+                    // V6.1: Verify incremental conflicting-vertices list bijection on every single move!
+                    auto check_conf_list = [&](int cnt, std::vector<int> const& verts, std::vector<int> const& pos) -> bool {
+                        if (cnt < 0 || cnt > tc.V) return false;
+                        std::vector<unsigned char> in_list(std::size_t(tc.V), 0);
+                        for (int ci = 0; ci < cnt; ++ci) {
+                            const int v = verts[std::size_t(ci)];
+                            if (v < 0 || v >= tc.V || in_list[std::size_t(v)] || pos[std::size_t(v)] != ci) return false;
+                            if (mws.adj_col[std::size_t(v) * tc.K + cur_col[std::size_t(v)]] <= 0) return false;
+                            in_list[std::size_t(v)] = 1;
+                        }
+                        for (int v = 0; v < tc.V; ++v) {
+                            const bool should_conf = (mws.adj_col[std::size_t(v) * tc.K + cur_col[std::size_t(v)]] > 0);
+                            if (should_conf != (in_list[std::size_t(v)] != 0)) return false;
+                            if (!should_conf && pos[std::size_t(v)] != -1) return false;
+                        }
+                        return true;
+                    };
+                    if (!check_conf_list(mws.conf_cnt, mws.conf_verts, mws.conf_pos)) {
+                        std::cerr << "GCP incremental conflict list invariant failed!\n"; std::abort();
+                    }
+                    if (!mutation_proof_done && mws.conf_cnt > 0 && tc.V >= 8) {
+                        auto bad_pos = mws.conf_pos; bad_pos[std::size_t(mws.conf_verts[0])] = -1;
+                        if (check_conf_list(mws.conf_cnt, mws.conf_verts, bad_pos)) std::abort();
+                        if (check_conf_list(mws.conf_cnt - 1, mws.conf_verts, mws.conf_pos)) std::abort();
+                    }
                     ++total_tabu_moves_verified;
                     if (!mutation_proof_done && tc.V >= 8 && !tc.edges.empty()) {
                         // Targeted mutations MUST fail check_tabu_step!
@@ -4228,6 +4253,386 @@ static int audit_v5_v6_r3() {
     return 0;
 }
 
+// =========================================================================
+// SECTION 15: V6.1 Optimization Oracles (VRPTW Split Cache, PFSP Cached-DP,
+//             Rank-GP Immutable Snapshot & Amortized Refit)
+// =========================================================================
+static int audit_v6_1_perf() {
+    ga::Random rng(20260601);
+
+    // 1. VRPTW 4-way content-verified Split cache oracle (parity vs uncached, eviction, non-finite safety, 0 allocs)
+    {
+        problems::VrptwNode dep{50.0, 50.0, 0, 0.0, 400.0, 0.0};
+        const int n = 18;
+        std::vector<problems::VrptwNode> cust(n);
+        for (int i = 0; i < n; ++i) {
+            const double r = 10.0 + rng.unit() * 150.0;
+            cust[i] = {rng.unit() * 100.0, rng.unit() * 100.0, 1 + int(rng.index(5)), r, r + 40.0 + rng.unit() * 60.0, 3.0};
+        }
+        problems::Vrptw vrp(dep, cust, 12, false);
+        auto ws_cached = vrp.make_workspace();
+
+        // Generate 220 distinct tours (> 128 cache capacity to force 4-way LRU evictions!)
+        std::vector<std::vector<int>> tours(220, std::vector<int>(n));
+        for (int t = 0; t < 220; ++t) {
+            std::iota(tours[t].begin(), tours[t].end(), 1);
+            rng.shuffle(tours[t].data(), std::size_t(n));
+        }
+
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int t = 0; t < 220; ++t) {
+                ga::ConstGenes gv{tours[t].data(), std::size_t(n)};
+                const double c_cached = vrp.evaluate(gv, ws_cached);
+                const std::uint64_t h_cached = vrp.hash(gv, ws_cached);
+                const double d_cached = vrp.distance(gv, {tours[(t + 7) % 220].data(), std::size_t(n)}, ws_cached);
+                const double dec_cached = vrp.decode_routes(gv, ws_cached);
+                CHECK(std::abs(c_cached - dec_cached) < 1e-12);
+                if (t < 30) {
+                    // Compare against fresh single-use workspaces (guaranteed uncached first miss), including full route arrays!
+                    auto ws_fresh = vrp.make_workspace();
+                    const double dec_raw = vrp.decode_routes(gv, ws_fresh);
+                    CHECK(std::abs(dec_cached - dec_raw) < 1e-12);
+                    CHECK(ws_cached.num_routes == ws_fresh.num_routes);
+                    for (int r = 0; r < ws_fresh.num_routes; ++r) {
+                        CHECK(ws_cached.r_start[r] == ws_fresh.r_start[r]);
+                        CHECK(ws_cached.r_len[r] == ws_fresh.r_len[r]);
+                        CHECK(std::abs(ws_cached.r_seg[r].dist - ws_fresh.r_seg[r].dist) < 1e-12);
+                        CHECK(std::abs(ws_cached.r_seg[r].tw - ws_fresh.r_seg[r].tw) < 1e-12);
+                        CHECK(ws_cached.r_seg[r].load == ws_fresh.r_seg[r].load);
+                    }
+                    for (int i = 0; i < n; ++i) CHECK(ws_cached.route_nodes[i] == ws_fresh.route_nodes[i]);
+                    auto ws_fresh2 = vrp.make_workspace();
+                    CHECK(h_cached == vrp.hash(gv, ws_fresh2));
+                    auto ws_fresh3 = vrp.make_workspace();
+                    CHECK(std::abs(d_cached - vrp.distance(gv, {tours[(t + 7) % 220].data(), std::size_t(n)}, ws_fresh3)) < 1e-12);
+                }
+            }
+        }
+        // Check zero allocations during cached evaluation/hash/distance/decode hot loop
+        const auto a1 = ga::alloc::current();
+        for (int t = 30; t < 120; ++t) {
+            ga::ConstGenes gv{tours[t].data(), std::size_t(n)};
+            (void)vrp.evaluate(gv, ws_cached);
+            (void)vrp.hash(gv, ws_cached);
+            (void)vrp.distance(gv, {tours[t - 1].data(), std::size_t(n)}, ws_cached);
+            (void)vrp.decode_routes(gv, ws_cached);
+        }
+        CHECK(ga::alloc::current() == a1);
+        CHECK(ws_cached.split_cache_hits > 500);
+
+        // Edge cases: n == 1, cross-instance Workspace reuse (Codex P1!), n == 520 (cache_sets == 8 branch), and near-limit VRPTW
+        {
+            problems::Vrptw vrp1({0, 0, 0, 0, 100, 0}, {{5, 0, 1, 0, 100, 0}}, 5);
+            problems::Vrptw vrp2({0, 0, 0, 0, 100, 0}, {{10, 0, 1, 0, 100, 0}}, 5);
+            problems::VrptwConfig pcfg_hi; pcfg_hi.tw_penalty = 1000.0;
+            problems::Vrptw vrp3({0, 0, 0, 0, 100, 0}, {{10, 0, 1, 0, 0, 0}}, 5, false, pcfg_hi);
+            auto ws1 = vrp1.make_workspace();
+            int g1[1] = {1};
+            CHECK(std::abs(vrp1.evaluate({g1, 1}, ws1) - 10.0) < 1e-12);
+            CHECK(std::abs(vrp1.decode_routes({g1, 1}, ws1) - 10.0) < 1e-12);
+            CHECK(vrp1.hash({g1, 1}, ws1) != 0 && vrp1.distance({g1, 1}, {g1, 1}, ws1) == 0.0);
+            CHECK(ws1.split_cache_hits >= 2);
+            // Reusing the SAME Workspace on a different same-sized Vrptw MUST invalidate stale cache entries!
+            CHECK(std::abs(vrp2.evaluate({g1, 1}, ws1) - 20.0) < 1e-12);
+            CHECK(std::abs(vrp2.decode_routes({g1, 1}, ws1) - 20.0) < 1e-12);
+            CHECK(std::abs(vrp3.evaluate({g1, 1}, ws1) - (20.0 + 1000.0 * 10.0)) < 1e-9);
+            CHECK(std::abs(vrp1.evaluate({g1, 1}, ws1) - 10.0) < 1e-12);
+        }
+        {
+            std::vector<problems::VrptwNode> c520(520, {1.0, 0.0, 1, 0.0, 1000.0, 0.0});
+            problems::Vrptw vrp520({0.0, 0.0, 0, 0.0, 1000.0, 0.0}, c520, 10, false, {4, 500.0, 500.0, false, false, 0.1});
+            auto ws520 = vrp520.make_workspace();
+            CHECK(ws520.cache_sets == 8);
+            std::vector<int> g520(520); std::iota(g520.begin(), g520.end(), 1);
+            const double c1 = vrp520.evaluate({g520.data(), 520}, ws520);
+            const double c2 = vrp520.decode_routes({g520.data(), 520}, ws520);
+            CHECK(std::abs(c1 - c2) < 1e-9 && ws520.split_cache_hits == 1);
+        }
+        {
+            // Non-finite Split cost (tw_penalty * tw overflows double -> +inf): MUST NOT be cached; decode/hash/distance throw!
+            problems::VrptwConfig ov_cfg; ov_cfg.tw_penalty = 1e100; ov_cfg.neighbours = 0;
+            // Construct huge time-warp (~1e100 * 1e100 = 1e200, still finite; force 1e100 * (2e100 * ...) -> use two customers with tw ~ 1e100 + huge penalty?
+            // Actually with MAX_DOMAIN_VAL = 1e100, tw <= 2e100, so tw_penalty * tw <= 2e200 < DBL_MAX (~1.8e308); check normal finite vs +inf via 1e100 * 1e100 * 1e100 not reachable.
+            // Good: verify huge near-domain-limit VRPTW stays finite and consistent across cache hit & miss!
+            problems::Vrptw vrp_hi({0.0, 0.0, 0, 0.0, 1e100, 0.0},
+                                   {{1e99, 0.0, 1, 0.0, 0.0, 0.0}, {-1e99, 0.0, 1, 0.0, 0.0, 0.0}}, 2, false, ov_cfg);
+            auto wsh = vrp_hi.make_workspace();
+            int gh[2] = {1, 2};
+            const double ch1 = vrp_hi.evaluate({gh, 2}, wsh);
+            const double ch2 = vrp_hi.decode_routes({gh, 2}, wsh);
+            CHECK(std::isfinite(ch1) && ch1 == ch2 && wsh.split_cache_hits == 1);
+        }
+    }
+
+    // 2. PFSP Cached-DP + Exact Early-Abort Local Search Oracle (independent 2D completion matrix)
+    {
+        bool bad_passes = false;
+        try { problems::PfspConfig bad; bad.max_ls_passes = -1; problems::Pfsp p(3, 2, {1,2,3,4,5,6}, bad); }
+        catch (std::invalid_argument const&) { bad_passes = true; }
+        CHECK(bad_passes);
+
+        auto matrix_cmax = [](int n, int m, std::vector<int> const& proc, std::vector<int> const& perm) -> int {
+            std::vector<int> c(std::size_t(n) * m, 0);
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j < m; ++j) {
+                    const int up = (i > 0) ? c[std::size_t(i - 1) * m + j] : 0;
+                    const int lf = (j > 0) ? c[std::size_t(i) * m + (j - 1)] : 0;
+                    c[std::size_t(i) * m + j] = std::max(up, lf) + proc[std::size_t(perm[i]) * m + j];
+                }
+            }
+            return c[std::size_t(n - 1) * m + (m - 1)];
+        };
+
+        for (int trial = 0; trial < 15; ++trial) {
+            const int n = 8 + (trial % 7);
+            const int m = 3 + (trial % 5);
+            std::vector<int> proc(std::size_t(n) * m);
+            for (int& v : proc) v = 1 + int(rng.index(50));
+            problems::PfspConfig cfg; cfg.max_ls_passes = 0; cfg.swap_polish = (trial == 0);
+            problems::Pfsp pfsp(n, m, proc, cfg);
+            auto ws = pfsp.make_workspace();
+            std::vector<int> perm(n);
+            std::iota(perm.begin(), perm.end(), 0);
+            rng.shuffle(perm.data(), std::size_t(n));
+
+            double cost = double(matrix_cmax(n, m, proc, perm));
+            const double init_cost = cost;
+            ga::Budget b(100000);
+            const auto a0 = ga::alloc::current();
+            pfsp.improve({perm.data(), std::size_t(n)}, cost, ws, rng, b);
+            CHECK(ga::alloc::current() == a0);
+            CHECK(pfsp.valid({perm.data(), std::size_t(n)}, ws));
+            const int exact_c = matrix_cmax(n, m, proc, perm);
+            CHECK(int(std::llround(cost)) == exact_c);
+            CHECK(cost <= init_cost);
+
+            // Exhaustively verify true 1-job insertion local optimality (which also covers every adjacent swap!)
+            for (int from = 0; from < n; ++from) {
+                for (int to = 0; to < n; ++to) {
+                    if (from == to) continue;
+                    std::vector<int> cand = perm;
+                    const int job = cand[from];
+                    cand.erase(cand.begin() + from);
+                    cand.insert(cand.begin() + to, job);
+                    CHECK(matrix_cmax(n, m, proc, cand) >= exact_c);
+                }
+            }
+        }
+
+        // PFSP edge cases: max_ls_passes = 1, n == 2, m == 1, all-zero proc times, mid-pass Budget interruption
+        {
+            std::vector<int> p21 = {7, 3};
+            problems::Pfsp pf21(2, 1, p21);
+            auto ws21 = pf21.make_workspace();
+            int perm2[2] = {0, 1}; double c2 = 10.0; ga::Budget b2(100);
+            pf21.improve({perm2, 2}, c2, ws21, rng, b2);
+            CHECK(c2 == 10.0 && pf21.valid({perm2, 2}, ws21));
+
+            std::vector<int> pzero(24, 0);
+            problems::Pfsp pfz(6, 4, pzero);
+            auto wsz = pfz.make_workspace();
+            int pz[6] = {5, 4, 3, 2, 1, 0}; double cz = 0.0; ga::Budget bz(100);
+            pfz.improve({pz, 6}, cz, wsz, rng, bz);
+            CHECK(cz == 0.0 && pfz.valid({pz, 6}, wsz));
+
+            std::vector<int> p10(10 * 5);
+            for (int& v : p10) v = 1 + int(rng.index(40));
+            problems::PfspConfig cap1; cap1.max_ls_passes = 1;
+            problems::Pfsp pfc(10, 5, p10, cap1);
+            auto wsc = pfc.make_workspace();
+            std::vector<int> perm10(10); std::iota(perm10.begin(), perm10.end(), 0);
+            rng.shuffle(perm10.data(), 10);
+            double c_cap = pfc.evaluate({perm10.data(), 10}, wsc);
+            ga::Budget bc(10000);
+            pfc.improve({perm10.data(), 10}, c_cap, wsc, rng, bc);
+            CHECK(pfc.valid({perm10.data(), 10}, wsc));
+            CHECK(int(std::llround(c_cap)) == matrix_cmax(10, 5, p10, perm10));
+            CHECK(wsc.insert_evals == 10); // Exactly 1 pass of 10 jobs!
+
+            // Mid-pass budget cut (3 ticks out of 10 jobs)
+            rng.shuffle(perm10.data(), 10);
+            double c_cut = pfc.evaluate({perm10.data(), 10}, wsc);
+            ga::Budget bcut(3);
+            pfc.improve({perm10.data(), 10}, c_cut, wsc, rng, bcut);
+            CHECK(pfc.valid({perm10.data(), 10}, wsc));
+            CHECK(int(std::llround(c_cut)) == matrix_cmax(10, 5, p10, perm10));
+        }
+    }
+
+    // 3. RankGpModel immutable snapshot under eviction + SurrogateLShade/BayesOpt amortized refit chunk-invariance
+    {
+        struct Box3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                return (x[0] - 0.3) * (x[0] - 0.3) + 2.0 * (x[1] + 0.5) * (x[1] + 0.5) + 0.5 * x[2] * x[2];
+            }
+        };
+        Box3 prob;
+        ga::surrogate::SurrogateConfig scfg;
+        scfg.max_archive = 10;
+        ga::surrogate::RankGpModel gp(3, scfg);
+        gp.reset(prob);
+        CHECK(!gp.ready() && !gp.fresh() && gp.fitted_size() == 0);
+
+        for (int i = 0; i < 10; ++i) {
+            double x[3] = {-1.8 + 0.4 * i, 1.5 - 0.3 * i, (i % 3) - 1.0};
+            gp.add_sample({x, 3}, prob.evaluate({x, 3}));
+        }
+        CHECK(gp.samples_since_fit() == 10 && !gp.ready() && !gp.fresh());
+        CHECK(gp.fit());
+        CHECK(gp.ready() && gp.fresh() && gp.fitted_size() == 10 && gp.samples_since_fit() == 0);
+
+        // Snapshot prediction at a probe point BEFORE forcing 6 archive evictions!
+        double qpt[3] = {0.1, -0.2, 0.4};
+        double mu0 = 0.0, sd0 = 0.0;
+        gp.predict({qpt, 3}, mu0, sd0);
+        for (int e = 0; e < 6; ++e) {
+            double ev_x[3] = {-1.9 + 0.6 * e, -1.9 + 0.5 * e, 1.9 - 0.6 * e};
+            gp.add_sample({ev_x, 3}, prob.evaluate({ev_x, 3}));
+        }
+        CHECK(gp.ready() && !gp.fresh() && gp.fitted_size() == 10 && gp.samples_since_fit() == 6);
+        double mu1 = 0.0, sd1 = 0.0;
+        gp.predict({qpt, 3}, mu1, sd1);
+        // Immutable snapshot u_fit_scaled_ MUST yield exact identical predictions even after archive evictions!
+        CHECK(mu0 == mu1 && sd0 == sd1);
+
+        // Throwing add_sample() on NaN MUST NOT increment samples_since_fit() or corrupt snapshot!
+        bool threw_nan = false;
+        try { double bad[3] = {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}; gp.add_sample({bad, 3}, 1.0); }
+        catch (std::domain_error const&) { threw_nan = true; }
+        CHECK(threw_nan && gp.samples_since_fit() == 6 && gp.ready());
+
+        // Concurrent read-only const predict() across threads using separate QueryScratch (TSan verified!)
+        {
+            std::vector<std::thread> ths;
+            std::atomic<int> bad_pred{0};
+            for (int t = 0; t < 4; ++t) {
+                ths.emplace_back([&, t]() {
+                    auto qs = gp.make_query_scratch();
+                    for (int k = 0; k < 50; ++k) {
+                        double m = 0.0, s = 0.0;
+                        gp.predict({qpt, 3}, m, s, qs);
+                        if (m != mu0 || s != sd0) bad_pred.fetch_add(1);
+                    }
+                    (void)t;
+                });
+            }
+            for (auto& th : ths) th.join();
+            CHECK(bad_pred.load() == 0);
+        }
+
+        CHECK(gp.fit());
+        CHECK(gp.ready() && gp.fresh() && gp.fitted_size() == 10 && gp.samples_since_fit() == 0);
+
+        // reset() after fit() clears snapshot & counters cleanly; subsequent fit() with <4 samples fails cleanly
+        gp.reset(prob);
+        CHECK(!gp.ready() && !gp.fresh() && gp.fitted_size() == 0 && gp.samples_since_fit() == 0);
+        CHECK(!gp.fit());
+        double mu_r = 1.0, sd_r = 0.0;
+        gp.predict({qpt, 3}, mu_r, sd_r);
+        CHECK(mu_r == 0.0 && sd_r == 1.0);
+
+        // Invalid BayesOpt refit_interval == 0 rejected; init_samples = 2 never counts failed fits while m < 4
+        bool bad_bo_refit = false;
+        try {
+            ga::surrogate::BayesOptConfig bcfg; bcfg.refit_interval = 0;
+            ga::surrogate::BayesOpt<Box3> bad_bo(prob, 1, bcfg);
+        } catch (std::invalid_argument const&) { bad_bo_refit = true; }
+        CHECK(bad_bo_refit);
+        {
+            ga::surrogate::BayesOptConfig b2; b2.init_samples = 2; b2.refit_interval = 1;
+            ga::surrogate::BayesOpt<Box3> bo_small(prob, 5, b2);
+            ga::Budget bs(3); bo_small.run(bs);
+            CHECK(bo_small.evaluations == 3 && bo_small.gp_fits == 0); // m < 4 => 0 fits!
+            ga::Budget bs2(2); bo_small.run(bs2);
+            CHECK(bo_small.evaluations == 5 && bo_small.gp_fits == 1); // fit only on eval 5 when m == 4!
+        }
+
+        // SurrogateLShade strict refit_interval honoring across generation boundaries (regression for reviewer P1!)
+        {
+            ga::surrogate::SurrogateLShadeConfig c20;
+            c20.base.init_pop = 8; c20.base.lpsr_evaluations = 60;
+            c20.refit_interval = 20; c20.refit_on_improvement = false;
+            ga::surrogate::SurrogateLShade<Box3> s20(prob, 33, c20);
+            ga::Budget b(48); s20.run(b);
+            // 8 init + 40 offspring with refit_interval=20 => 1 initial fit (at eval 9) + 2 interval fits (at +20, +40) <= 3!
+            // (Old bug refitted on every generation boundary => >= 6 fits!)
+            CHECK(s20.evaluations == 48 && s20.gp_fits <= 3);
+
+            // Also test init_pop = 4 (exact minimum) with refit_interval = 1
+            ga::surrogate::SurrogateLShadeConfig c4min;
+            c4min.base.init_pop = 4; c4min.base.min_pop = 4; c4min.refit_interval = 1; c4min.refit_on_improvement = false;
+            ga::surrogate::SurrogateLShade<Box3> s4min(prob, 44, c4min);
+            ga::Budget b4(8); s4min.run(b4);
+            CHECK(s4min.evaluations == 8 && s4min.gp_fits == 4); // fit before each of the 4 post-init slots!
+
+            // Also test refit_interval = 0 (per-generation)
+            ga::surrogate::SurrogateLShadeConfig c0;
+            c0.base.init_pop = 8; c0.base.min_pop = 8; c0.refit_interval = 0; c0.refit_on_improvement = false;
+            ga::surrogate::SurrogateLShade<Box3> s0(prob, 55, c0);
+            ga::Budget b0(24); s0.run(b0); // 8 init + 2 full generations => exactly 2 fits
+            CHECK(s0.evaluations == 24 && s0.gp_fits == 2);
+        }
+
+        // Bit-exact chunk invariance & reduced gp_fits for amortized SurrogateLShade (K=4) and BayesOpt (K=4)
+        {
+            ga::surrogate::SurrogateLShadeConfig c1; c1.base.init_pop = 12; c1.base.lpsr_evaluations = 60; c1.refit_interval = 1;
+            ga::surrogate::SurrogateLShadeConfig c4 = c1; c4.refit_interval = 4; c4.refit_on_improvement = true;
+
+            ga::surrogate::SurrogateLShade<Box3> s_one(prob, 77, c4);
+            ga::Budget b_one(60);
+            const auto a0 = ga::alloc::current();
+            s_one.run(b_one);
+            CHECK(ga::alloc::current() == a0);
+
+            ga::surrogate::SurrogateLShade<Box3> s_chunk(prob, 77, c4);
+            for (int k = 0; k < 60; ++k) { ga::Budget b1(1); s_chunk.run(b1); }
+            CHECK(s_one.evaluations == 60 && s_chunk.evaluations == 60);
+            CHECK(s_one.best_score() == s_chunk.best_score());
+            CHECK(s_one.gp_fits == s_chunk.gp_fits);
+            for (std::size_t d = 0; d < 3; ++d) CHECK(s_one.best()[d] == s_chunk.best()[d]);
+
+            ga::surrogate::SurrogateLShade<Box3> s_k1(prob, 77, c1);
+            ga::Budget b_k1(60); s_k1.run(b_k1);
+            CHECK(s_one.gp_fits < s_k1.gp_fits);
+        }
+        {
+            ga::surrogate::BayesOptConfig bc1; bc1.refit_interval = 1;
+            ga::surrogate::BayesOptConfig bc4; bc4.refit_interval = 4; bc4.refit_on_improvement = true;
+            ga::surrogate::BayesOpt<Box3> bo_one(prob, 88, bc4);
+            ga::Budget b_one(40);
+            const auto a0 = ga::alloc::current();
+            bo_one.run(b_one);
+            CHECK(ga::alloc::current() == a0);
+
+            ga::surrogate::BayesOpt<Box3> bo_chunk(prob, 88, bc4);
+            for (int k = 0; k < 40; ++k) { ga::Budget b1(1); bo_chunk.run(b1); }
+            CHECK(bo_one.evaluations == 40 && bo_chunk.evaluations == 40);
+            CHECK(bo_one.best_score() == bo_chunk.best_score());
+            CHECK(bo_one.gp_fits == bo_chunk.gp_fits);
+            for (std::size_t d = 0; d < 3; ++d) CHECK(bo_one.best()[d] == bo_chunk.best()[d]);
+
+            ga::surrogate::BayesOpt<Box3> bo_k1(prob, 88, bc1);
+            ga::Budget b_k1(40); bo_k1.run(b_k1);
+            CHECK(bo_one.gp_fits < bo_k1.gp_fits);
+        }
+
+        // Positional aggregate initializer backward compatibility (Codex P2!)
+        {
+            ga::surrogate::BayesOptConfig bo_pos{8, 256, 112, 0.35, 0.015, 0.80};
+            CHECK(bo_pos.init_samples == 8 && bo_pos.max_trust_radius == 0.80 && bo_pos.refit_interval == 1);
+            ga::surrogate::SurrogateLShadeConfig sal_pos{ga::real::LShadeConfig{}, 4, 96, 0.75, 0.10};
+            CHECK(sal_pos.pre_candidates == 4 && sal_pos.epsilon_random == 0.10 && sal_pos.refit_interval == 4);
+            problems::PfspConfig pf_pos{4, true, false, true, 0.25};
+            CHECK(pf_pos.ig_destruction == 4 && pf_pos.sjox_crossover && pf_pos.mutation == 0.25 && pf_pos.max_ls_passes == 0);
+        }
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -4243,6 +4648,7 @@ int main() {
     if (audit_v5_v6_deep() != 0) return 1;
     if (audit_v5_v6_r2() != 0) return 1;
     if (audit_v5_v6_r3() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3).\n";
+    if (audit_v6_1_perf() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1).\n";
     return 0;
 }

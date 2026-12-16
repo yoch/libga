@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -91,6 +92,7 @@ private:
     int capacity_;
     VrptwConfig config_;
     double time_origin_ = 0.0;
+    std::uint64_t instance_digest_ = 0;
     std::vector<VrptwNode> nodes_; // size n_ + 1 (index 0 = depot, original user coordinates/windows)
     std::vector<double> rel_ready_, rel_due_; // time-origin normalized windows [ready - t0, due - t0]
     std::vector<double> dist_;     // (n_ + 1) x (n_ + 1)
@@ -103,7 +105,7 @@ public:
         std::vector<int> route_nodes, r_start, r_len, r_order, r_seg_off;
         std::vector<double> r_angle;
         // Per-route flat prefix/suffix Segment tables (size 2*n + 2) for strict O(1) inter-route move evaluation!
-        std::vector<Segment> r_seg, all_pref, all_suff, pref_tmp, suff_tmp;
+        std::vector<Segment> r_seg, all_pref, all_suff, all_pref_tmp, all_suff_tmp, pref_tmp, suff_tmp;
         // SREX secondary parent snapshot
         std::vector<int> srex_nodes, srex_start, srex_len, srex_ord;
         std::vector<double> srex_angle;
@@ -112,16 +114,38 @@ public:
         std::vector<int> pred_a, succ_a;
         int num_routes = 0;
         std::uint32_t stamp = 1;
-        std::uint64_t split_calls = 0, local_moves = 0;
+        // Content-verified 4-way set-associative Split cache (zero heap allocations in hot loop).
+        // Keyed by exact full giant-tour equality (never pointer address or unverified hash).
+        static constexpr int CACHE_WAYS = 4;
+        struct SplitCacheSlot {
+            std::uint64_t tour_hash = 0;
+            std::uint64_t route_hash = 0;
+            std::uint64_t lru_stamp = 0;
+            double cost = 0.0;
+            int num_routes = 0;
+            bool valid = false;
+        };
+        int cache_sets = 0;
+        std::vector<SplitCacheSlot> split_cache;
+        std::vector<int> cache_keys;     // [CACHE_WAYS * cache_sets * n] exact giant tour keys
+        std::vector<int> cache_r_starts; // [CACHE_WAYS * cache_sets * (n + 1)] route start boundaries (ends with n)
+        std::uint64_t cache_owner_id = 0;
+        std::uint64_t cache_clock = 0;
+        std::uint64_t split_calls = 0, split_cache_hits = 0, local_moves = 0;
 
         explicit Workspace(int n) :
             dp_v(n + 1, 0.0), dp_pred(n + 1, 0),
             route_nodes(std::max(1, n * 2), 0),
             r_start(n + 1, 0), r_len(n + 1, 0), r_order(n + 1, 0), r_seg_off(n + 1, 0), r_angle(n + 1, 0.0),
-            r_seg(n + 1), all_pref(2 * n + 3), all_suff(2 * n + 3), pref_tmp(n + 3), suff_tmp(n + 3),
+            r_seg(n + 1), all_pref(2 * n + 3), all_suff(2 * n + 3),
+            all_pref_tmp(2 * n + 3), all_suff_tmp(2 * n + 3), pref_tmp(n + 3), suff_tmp(n + 3),
             srex_nodes(std::max(1, n), 0), srex_start(n + 1, 0), srex_len(n + 1, 0), srex_ord(n + 1, 0), srex_angle(n + 1, 0.0),
             node_route(n + 1, -1), node_pos(n + 1, -1), temp(n + 1, 0), order(n, 0), seen(n + 1, 0),
-            pred_a(n + 1, 0), succ_a(n + 1, 0) {}
+            pred_a(n + 1, 0), succ_a(n + 1, 0),
+            cache_sets(n <= 512 ? 32 : 8),
+            split_cache(std::size_t(cache_sets) * CACHE_WAYS),
+            cache_keys(std::size_t(cache_sets) * CACHE_WAYS * std::size_t(std::max(1, n)), 0),
+            cache_r_starts(std::size_t(cache_sets) * CACHE_WAYS * std::size_t(n + 1), 0) {}
     };
 
 private:
@@ -155,6 +179,88 @@ private:
         const std::uint64_t packed = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u)) << 32)
                                    | static_cast<std::uint32_t>(v);
         return ga::mix64(packed ^ UINT64_C(0x94d049bb133111eb));
+    }
+
+    static std::uint64_t giant_tour_hash(ga::ConstGenes x) noexcept {
+        std::uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
+        for (std::size_t i = 0; i < x.size; ++i) {
+            const std::uint64_t packed = (static_cast<std::uint64_t>(i) << 32)
+                                       | static_cast<std::uint32_t>(x[i]);
+            h ^= ga::mix64(packed);
+        }
+        return h ? h : 1;
+    }
+
+    // Looks up or computes exact Split decomposition for giant tour x in ws's content-verified cache.
+    // Returns slot index >= 0 on valid finite Split, or -1 if Split cost is non-finite or chain invalid
+    // (invalid results are never cached). Zero heap allocations; noexcept.
+    int lookup_or_split(ga::ConstGenes x, Workspace& ws) const noexcept {
+        if (ws.cache_owner_id != instance_digest_) {
+            for (auto& sl : ws.split_cache) sl.valid = false;
+            ws.cache_owner_id = instance_digest_;
+        }
+        const std::uint64_t th = giant_tour_hash(x);
+        const int set_idx = int(th & std::uint64_t(ws.cache_sets - 1));
+        const int base_slot = set_idx * Workspace::CACHE_WAYS;
+        const std::size_t n_sz = std::size_t(n_);
+
+        for (int w = 0; w < Workspace::CACHE_WAYS; ++w) {
+            const int s = base_slot + w;
+            auto& slot = ws.split_cache[std::size_t(s)];
+            if (slot.valid && slot.tour_hash == th) {
+                const int* kptr = ws.cache_keys.data() + std::size_t(s) * n_sz;
+                if (std::equal(x.begin(), x.end(), kptr)) {
+                    ++ws.split_cache_hits;
+                    slot.lru_stamp = ++ws.cache_clock;
+                    return s;
+                }
+            }
+        }
+
+        const double cost = split_cost(x, ws, true);
+        if (!std::isfinite(cost)) return -1;
+        int r_cnt = 0, cur = n_;
+        while (cur > 0) {
+            const int prev = ws.dp_pred[cur];
+            if (prev < 0 || prev >= cur || r_cnt >= n_) return -1;
+            ws.temp[r_cnt++] = prev;
+            cur = prev;
+        }
+
+        int victim = base_slot;
+        for (int w = 0; w < Workspace::CACHE_WAYS; ++w) {
+            const int s = base_slot + w;
+            if (!ws.split_cache[std::size_t(s)].valid) { victim = s; break; }
+            if (ws.split_cache[std::size_t(s)].lru_stamp < ws.split_cache[std::size_t(victim)].lru_stamp)
+                victim = s;
+        }
+
+        int* kptr = ws.cache_keys.data() + std::size_t(victim) * n_sz;
+        std::copy(x.begin(), x.end(), kptr);
+        int* rptr = ws.cache_r_starts.data() + std::size_t(victim) * std::size_t(n_ + 1);
+        std::uint64_t rh = 0;
+        for (int r = 0; r < r_cnt; ++r) {
+            const int s_i = ws.temp[r_cnt - 1 - r];
+            const int e_i = (r + 1 < r_cnt) ? ws.temp[r_cnt - 2 - r] : n_;
+            rptr[r] = s_i;
+            int prev_u = 0;
+            for (int p = s_i; p < e_i; ++p) {
+                const int u = x[p];
+                rh ^= directed_edge_zobrist(prev_u, u);
+                prev_u = u;
+            }
+            rh ^= directed_edge_zobrist(prev_u, 0);
+        }
+        rptr[r_cnt] = n_;
+
+        auto& slot = ws.split_cache[std::size_t(victim)];
+        slot.tour_hash = th;
+        slot.route_hash = rh ? rh : 1;
+        slot.lru_stamp = ++ws.cache_clock;
+        slot.cost = cost;
+        slot.num_routes = r_cnt;
+        slot.valid = true;
+        return victim;
     }
 
     double route_centroid_angle(int const* nodes, int len) const noexcept {
@@ -220,6 +326,29 @@ public:
             const double d = std::hypot(nodes_[i].x - nodes_[j].x, nodes_[i].y - nodes_[j].y);
             if (!std::isfinite(d)) throw std::invalid_argument("overflowing VRPTW distance");
             dist_[std::size_t(i) * V + j] = dist_[std::size_t(j) * V + i] = integer_distances ? std::floor(d + 0.5) : d;
+        }
+        // Compute deterministic content digest binding Split cache entries to this instance's exact data/penalties.
+        {
+            auto hash_double = [](double v) noexcept -> std::uint64_t {
+                if (v == 0.0) v = 0.0; // normalize -0.0
+                std::uint64_t bits = 0;
+                static_assert(sizeof(bits) == sizeof(v));
+                std::memcpy(&bits, &v, sizeof(bits));
+                return bits;
+            };
+            std::uint64_t h = ga::mix64(static_cast<std::uint64_t>(n_) ^ (static_cast<std::uint64_t>(capacity_) << 24)
+                                        ^ (integer_distances ? UINT64_C(0x55aa55aa) : 0));
+            h = ga::mix64(h ^ hash_double(config_.tw_penalty));
+            h = ga::mix64(h ^ hash_double(config_.cap_penalty));
+            for (int u = 0; u < V; ++u) {
+                h = ga::mix64(h ^ hash_double(nodes_[u].x));
+                h = ga::mix64(h ^ hash_double(nodes_[u].y));
+                h = ga::mix64(h ^ static_cast<std::uint64_t>(nodes_[u].demand));
+                h = ga::mix64(h ^ hash_double(nodes_[u].ready));
+                h = ga::mix64(h ^ hash_double(nodes_[u].due));
+                h = ga::mix64(h ^ hash_double(nodes_[u].service));
+            }
+            instance_digest_ = h ? h : 1;
         }
         if (k_ > 0) {
             std::vector<int> cand(n_);
@@ -376,28 +505,23 @@ public:
     }
 
     double decode_routes(ga::ConstGenes x, Workspace& ws) const {
-        const double cost = split_cost(x, ws, true);
-        if (!std::isfinite(cost)) {
+        const int slot_idx = lookup_or_split(x, ws);
+        if (slot_idx < 0) {
             ws.num_routes = 0;
-            throw std::domain_error("VRPTW Split produced non-finite cost");
+            if (!std::isfinite(ws.dp_v[n_]))
+                throw std::domain_error("VRPTW Split produced non-finite cost");
+            throw std::domain_error("VRPTW Split failed to reconstruct valid route chain");
         }
-        int r_cnt = 0, cur = n_;
-        while (cur > 0) {
-            const int prev = ws.dp_pred[cur];
-            if (prev < 0 || prev >= cur || r_cnt >= n_) {
-                ws.num_routes = 0;
-                throw std::domain_error("VRPTW Split failed to reconstruct valid route chain");
-            }
-            ws.temp[r_cnt++] = prev;
-            cur = prev;
-        }
+        const auto& slot = ws.split_cache[std::size_t(slot_idx)];
+        const int r_cnt = slot.num_routes;
+        const int* rptr = ws.cache_r_starts.data() + std::size_t(slot_idx) * std::size_t(n_ + 1);
         ws.num_routes = r_cnt;
         const Segment dep_s = singleton(0);
         const Segment dep_e = depot_end();
         int offset = 0;
         for (int r = 0; r < r_cnt; ++r) {
-            const int s_i = ws.temp[r_cnt - 1 - r];
-            const int e_i = (r + 1 < r_cnt) ? ws.temp[r_cnt - 2 - r] : n_;
+            const int s_i = rptr[r];
+            const int e_i = rptr[r + 1];
             const int len = e_i - s_i;
             ws.r_start[r] = offset;
             ws.r_len[r] = len;
@@ -412,50 +536,63 @@ public:
             ws.r_seg[r] = concat(seg, dep_e);
             offset += len;
         }
-        return cost;
+        return slot.cost;
     }
 
-    double evaluate(ga::ConstGenes x, Workspace& ws) const noexcept { return split_cost(x, ws, false); }
-    double evaluate(ga::ConstGenes x) noexcept { return split_cost(x, default_ws_, false); }
+    double evaluate(ga::ConstGenes x, Workspace& ws) const noexcept {
+        const int slot_idx = lookup_or_split(x, ws);
+        return (slot_idx >= 0) ? ws.split_cache[std::size_t(slot_idx)].cost : ws.dp_v[n_];
+    }
+    double evaluate(ga::ConstGenes x) noexcept { return evaluate(x, default_ws_); }
 
     std::uint64_t hash(ga::ConstGenes x, Workspace& ws) const {
-        decode_routes(x, ws);
-        std::uint64_t h = 0;
-        for (int r = 0; r < ws.num_routes; ++r) {
-            const int st = ws.r_start[r], len = ws.r_len[r];
-            if (len <= 0) continue;
-            int prev = 0;
-            for (int t = 0; t < len; ++t) {
-                const int u = ws.route_nodes[st + t];
-                h ^= directed_edge_zobrist(prev, u);
-                prev = u;
-            }
-            h ^= directed_edge_zobrist(prev, 0);
+        const int slot_idx = lookup_or_split(x, ws);
+        if (slot_idx < 0) {
+            ws.num_routes = 0;
+            if (!std::isfinite(ws.dp_v[n_]))
+                throw std::domain_error("VRPTW Split produced non-finite cost");
+            throw std::domain_error("VRPTW Split failed to reconstruct valid route chain");
         }
-        return h ? h : 1;
+        return ws.split_cache[std::size_t(slot_idx)].route_hash;
     }
     std::uint64_t hash(ga::ConstGenes x) { return hash(x, default_ws_); }
 
     // Exact directed-arc route-set distance: distance(a, b) == 0 iff a and b decode to the exact same directed routes.
     double distance(ga::ConstGenes a, ga::ConstGenes b, Workspace& ws) const {
         if (n_ < 2) return 0.0;
-        decode_routes(a, ws);
-        for (int r = 0; r < ws.num_routes; ++r) {
-            const int s = ws.r_start[r], l = ws.r_len[r];
-            for (int p = 0; p < l; ++p) {
-                const int u = ws.route_nodes[s + p];
-                ws.pred_a[u] = (p == 0) ? 0 : ws.route_nodes[s + p - 1];
-                ws.succ_a[u] = (p + 1 == l) ? 0 : ws.route_nodes[s + p + 1];
+        const int sa = lookup_or_split(a, ws);
+        if (sa < 0) {
+            ws.num_routes = 0;
+            if (!std::isfinite(ws.dp_v[n_]))
+                throw std::domain_error("VRPTW Split produced non-finite cost");
+            throw std::domain_error("VRPTW Split failed to reconstruct valid route chain");
+        }
+        const int ra_cnt = ws.split_cache[std::size_t(sa)].num_routes;
+        const int* ra_ptr = ws.cache_r_starts.data() + std::size_t(sa) * std::size_t(n_ + 1);
+        for (int r = 0; r < ra_cnt; ++r) {
+            const int s = ra_ptr[r], e = ra_ptr[r + 1];
+            for (int p = s; p < e; ++p) {
+                const int u = a[p];
+                ws.pred_a[u] = (p == s) ? 0 : a[p - 1];
+                ws.succ_a[u] = (p + 1 == e) ? 0 : a[p + 1];
             }
         }
-        decode_routes(b, ws);
+        const int sb = lookup_or_split(b, ws);
+        if (sb < 0) {
+            ws.num_routes = 0;
+            if (!std::isfinite(ws.dp_v[n_]))
+                throw std::domain_error("VRPTW Split produced non-finite cost");
+            throw std::domain_error("VRPTW Split failed to reconstruct valid route chain");
+        }
+        const int rb_cnt = ws.split_cache[std::size_t(sb)].num_routes;
+        const int* rb_ptr = ws.cache_r_starts.data() + std::size_t(sb) * std::size_t(n_ + 1);
         int matched = 0;
-        for (int r = 0; r < ws.num_routes; ++r) {
-            const int s = ws.r_start[r], l = ws.r_len[r];
-            for (int p = 0; p < l; ++p) {
-                const int u = ws.route_nodes[s + p];
-                const int pr = (p == 0) ? 0 : ws.route_nodes[s + p - 1];
-                const int sc = (p + 1 == l) ? 0 : ws.route_nodes[s + p + 1];
+        for (int r = 0; r < rb_cnt; ++r) {
+            const int s = rb_ptr[r], e = rb_ptr[r + 1];
+            for (int p = s; p < e; ++p) {
+                const int u = b[p];
+                const int pr = (p == s) ? 0 : b[p - 1];
+                const int sc = (p + 1 == e) ? 0 : b[p + 1];
                 if (ws.pred_a[u] == pr && ws.succ_a[u] == sc) ++matched;
             }
         }
@@ -622,7 +759,7 @@ public:
     void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
                           MoveObserver&& on_move) const {
         if (!config_.local_search || n_ < 2 || budget.stopped()) {
-            cost = split_cost(ga::readonly(x), ws, false);
+            cost = evaluate(ga::readonly(x), ws);
             return;
         }
         const double initial_cost = decode_routes(ga::readonly(x), ws);
@@ -652,6 +789,33 @@ public:
                 }
                 rebuild_route_monoid(r);
                 seg_off += l + 1;
+            }
+        };
+
+        // Rebuilds prefix/suffix monoids and node lookup ONLY for the 2 modified routes (ru, rv),
+        // copying unchanged routes' precomputed prefix/suffix slices without recomputing concat().
+        auto rebuild_changed_pair = [&](int ra, int rb) noexcept {
+            int seg_off = 0;
+            for (int r = 0; r < ws.num_routes; ++r) {
+                const int l = ws.r_len[r];
+                const int old_off = ws.r_seg_off[r];
+                ws.r_seg_off[r] = seg_off;
+                if (r != ra && r != rb) {
+                    std::copy_n(ws.all_pref.data() + old_off, l + 1, ws.all_pref_tmp.data() + seg_off);
+                    std::copy_n(ws.all_suff.data() + old_off, l + 1, ws.all_suff_tmp.data() + seg_off);
+                }
+                seg_off += l + 1;
+            }
+            ws.all_pref.swap(ws.all_pref_tmp);
+            ws.all_suff.swap(ws.all_suff_tmp);
+            for (int r : {ra, rb}) {
+                const int st = ws.r_start[r], l = ws.r_len[r];
+                for (int p = 0; p < l; ++p) {
+                    const int u = ws.route_nodes[st + p];
+                    ws.node_route[u] = r;
+                    ws.node_pos[u] = p;
+                }
+                rebuild_route_monoid(r);
             }
         };
 
@@ -764,7 +928,7 @@ public:
                                 ws.r_start[r] = new_s;
                             }
                             std::copy(ws.temp.begin(), ws.temp.begin() + n_, ws.route_nodes.begin());
-                            rebuild_all_lookup_and_monoids();
+                            rebuild_changed_pair(ru, rv);
                             ++ws.local_moves;
                             moved = improved = true;
                             on_move(MoveKind::inter_relocate, ru, rv, old_cu + old_cv, new_cu_rem + best_cv, ws);
@@ -817,7 +981,7 @@ public:
                                     ws.r_len[r] = out_off - new_s;
                                 }
                                 std::copy(ws.temp.begin(), ws.temp.begin() + n_, ws.route_nodes.begin());
-                                rebuild_all_lookup_and_monoids();
+                                rebuild_changed_pair(ru, rv);
                                 ++ws.local_moves;
                                 moved = improved = true;
                                 on_move(MoveKind::inter_2opt_star, ru, rv, old_cu + old_cv, nc_u + nc_v, ws);
@@ -830,15 +994,17 @@ public:
         }
 
 finish_vrptw:
+        // Use order[] as temporary giant-tour buffer so lookup_or_split() can safely use ws.temp[]!
         int pos = 0;
         for (int r = 0; r < ws.num_routes; ++r) {
             const int s = ws.r_start[r], l = ws.r_len[r];
-            for (int p = 0; p < l; ++p) ws.temp[pos++] = ws.route_nodes[s + p];
+            for (int p = 0; p < l; ++p) ws.order[pos++] = ws.route_nodes[s + p];
         }
         assert(pos == n_);
-        const double new_cost = split_cost({ws.temp.data(), std::size_t(n_)}, ws, false);
+        const int slot_idx = lookup_or_split({ws.order.data(), std::size_t(n_)}, ws);
+        const double new_cost = (slot_idx >= 0) ? ws.split_cache[std::size_t(slot_idx)].cost : ws.dp_v[n_];
         if (new_cost <= initial_cost) {
-            std::copy(ws.temp.begin(), ws.temp.begin() + n_, x.begin());
+            std::copy(ws.order.begin(), ws.order.begin() + n_, x.begin());
             cost = new_cost;
         } else {
             cost = initial_cost;

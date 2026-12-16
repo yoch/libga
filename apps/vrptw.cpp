@@ -120,6 +120,7 @@ int main(int argc, char** argv) {
             const double elapsed = std::chrono::duration<double>(ga::Budget::Clock::now() - start).count();
             const auto& ews = engine.workspace();
             std::cerr << std::setprecision(17) << "{\"cost\":" << penalized_cost
+                      << ",\"engine_cost\":" << engine.best_score()
                       << ",\"verified_cost\":" << verified_penalized_cost
                       << ",\"distance\":" << total_dist
                       << ",\"time_warp\":" << total_tw
@@ -131,6 +132,7 @@ int main(int argc, char** argv) {
                       << ",\"work\":" << budget.work
                       << ",\"children\":" << engine.stats.children
                       << ",\"split_calls\":" << ews.split_calls
+                      << ",\"split_cache_hits\":" << ews.split_cache_hits
                       << ",\"local_moves\":" << ews.local_moves
                       << ",\"loop_allocations\":" << loop_allocs << "}\n";
         }
