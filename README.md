@@ -55,7 +55,7 @@ ctest --test-dir build --output-on-failure
 | Multiple competing objectives (Pareto front approximation) | `ga::MoeaD` (MOEA/D-DE) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
 | Diverse repertoire of high-performing solutions across a behavior grid | `ga::MapElites` (Quality-Diversity) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
 
-> **Practical rule of thumb for Rank-GP surrogates**: on 150-evaluation benchmarks, total surrogate overhead is roughly **1 ms** for `SurrogateSepCmaEs` (breaks even around ~10 µs/eval), **5–6 ms** for `SurrogateLShade` (~50–100 µs/eval), and **42–46 ms** for `BayesOpt` (~0.5–1 ms/eval).
+> **Practical rule of thumb for Rank-GP surrogates**: on 150-evaluation benchmarks, total surrogate overhead is roughly **1.1 ms** for `SurrogateSepCmaEs`, **2.1–2.2 ms** for `SurrogateLShade` (with amortized refits every 4 evaluations), and **43–45 ms** for `BayesOpt`. At equal wall-clock time (`T = 150 × eval_cost`), surrogates already outperform non-surrogate baselines across 4/4 continuous benchmarks starting at **100 µs/evaluation** (and on 2/4 even at **10 µs/evaluation**).
 
 ---
 
@@ -174,13 +174,14 @@ Optional hooks are detected automatically at compile time: `improve()` (local se
 
 Full reproducible benchmark campaigns and integrity reports live in `docs/`:
 
-- **Large-scale TSP (up to 15,000 cities)**: the sparse spatial-grid mode uses **26.2 MB RSS** at 15,000 cities (less than the 35.6 MB dense matrix at 2,000 cities) while improving on multi-start Lin-Kernighan by **+1.29%** at 2,500 cities and **+0.71%** at 4,000 cities.
-- **VRPTW (Solomon)**: **5/5 feasible solutions** on `solomon50` (**+9.44%** over no-LS) and `solomon100` (**+24.96%**, best 1,517.8).
-- **Graph Coloring (GCP)**: **5/5 zero-conflict colorings** on `gcp-120-k10`, and **1.2** average conflicts on `gcp-dsjc140-k18` vs. 5.8 for TabuCol alone.
-- **Expensive black-box optimization (150 real evaluations)**: on coupled-oscillator inverse identification (`oscillator8`), `sa-lshade` reaches **`7.02e-5` MSE** vs. `8.85e-4` for `lshade` (**12× lower error**); on `rosenbrock10`, `sa-sepcma` reaches **42.1** vs. 318 for `lshade`.
-- **BM25F Ranking calibration (exact 200 real evaluations)**: `bo` (**0.9074**) and `sa-sepcma` (**0.9050**) outperform `sepcma` (0.8771), `lshade` (0.8586), and `brkga` (0.8046), with confirmed generalization on held-out queries.
+- **Large-scale TSP (up to 15,000 cities)**: the sparse spatial-grid mode uses **31.5 MB RSS** at 15,000 cities (less than the 36.3 MB dense matrix at 2,000 cities, building in **14.0 ms** on uniform points) while improving on multi-start Lin-Kernighan by **+1.37%** at 2,500 cities and **+0.72%** at 4,000 cities.
+- **VRPTW (Solomon)**: a content-verified 4-way Split cache (95.5% hit rate, bit-exact at fixed work) doubles throughput (**2.06×** full, **13.7×** no-LS) and achieves **5/5 feasible solutions** on `solomon50` (857.6) and `solomon100` (mean **1,519.3**, best 1,517.8).
+- **PFSP & Graph Coloring (GCP)**: cached-prefix/suffix Taillard DP + exact monotonic early-abort delivers **1.80×–2.28×** higher PFSP throughput (bit-exact at fixed work, cutting Taillard `ta081` 100×20 makespan from 6,321.8 to **6,279.6** with 2-pass cap); incremental GCP conflict tracking achieves **1.40×** higher TabuCol throughput on 500-vertex dense graphs (`21.0 → 15.7` conflicts) and **1.0** average conflicts on `gcp-dsjc140-k18` vs. 6.0 for TabuCol alone.
+- **Expensive black-box optimization (150 real evaluations)**: on `oscillator8`, `sa-lshade` reaches **`1.65e-4` MSE** vs. `8.85e-4` for `lshade`; on `ackley10`, `sa-lshade` reaches **1.89** vs. 4.33 for `lshade`; on `rosenbrock10`, `sa-sepcma` reaches **42.1** vs. 318 for `lshade`.
+- **BM25F Ranking calibration (exact 200 real evaluations)**: `bo` (**0.9074**) and `sa-sepcma` (**0.9050**) outperform `sepcma` (0.8771), `lshade` (0.8586), and `brkga` (0.8046); on 5-fold cross-validation (`40 train / 10 held-out test`), black-box `sa-sepcma` (**0.8871**) even edges out a white-box hyperplane coordinate-ascent baseline (0.8828) on unseen queries.
+- **Multi-Objective & Quality-Diversity**: `MoeaD` reaches **98.2%–99.3%** of exact analytical Pareto Hypervolume on ZDT1–ZDT3 & DTLZ2 (IGD+ `0.0038–0.0055`), and `MapElites` achieves **3.25×** higher QD-score than equal-budget random search on the 6-DOF planar arm.
 
-Detailed campaign reports: [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md).
+Detailed campaign reports: [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md).
 
 ---
 
@@ -197,6 +198,7 @@ ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_
 
 # 2. Report & witness integrity checks (headers, apps, tests, corpora, 130 recomputed witnesses)
 python3 -O benchmarks/v6/report.py --check
+python3 -O benchmarks/v6_1/report.py --check
 python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check
 python3 -O tests/test_report_integrity.py   # 43 tampering mutations rejected
 ```
