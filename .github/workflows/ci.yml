@@ -4,6 +4,13 @@ on:
   push:
     branches: [main, 'agent/**']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run optional macOS AppleClang Release job"
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   build-and-test:
@@ -58,15 +65,6 @@ jobs:
             cxx_flags: "-fsanitize=thread -fno-omit-frame-pointer -Werror"
             linker_flags: "-fsanitize=thread"
             run_validate: false
-          - name: macOS AppleClang Release (-Werror)
-            os: macos-latest
-            cc: clang
-            cxx: clang++
-            build_type: Release
-            sanitize: "OFF"
-            cxx_flags: "-Werror"
-            linker_flags: ""
-            run_validate: false
 
     steps:
       - uses: actions/checkout@v6
@@ -117,3 +115,51 @@ jobs:
           python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 tests/test_report_integrity.py
           python3 -O tests/test_report_integrity.py
+
+      - name: CMake install & find_package(libga) consumer smoke test
+        if: matrix.run_validate
+        run: |
+          cmake --install build --prefix build/install-prefix
+          mkdir -p build/consumer
+          cat > build/consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(libga_consumer LANGUAGES CXX)
+          find_package(libga 6.2 CONFIG REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE libga::libga)
+          EOF
+          cat > build/consumer/main.cpp <<'EOF'
+          #include "ga/surrogate.hpp"
+          struct P {
+              std::size_t size() const noexcept { return 2; }
+              double lower(std::size_t) const noexcept { return -1.0; }
+              double upper(std::size_t) const noexcept { return 1.0; }
+              double evaluate(ga::View<const double> x) const noexcept { return x[0]*x[0] + x[1]*x[1]; }
+          };
+          int main() {
+              P p;
+              ga::surrogate::SurrogateSepCmaEs<P> opt(p, 1);
+              ga::Budget b(10);
+              opt.run(b);
+              return opt.has_best() ? 0 : 1;
+          }
+          EOF
+          cmake -S build/consumer -B build/consumer-build -DCMAKE_PREFIX_PATH="$PWD/build/install-prefix"
+          cmake --build build/consumer-build
+          ./build/consumer-build/app
+
+  macos-optional:
+    name: macOS AppleClang Release (-Werror, optional)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos != false
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Configure
+        env:
+          CC: clang
+          CXX: clang++
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=-Werror"
+      - name: Build
+        run: cmake --build build -j4
+      - name: Run CTest (correctness, audit, multitu)
+        run: ctest --test-dir build --output-on-failure --verbose

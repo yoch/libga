@@ -55,9 +55,9 @@
     "apps/tsp.cpp": "cc85d08522692d3e9a0928fd23750e6edcf979cc9d6463ef293e033649665a3c",
     "apps/vrptw.cpp": "b05db986611e95a19bb2adca3e0cd01e0ce33e829cf8ddb2c01903542cf15b90"
   },
-  "scripts_digest": "66402439ea2920391d50d142a87dd3ae308322acc8c2b69053dfd24b242a2cff",
+  "scripts_digest": "b3baa04f862cb029f6852c650f45c4ac1ca4467e35b092d576a6f2212ca5788d",
   "scripts_sha256": {
-    "CMakeLists.txt": "e9c928da9ecaad0204a2927ce3fdb4ffaa52082727b7a238d6629689b738ad1e",
+    "CMakeLists.txt": "8a806e89d032c2c49d156b88de943bd09bb12d250b9d100c24bbf586dbff9179",
     "benchmarks/v6/eval.py": "b433f36cb87247ae17bfd34ce172d4ab93fdfde3aaca51f87ad5176ca242744a",
     "benchmarks/v6/report.py": "34ab271d26828b24c691b7b7e0d3961346ff150edfc139926e94db31caa24a9a",
     "tests/validate.py": "733f4a495ca625f9c1b61a5ac4c9ec38ea3da1d3cdf19dfcbe331483c95781b0",
@@ -70,5 +70,5 @@
     "tests/multitu_a.cpp": "66ffcbfcefa982285fe88b0c2e4eb203a2eb510b6135ef3f8c0780ae086bee49",
     "tests/multitu_b.cpp": "297fd03229ccbe765da232070673bdf325c1da29b633f8a8991bb6f5083e3be7"
   },
-  "sources_digest": "f7d32c453005a13633c359d2f3270b4ffcc66f72d62c4f5870dded9804acca50"
+  "sources_digest": "354e3e86d3d61e04c203dcf03c5e263111610c6791603c7ebae67179aadefa8c"
 }

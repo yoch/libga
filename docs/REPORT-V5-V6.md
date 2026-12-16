@@ -1,6 +1,6 @@
 # libga V5 + V6: Sparse TSP Scaling ($N \le 15{,}000$), sep-CMA-ES, MO/QD, Rank-GP Surrogates, and 5 New Applications (PFSP, VRPTW, GCP, Ranking, Surrogate)
 
-Built on top of **hardened V4** (Rounds 1 + 2 + Final), this generation extends `libga` to **10 CLI applications** and **3 surrogate-assisted engines** on the same machine (`macOS-27.2.1-arm64-arm-64bit-Mach-O`, `Apple clang version 21.0.0 (clang-2100.5.3.3)`, `Release -std=c++17 -O3 -Werror`), with **zero allocations inside the hot loop** verified on 100% of trials and end-to-end consistency verified across all sources (`headers`, `apps`, `tests`, scripts: `sources_digest: f7d32c453005a136`), all 6 declared binaries, all 8 corpora, canonical campaign manifests, and witness solutions independently recomputed in Python.
+Built on top of **hardened V4** (Rounds 1 + 2 + Final), this generation extends `libga` to **10 CLI applications** and **3 surrogate-assisted engines** on the same machine (`macOS-27.2.1-arm64-arm-64bit-Mach-O`, `Apple clang version 21.0.0 (clang-2100.5.3.3)`, `Release -std=c++17 -O3 -Werror`), with **zero allocations inside the hot loop** verified on 100% of trials and end-to-end consistency verified across all sources (`headers`, `apps`, `tests`, scripts: `sources_digest: 354e3e86d3d61e04`), all 6 declared binaries, all 8 corpora, canonical campaign manifests, and witness solutions independently recomputed in Python.
 
 ## V5 + V6 Features and Audit Hardening (Rounds 1 + 2)
 
@@ -20,8 +20,8 @@ Built on top of **hardened V4** (Rounds 1 + 2 + Final), this generation extends 
 
 | Instance | Cities | Budget | Multistart LK local | V5+V6 GA (gain %) | GPX2 successes | Allocs |
 |---|---:|---:|---:|---:|---:|---:|
-| `sparse-uniform-2500` | 2500 | 1.5 s × 3 | 373122.1 | **367977.1 (+1.379%)** | 457 | 0 |
-| `sparse-uniform-4000` | 4000 | 2.0 s × 3 | 469456.5 | **466042.6 (+0.727%)** | 322 | 0 |
+| `sparse-uniform-2500` | 2500 | 1.5 s × 3 | 373122.1 | **368042.1 (+1.361%)** | 439 | 0 |
+| `sparse-uniform-4000` | 4000 | 2.0 s × 3 | 469456.5 | **466055.5 (+0.724%)** | 309 | 0 |
 
 ## 2. New Combinatorial Solvers (PFSP, VRPTW, GCP — Independently Verified)
 
