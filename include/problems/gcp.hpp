@@ -264,7 +264,10 @@ public:
 
     // TabuCol local search with O(1) incremental conflict delta table adj_col[v * K + c].
     // Falls back to best tabu move if every candidate is tabu (prevents premature stalls on small K).
-    void improve(ga::Genes x, double& score, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+    // MoveObserver receives (iter, best_v, old_c, best_c, best_delta, cur_conf, best_conf, tenure, x, ws) after every move.
+    template<class MoveObserver>
+    void improve_observed(ga::Genes x, double& score, Workspace& ws, ga::Random& rng, ga::Budget& budget,
+                          MoveObserver&& on_move) const {
         if (!config_.local_search || budget.stopped()) {
             canonicalize(x, ws);
             score = evaluate(ga::readonly(x));
@@ -335,11 +338,17 @@ public:
                 best_conf = cur_conf;
                 std::copy(x.begin(), x.end(), ws.best_x.begin());
             }
+            on_move(iter, best_v, old_c, best_c, best_delta, cur_conf, best_conf, tenure, ga::readonly(x), ws);
         }
 
         std::copy(ws.best_x.begin(), ws.best_x.end(), x.begin());
         canonicalize(x, ws);
         score = double(best_conf);
+    }
+
+    void improve(ga::Genes x, double& score, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        improve_observed(x, score, ws, rng, budget,
+                         [](int, int, int, int, int, int, int, int, ga::ConstGenes, Workspace const&) noexcept {});
     }
     void improve(ga::Genes x, double& score, ga::Random& rng, ga::Budget& budget) {
         improve(x, score, default_ws_, rng, budget);

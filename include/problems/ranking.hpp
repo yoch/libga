@@ -109,11 +109,21 @@ public:
     double lower(std::size_t) const noexcept { return lo_; }
     double upper(std::size_t) const noexcept { return hi_; }
 
-    void decode_weights(ga::View<const double> keys, ga::View<double> weights_out) const noexcept {
-        for (std::size_t j = 0; j < f_; ++j) weights_out[j] = lo_ + keys[j] * (hi_ - lo_);
+    void decode_weights(ga::View<const double> keys, ga::View<double> weights_out) const {
+        if (keys.size != f_ || weights_out.size != f_)
+            throw std::invalid_argument("RankingCalibration::decode_weights dimension mismatch");
+        for (std::size_t j = 0; j < f_; ++j) {
+            if (!std::isfinite(keys[j])) throw std::domain_error("nonfinite RankingCalibration key");
+            weights_out[j] = lo_ + keys[j] * (hi_ - lo_);
+        }
     }
 
     double evaluate_ndcg(ga::View<const double> weights, Scratch& sc) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        if (weights.size != f_ || sc.scores.size() < std::size_t(max_docs_) || sc.order.size() < std::size_t(max_docs_))
+            throw std::invalid_argument("RankingCalibration::evaluate_ndcg dimension or Scratch mismatch");
         for (std::size_t j = 0; j < f_; ++j) {
             if (!std::isfinite(weights[j])) throw std::domain_error("nonfinite RankingCalibration weight");
         }
@@ -157,6 +167,8 @@ public:
 
     // Thread-safe Workspace BRKGA Decoder overload (used automatically by ga::real::BrkgaProblem)
     double decode(ga::View<const double> keys, Workspace& ws) const {
+        if (keys.size != f_ || ws.weights.size() < f_)
+            throw std::invalid_argument("RankingCalibration::decode dimension or Workspace mismatch");
         decode_weights(keys, {ws.weights.data(), f_});
         return evaluate_ndcg({ws.weights.data(), f_}, ws);
     }

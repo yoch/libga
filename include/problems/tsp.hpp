@@ -119,12 +119,16 @@ private:
         return int(sz);
     }
 
+    static double euclid_distance(double dx, double dy) noexcept {
+        const double m = std::max(std::abs(dx), std::abs(dy));
+        if (m == 0.0) return 0.0;
+        return (m > 1e-150 && m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+    }
+
 #ifndef GA_CODINGAME
     double pair_distance(int a, int b) const noexcept {
         if (a == b) return 0.0;
-        const double dx = points_[a].x - points_[b].x, dy = points_[a].y - points_[b].y;
-        const double m = std::max(std::abs(dx), std::abs(dy));
-        const double d = (m > 1e-150 && m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+        const double d = euclid_distance(points_[a].x - points_[b].x, points_[a].y - points_[b].y);
         return integer_distances_ ? std::floor(d + 0.5) : d;
     }
     const double* row_or_null(int u) const noexcept {
@@ -1386,9 +1390,7 @@ public:
 #endif
         {
             for (int i = 0; i < n_; ++i) for (int j = i + 1; j < n_; ++j) {
-                const double dx = points[i].x - points[j].x, dy = points[i].y - points[j].y;
-                const double m = std::max(std::abs(dx), std::abs(dy));
-                const double d = (m < 1e150) ? std::sqrt(dx * dx + dy * dy) : std::hypot(dx, dy);
+                const double d = euclid_distance(points[i].x - points[j].x, points[i].y - points[j].y);
                 if (!std::isfinite(d)) throw std::invalid_argument("overflowing TSP distance");
                 dist_[std::size_t(i) * n_ + j] = dist_[std::size_t(j) * n_ + i] = integer_distances ? std::floor(d + 0.5) : d;
             }

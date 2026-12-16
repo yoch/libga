@@ -33,8 +33,11 @@ struct VrptwConfig {
 //   cheaper than splitting; feasibility is reported explicitly).
 // - Associative O(1) Time-Warp Segment Monoid (Vidal et al., Operations Research 2013) with 64-bit loads
 //   and separate depot_start / depot_end (exact even when depot.service > 0 and depot.ready > 0).
-// - Bounded numeric domain (|coords|, |ready|, |due|, service, penalties <= 1e100) guaranteeing finite
-//   distances, monoid states, and penalized tour costs without overflow.
+// - Bounded numeric domain (|coords|, |ready|, |due|, service, penalties <= 1e100) with internal time-origin
+//   normalization anchored at depot.ready (t0 = depot.ready) and cancellation-safe monoid concatenation.
+//   Note: exact binary64 feasibility requires relative window span around depot.ready to remain
+//   representable alongside travel/service durations; simulate_route_dd() provides an independent 106-bit
+//   double-double forward verifier.
 // - True O(1) inter-route Relocate(1,0), Swap(1,1) and 2-opt* via per-route cached prefix/suffix monoid tables.
 // - Genuine Selective Route Exchange (SREX by angular sector) alternating with OX + directed-arc route-set distance.
 // Zero heap allocations inside run(); const-safe with Workspace for concurrent multi-thread sharing.
@@ -46,13 +49,50 @@ public:
         double dist = 0.0, dur = 0.0, tw = 0.0, E = 0.0, L = 0.0;
     };
 
+    enum class MoveKind { intra_relocate = 0, inter_relocate = 1, inter_swap = 2, inter_2opt_star = 3 };
+
+    struct DoubleDouble {
+        double hi = 0.0, lo = 0.0;
+        static DoubleDouble two_sum(double a, double b) noexcept {
+            const double s = a + b;
+            const double bb = s - a;
+            const double e = (a - (s - bb)) + (b - bb);
+            return {s, e};
+        }
+        static DoubleDouble add(DoubleDouble a, double b) noexcept {
+            DoubleDouble t = two_sum(a.hi, b);
+            t.lo += a.lo;
+            return two_sum(t.hi, t.lo);
+        }
+        static DoubleDouble add(DoubleDouble a, DoubleDouble b) noexcept {
+            DoubleDouble s = two_sum(a.hi, b.hi);
+            DoubleDouble t = two_sum(a.lo, b.lo);
+            s.lo += t.hi;
+            s = two_sum(s.hi, s.lo);
+            s.lo += t.lo;
+            return two_sum(s.hi, s.lo);
+        }
+        static DoubleDouble sub(DoubleDouble a, DoubleDouble b) noexcept {
+            return add(a, DoubleDouble{-b.hi, -b.lo});
+        }
+        static bool less(DoubleDouble a, DoubleDouble b) noexcept {
+            return (a.hi < b.hi) || (a.hi == b.hi && a.lo < b.lo);
+        }
+        static bool greater(DoubleDouble a, DoubleDouble b) noexcept {
+            return (a.hi > b.hi) || (a.hi == b.hi && a.lo > b.lo);
+        }
+        double to_double() const noexcept { return hi + lo; }
+    };
+
 private:
     struct Neighbor { int node; double dist; };
     int n_; // number of customers (1..n_; 0 is depot)
     int k_;
     int capacity_;
     VrptwConfig config_;
-    std::vector<VrptwNode> nodes_; // size n_ + 1 (index 0 = depot)
+    double time_origin_ = 0.0;
+    std::vector<VrptwNode> nodes_; // size n_ + 1 (index 0 = depot, original user coordinates/windows)
+    std::vector<double> rel_ready_, rel_due_; // time-origin normalized windows [ready - t0, due - t0]
     std::vector<double> dist_;     // (n_ + 1) x (n_ + 1)
     std::vector<Neighbor> near_;   // (n_ + 1) x k_
 
@@ -142,6 +182,8 @@ public:
         capacity_(capacity),
         config_(cfg),
         nodes_(n_ + 1),
+        rel_ready_(n_ + 1, 0.0),
+        rel_due_(n_ + 1, 0.0),
         dist_(std::size_t(n_ + 1) * (n_ + 1), 0.0),
         near_(std::size_t(n_ + 1) * k_),
         default_ws_(n_) {
@@ -159,6 +201,21 @@ public:
             nodes_[i + 1] = c;
         }
         const int V = n_ + 1;
+        // Shift time origin to depot.ready ONLY when shifting genuinely shrinks the maximum window magnitude
+        // (preserves exact uniform shift invariance 0..1e100 while never inflating small dates against an outlier -1e100).
+        double raw_max = 0.0, shift_max = 0.0;
+        for (int u = 0; u < V; ++u) {
+            raw_max = std::max(raw_max, std::max(std::abs(nodes_[u].ready), std::abs(nodes_[u].due)));
+            shift_max = std::max(shift_max, std::max(std::abs(nodes_[u].ready - depot.ready),
+                                                     std::abs(nodes_[u].due - depot.ready)));
+        }
+        time_origin_ = (shift_max < 0.5 * raw_max) ? depot.ready : 0.0;
+        for (int u = 0; u < V; ++u) {
+            rel_ready_[u] = nodes_[u].ready - time_origin_;
+            rel_due_[u] = nodes_[u].due - time_origin_;
+            if (!std::isfinite(rel_ready_[u]) || !std::isfinite(rel_due_[u]) || rel_due_[u] < rel_ready_[u])
+                throw std::invalid_argument("invalid VRPTW normalized time window");
+        }
         for (int i = 0; i < V; ++i) for (int j = i + 1; j < V; ++j) {
             const double d = std::hypot(nodes_[i].x - nodes_[j].x, nodes_[i].y - nodes_[j].y);
             if (!std::isfinite(d)) throw std::invalid_argument("overflowing VRPTW distance");
@@ -171,8 +228,8 @@ public:
                 const double* row = dist_.data() + std::size_t(u) * V;
                 std::partial_sort(cand.begin(), cand.begin() + k_ + 1, cand.end(), [&](int a, int b) {
                     if (a == u || b == u) return a == u && b != u;
-                    const double wa = row[a] + 0.25 * std::max(0.0, nodes_[a].ready - (nodes_[u].due + nodes_[u].service + row[a]));
-                    const double wb = row[b] + 0.25 * std::max(0.0, nodes_[b].ready - (nodes_[u].due + nodes_[u].service + row[b]));
+                    const double wa = row[a] + 0.25 * std::max(0.0, (rel_ready_[a] - rel_due_[u]) - (nodes_[u].service + row[a]));
+                    const double wb = row[b] + 0.25 * std::max(0.0, (rel_ready_[b] - rel_due_[u]) - (nodes_[u].service + row[b]));
                     return wa == wb ? a < b : wa < wb;
                 });
                 for (int q = 0; q < k_; ++q) near_[std::size_t(u) * k_ + q] = {cand[q + 1], row[cand[q + 1]]};
@@ -183,24 +240,41 @@ public:
     Workspace make_workspace() const { return Workspace(n_); }
     std::size_t size() const noexcept { return n_; }
     int capacity() const noexcept { return capacity_; }
+    double time_origin() const noexcept { return time_origin_; }
     const VrptwNode& node(int u) const noexcept { return nodes_[u]; }
     double distance_at(int a, int b) const noexcept { return dist_[std::size_t(a) * (n_ + 1) + b]; }
 
     Segment singleton(int u) const noexcept {
         const auto& nd = nodes_[u];
-        return Segment{u, u, std::int64_t(nd.demand), 0.0, nd.service, 0.0, nd.ready, nd.due};
+        return Segment{u, u, std::int64_t(nd.demand), 0.0, nd.service, 0.0, rel_ready_[u], rel_due_[u]};
     }
     // Depot return sentinel: 0 return service time so depot.service is not double-counted when closing a route.
     Segment depot_end() const noexcept {
-        return Segment{0, 0, 0, 0.0, 0.0, 0.0, nodes_[0].ready, nodes_[0].due};
+        return Segment{0, 0, 0, 0.0, 0.0, 0.0, rel_ready_[0], rel_due_[0]};
     }
 
     // Vidal O(1) associative concatenation of Segment A followed immediately by Segment B.
+    // Uses cancellation-safe window differences and direct B-delta clamping so E_new never undercuts A.E
+    // and L_new never cancels small windows against huge A.L.
     Segment concat(Segment const& A, Segment const& B) const noexcept {
         const double tau = distance_at(A.last, B.first);
         const double delta = A.dur - A.tw + tau;
-        const double d_wt = std::max(0.0, B.E - delta - A.L);
-        const double d_tw = std::max(0.0, A.E + delta - B.L);
+        const double d_wt = std::max(0.0, (B.E - A.L) - delta);
+        const double d_tw = std::max(0.0, (A.E - B.L) + delta);
+        double E_new, L_new;
+        if (d_wt > 0.0) {
+            E_new = A.L;
+            L_new = A.L;
+        } else if (d_tw > 0.0) {
+            E_new = A.E;
+            L_new = A.E;
+        } else {
+            const double be_shift = B.E - delta;
+            const double bl_shift = B.L - delta;
+            E_new = ((B.E - A.E) > delta) ? std::min(A.L, std::max(A.E, be_shift)) : A.E;
+            L_new = ((A.L - B.L) + delta > 0.0) ? std::max(A.E, std::min(A.L, bl_shift)) : A.L;
+            if (E_new > L_new) L_new = E_new;
+        }
         return Segment{
             A.first,
             B.last,
@@ -208,8 +282,8 @@ public:
             A.dist + B.dist + tau,
             A.dur + B.dur + tau + d_wt,
             A.tw + B.tw + d_tw,
-            std::max(B.E - delta, A.E) - d_wt,
-            std::min(B.L - delta, A.L) + d_tw
+            E_new,
+            L_new
         };
     }
 
@@ -218,33 +292,48 @@ public:
         return full_route.dist + config_.tw_penalty * full_route.tw + config_.cap_penalty * double(cap_excess);
     }
 
-    // Exact forward simulation oracle for unit-test verification against the O(1) Segment monoid.
-    Segment simulate_route_exact(const int* custs, int len) const noexcept {
-        Segment s = singleton(0);
-        double t = nodes_[0].ready + nodes_[0].service;
-        double total_d = 0.0, total_tw = 0.0;
+    // Independent 106-bit double-double forward route simulator (does NOT use the monoid).
+    // Preserves sub-ULP travel/service durations even across 1e16 absolute or relative time spans.
+    Segment simulate_route_dd(const int* custs, int len) const noexcept {
+        if (len <= 0) return Segment{0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        DoubleDouble t = DoubleDouble::add(DoubleDouble::two_sum(nodes_[0].ready, -time_origin_), nodes_[0].service);
+        DoubleDouble total_d{0.0, 0.0}, total_tw{0.0, 0.0};
         std::int64_t total_q = 0;
         int prev = 0;
         for (int i = 0; i < len; ++i) {
             const int u = custs[i];
             const double d = distance_at(prev, u);
-            total_d += d;
+            total_d = DoubleDouble::add(total_d, d);
             total_q += nodes_[u].demand;
-            double arr = t + d;
-            if (arr < nodes_[u].ready) arr = nodes_[u].ready;
-            if (arr > nodes_[u].due) { total_tw += (arr - nodes_[u].due); arr = nodes_[u].due; }
-            t = arr + nodes_[u].service;
+            DoubleDouble arr = DoubleDouble::add(t, d);
+            const DoubleDouble r_u = DoubleDouble::two_sum(nodes_[u].ready, -time_origin_);
+            const DoubleDouble d_u = DoubleDouble::two_sum(nodes_[u].due, -time_origin_);
+            if (DoubleDouble::less(arr, r_u)) arr = r_u;
+            if (DoubleDouble::greater(arr, d_u)) {
+                total_tw = DoubleDouble::add(total_tw, DoubleDouble::sub(arr, d_u));
+                arr = d_u;
+            }
+            t = DoubleDouble::add(arr, nodes_[u].service);
             prev = u;
         }
         const double d_back = distance_at(prev, 0);
-        total_d += d_back;
-        double arr0 = t + d_back;
-        if (arr0 > nodes_[0].due) total_tw += (arr0 - nodes_[0].due);
+        total_d = DoubleDouble::add(total_d, d_back);
+        const DoubleDouble arr0 = DoubleDouble::add(t, d_back);
+        const DoubleDouble d_0 = DoubleDouble::two_sum(nodes_[0].due, -time_origin_);
+        if (DoubleDouble::greater(arr0, d_0)) {
+            total_tw = DoubleDouble::add(total_tw, DoubleDouble::sub(arr0, d_0));
+        }
+        Segment s = singleton(0);
         s.last = 0;
         s.load = total_q;
-        s.dist = total_d;
-        s.tw = total_tw;
+        s.dist = total_d.to_double();
+        s.tw = total_tw.to_double();
         return s;
+    }
+
+    // Exact forward simulation oracle for unit-test verification against the O(1) Segment monoid.
+    Segment simulate_route_exact(const int* custs, int len) const noexcept {
+        return simulate_route_dd(custs, len);
     }
 
     bool valid(ga::ConstGenes x, Workspace& ws) const {
@@ -378,8 +467,8 @@ public:
         if (n_ <= 2) return;
         if (ordinal == 0) {
             std::sort(x.begin(), x.end(), [&](int a, int b) {
-                const double ka = 0.5 * (nodes_[a].ready + nodes_[a].due);
-                const double kb = 0.5 * (nodes_[b].ready + nodes_[b].due);
+                const double ka = 0.5 * (rel_ready_[a] + rel_due_[a]);
+                const double kb = 0.5 * (rel_ready_[b] + rel_due_[b]);
                 return ka == kb ? a < b : ka < kb;
             });
             return;
@@ -400,7 +489,7 @@ public:
                 const Segment nxt = concat(cur, singleton(u));
                 const Segment closed = concat(nxt, dep_e);
                 if (closed.tw > 1e-9) continue;
-                const double urgency = nodes_[u].due - (cur.E + cur.dur - cur.tw + distance_at(cur.last, u));
+                const double urgency = rel_due_[u] - (cur.E + cur.dur - cur.tw + distance_at(cur.last, u));
                 const double score = distance_at(cur.last, u) + 0.35 * std::max(0.0, urgency);
                 if (score < sc1) { sc2 = sc1; best2 = best1; sc1 = score; best1 = u; }
                 else if (score < sc2) { sc2 = score; best2 = u; }
@@ -408,7 +497,7 @@ public:
             if (best1 < 0) {
                 cur = dep_s;
                 for (int u = 1; u <= n_; ++u) if (ws.seen[u] != st) {
-                    const double score = nodes_[u].due + 0.5 * distance_at(0, u);
+                    const double score = rel_due_[u] + 0.5 * distance_at(0, u);
                     if (best1 < 0 || score < sc1) { sc2 = sc1; best2 = best1; sc1 = score; best1 = u; }
                     else if (best2 < 0 || score < sc2) { sc2 = score; best2 = u; }
                 }
@@ -528,7 +617,10 @@ public:
 
     // Intra-route 1-customer relocation + TRUE O(1) inter-route Relocate(1,0), Swap(1,1) and 2-opt*
     // using per-route cached prefix/suffix monoid tables (rebuilt only when routes change).
-    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+    // MoveObserver receives (MoveKind, r1, r2, old_pair_cost, new_pair_cost, ws) after every accepted move.
+    template<class MoveObserver>
+    void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
+                          MoveObserver&& on_move) const {
         if (!config_.local_search || n_ < 2 || budget.stopped()) {
             cost = split_cost(ga::readonly(x), ws, false);
             return;
@@ -545,7 +637,7 @@ public:
             for (int p = 0; p < l; ++p) pref[p + 1] = concat(pref[p], singleton(ws.route_nodes[st + p]));
             suff[l] = dep_e;
             for (int p = l - 1; p >= 0; --p) suff[p] = concat(singleton(ws.route_nodes[st + p]), suff[p + 1]);
-            ws.r_seg[r] = concat(pref[l], dep_e);
+            ws.r_seg[r] = (l == 0) ? Segment{0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0} : concat(pref[l], dep_e);
         };
 
         auto rebuild_all_lookup_and_monoids = [&]() noexcept {
@@ -564,6 +656,7 @@ public:
         };
 
         for (int i = 0; i < n_; ++i) ws.order[i] = i + 1;
+        rebuild_all_lookup_and_monoids();
         bool improved = true;
         int passes = 0;
 
@@ -589,27 +682,32 @@ public:
                     const Segment su = singleton(u);
                     int best_pos = -1;
                     double best_c = base_c - 1e-10;
-                    Segment win_seg = ws.r_seg[r];
                     for (int pos = 0; pos <= l - 1; ++pos) {
                         if (pos == i) continue;
                         if (!budget.tick()) goto finish_vrptw;
                         const Segment cand = concat(concat(ws.pref_tmp[pos], su), ws.suff_tmp[pos]);
                         const double cc = route_penalized_cost(cand);
-                        if (cc < best_c) { best_c = cc; best_pos = pos; win_seg = cand; }
+                        if (cc < best_c) { best_c = cc; best_pos = pos; }
                     }
                     if (best_pos >= 0) {
+                        const double old_c = base_c;
                         for (int p = 0; p < best_pos; ++p) ws.route_nodes[st + p] = ws.temp[p];
                         ws.route_nodes[st + best_pos] = u;
                         for (int p = best_pos; p < l - 1; ++p) ws.route_nodes[st + p + 1] = ws.temp[p];
-                        ws.r_seg[r] = win_seg;
+                        for (int p = 0; p < l; ++p) {
+                            const int w = ws.route_nodes[st + p];
+                            ws.node_route[w] = r;
+                            ws.node_pos[w] = p;
+                        }
+                        rebuild_route_monoid(r);
                         base_c = best_c;
                         ++ws.local_moves;
                         improved = true;
+                        on_move(MoveKind::intra_relocate, r, -1, old_c, best_c, ws);
                         break;
                     }
                 }
             }
-            rebuild_all_lookup_and_monoids();
 
             // 2. Inter-route Relocate(1,0), Swap(1,1) and 2-opt* evaluated in strict O(1) per candidate!
             for (int idx = 0; idx < n_ && !budget.stopped(); ++idx) {
@@ -669,6 +767,7 @@ public:
                             rebuild_all_lookup_and_monoids();
                             ++ws.local_moves;
                             moved = improved = true;
+                            on_move(MoveKind::inter_relocate, ru, rv, old_cu + old_cv, new_cu_rem + best_cv, ws);
                             break;
                         }
                     }
@@ -688,6 +787,7 @@ public:
                             rebuild_route_monoid(rv);
                             ++ws.local_moves;
                             moved = improved = true;
+                            on_move(MoveKind::inter_swap, ru, rv, old_cu + old_cv, nc_u + nc_v, ws);
                             break;
                         }
                     }
@@ -720,6 +820,7 @@ public:
                                 rebuild_all_lookup_and_monoids();
                                 ++ws.local_moves;
                                 moved = improved = true;
+                                on_move(MoveKind::inter_2opt_star, ru, rv, old_cu + old_cv, nc_u + nc_v, ws);
                                 break;
                             }
                         }
@@ -742,6 +843,10 @@ finish_vrptw:
         } else {
             cost = initial_cost;
         }
+    }
+
+    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        improve_observed(x, cost, ws, rng, budget, [](MoveKind, int, int, double, double, Workspace const&) noexcept {});
     }
     void improve(ga::Genes x, double& cost, ga::Random& rng, ga::Budget& budget) {
         improve(x, cost, default_ws_, rng, budget);

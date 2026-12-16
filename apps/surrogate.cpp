@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("unknown benchmark: " + benchmark);
         }
 
-        std::cout << std::setprecision(12) << best_sc << '\n';
+        std::cout << std::setprecision(17) << best_sc << '\n';
         for (std::size_t j = 0; j < best_x.size(); ++j) {
             if (j) std::cout << ' ';
             std::cout << best_x[j];

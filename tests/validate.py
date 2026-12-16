@@ -311,6 +311,12 @@ if True:
                 assert arr <= vrows[0][3] + 1e-9
         assert qload <= 20
     assert len(vseen) == 8 and abs(vdist_ver - vdist_rep) < 1e-6
+    # R2-VRPTW-01 CLI check: [1e16, 1e16] with 0.25 travel must report infeasible with exact time_warp == 0.5
+    v_shift = subprocess.run([str(build / 'vrptw'), '--seed', '1', '--work', '50', '--json'],
+                             input="1 1\n0 0 1e16 1e16 0\n0.25 0 1 1e16 1e16 0\n",
+                             capture_output=True, text=True, check=True)
+    vs_st = json.loads(v_shift.stderr)
+    assert vs_st['feasible'] is False and abs(vs_st['time_warp'] - 0.5) < 1e-9 and vs_st['capacity_excess'] == 0
     result['vrptw_check'] = {'customers': 8, 'distance': vdist_ver, 'routes': vnr, 'time_warp': 0.0, 'deterministic': True, 'loop_allocations': 0}
 
 assert (build / 'gcp').exists()

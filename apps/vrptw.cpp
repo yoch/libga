@@ -83,15 +83,31 @@ int main(int argc, char** argv) {
         auto ws = problem.make_workspace();
         if (!problem.valid(engine.best(), ws)) throw std::logic_error("invalid VRPTW giant tour");
         const double penalized_cost = problem.decode_routes(engine.best(), ws);
-        double total_dist = 0.0, total_tw = 0.0;
+
+        // Independent 106-bit double-double forward verification of every decoded route (does NOT trust the monoid).
+        double total_dist = 0.0, total_tw = 0.0, monoid_tw = 0.0;
         std::int64_t total_cap_excess = 0;
+        std::vector<unsigned char> seen_cust(std::size_t(n + 1), 0);
+        int seen_cnt = 0;
         for (int r = 0; r < ws.num_routes; ++r) {
-            total_dist += ws.r_seg[r].dist;
-            total_tw += ws.r_seg[r].tw;
-            if (ws.r_seg[r].load > std::int64_t(problem.capacity()))
-                total_cap_excess += ws.r_seg[r].load - std::int64_t(problem.capacity());
+            const int s = ws.r_start[r], l = ws.r_len[r];
+            for (int p = 0; p < l; ++p) {
+                const int u = ws.route_nodes[s + p];
+                if (u < 1 || u > n || seen_cust[u]) throw std::logic_error("VRPTW decoded routes missing/duplicate customer");
+                seen_cust[u] = 1;
+                ++seen_cnt;
+            }
+            const auto sim = problem.simulate_route_dd(ws.route_nodes.data() + s, l);
+            total_dist += sim.dist;
+            total_tw += sim.tw;
+            monoid_tw += ws.r_seg[r].tw;
+            if (sim.load > std::int64_t(problem.capacity()))
+                total_cap_excess += sim.load - std::int64_t(problem.capacity());
         }
+        if (seen_cnt != n) throw std::logic_error("VRPTW decoded routes do not cover all customers");
         const bool feasible = (total_cap_excess == 0 && total_tw <= 1e-9);
+        const double verified_penalized_cost = total_dist + vrptw_cfg.tw_penalty * total_tw
+                                             + vrptw_cfg.cap_penalty * double(total_cap_excess);
 
         std::cout << std::setprecision(12) << total_dist << ' ' << ws.num_routes << ' ' << total_tw << '\n';
         for (int r = 0; r < ws.num_routes; ++r) {
@@ -104,8 +120,10 @@ int main(int argc, char** argv) {
             const double elapsed = std::chrono::duration<double>(ga::Budget::Clock::now() - start).count();
             const auto& ews = engine.workspace();
             std::cerr << std::setprecision(17) << "{\"cost\":" << penalized_cost
+                      << ",\"verified_cost\":" << verified_penalized_cost
                       << ",\"distance\":" << total_dist
                       << ",\"time_warp\":" << total_tw
+                      << ",\"monoid_time_warp\":" << monoid_tw
                       << ",\"capacity_excess\":" << total_cap_excess
                       << ",\"feasible\":" << (feasible ? "true" : "false")
                       << ",\"routes\":" << ws.num_routes

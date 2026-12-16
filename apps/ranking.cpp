@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("unknown ranking solver: " + solver);
         }
 
-        std::cout << std::setprecision(12) << best_ndcg << '\n';
+        std::cout << std::setprecision(17) << best_ndcg << '\n';
         for (int j = 0; j < F; ++j) {
             if (j) std::cout << ' ';
             std::cout << best_w[j];
