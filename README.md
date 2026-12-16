@@ -55,7 +55,7 @@ ctest --test-dir build --output-on-failure
 | Multiple competing objectives (Pareto front approximation) | `ga::MoeaD` (MOEA/D-DE) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
 | Diverse repertoire of high-performing solutions across a behavior grid | `ga::MapElites` (Quality-Diversity) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
 
-> **Practical rule of thumb for Rank-GP surrogates**: on 150-evaluation benchmarks, total surrogate overhead is roughly **1 ms** for `SurrogateSepCmaEs` (breaks even around ~10 µs/eval), **5–6 ms** for `SurrogateLShade` (~50–100 µs/eval), and **42–46 ms** for `BayesOpt` (~0.5–1 ms/eval).
+> **Practical rule of thumb for Rank-GP surrogates**: on 150-evaluation benchmarks, total surrogate overhead is roughly **1.1 ms** for `SurrogateSepCmaEs`, **2.1–2.2 ms** for `SurrogateLShade` (amortized refit every 4 evaluations), and **42–44 ms** for `BayesOpt`. Both trace-based break-even estimates and direct wall-clock timed validation (`T = 150 × eval_cost`, calibrated busy-wait objective) show surrogates outperforming non-surrogate baselines across **4/4** benchmarks starting at **100 µs/evaluation** (and on 3/3 tested benchmarks in direct timing even at **10 µs/evaluation**; see [V6.1 Report](docs/REPORT-V6-1.md)).
 
 ---
 
@@ -174,13 +174,14 @@ Optional hooks are detected automatically at compile time: `improve()` (local se
 
 Full reproducible benchmark campaigns and integrity reports live in `docs/`:
 
-- **Large-scale TSP (up to 15,000 cities)**: the sparse spatial-grid mode uses **26.2 MB RSS** at 15,000 cities (less than the 35.6 MB dense matrix at 2,000 cities) while improving on multi-start Lin-Kernighan by **+1.29%** at 2,500 cities and **+0.71%** at 4,000 cities.
-- **VRPTW (Solomon)**: **5/5 feasible solutions** on `solomon50` (**+9.44%** over no-LS) and `solomon100` (**+24.96%**, best 1,517.8).
-- **Graph Coloring (GCP)**: **5/5 zero-conflict colorings** on `gcp-120-k10`, and **1.2** average conflicts on `gcp-dsjc140-k18` vs. 5.8 for TabuCol alone.
-- **Expensive black-box optimization (150 real evaluations)**: on coupled-oscillator inverse identification (`oscillator8`), `sa-lshade` reaches **`7.02e-5` MSE** vs. `8.85e-4` for `lshade` (**12× lower error**); on `rosenbrock10`, `sa-sepcma` reaches **42.1** vs. 318 for `lshade`.
-- **BM25F Ranking calibration (exact 200 real evaluations)**: `bo` (**0.9074**) and `sa-sepcma` (**0.9050**) outperform `sepcma` (0.8771), `lshade` (0.8586), and `brkga` (0.8046), with confirmed generalization on held-out queries.
+- **Large-scale TSP (up to 15,000 cities)**: the sparse spatial-grid mode uses **31.5 MiB RSS** at 15,000 cities (less than the 36.3 MiB dense matrix at 2,000 cities, building in **12.6 ms** on uniform points) while improving on multi-start Lin-Kernighan by **+1.37%** at 2,500 cities and **+0.72%** at 4,000 cities.
+- **VRPTW (Solomon)**: a deterministic content-verified 4-way Split cache (95.4%–97.3% hit rate, exact fixed-work equivalence) delivers **1.87×–2.12×** full paired throughput (**14.3×** no-LS) and achieves **5/5 feasible solutions** on `solomon50` (857.6) and `solomon100` (mean **1,518.9**).
+- **PFSP & Graph Coloring (GCP)**: cached-prefix/suffix Taillard DP + exact monotonic early-abort delivers **1.63×–2.06×** higher PFSP kernel throughput vs `--no-swap` (**1.84×–2.34×** vs historical default, cutting Taillard `ta081` 100×20 makespan from 6,321.4 to **6,276.8** with 2-pass cap); incremental GCP conflict tracking achieves **1.41×** higher end-to-end TabuCol throughput on 500-vertex dense graphs (`20.0 → 15.0` conflicts) and up to **9×** pure scan speedup at 1% conflict density.
+- **Expensive black-box optimization (150 real evaluations)**: on `oscillator8`, `sa-lshade` reaches **`1.65e-4` MSE** vs. `8.85e-4` for `lshade`; on `ackley10`, `sa-lshade` reaches **1.89** vs. 4.33 for `lshade`; on `rosenbrock10`, `sa-sepcma` reaches **42.1** vs. 318 for `lshade`.
+- **BM25F Ranking calibration (exact 200 real evaluations)**: `bo` (**0.9074**) and `sa-sepcma` (**0.9050**) outperform `sepcma` (0.8771), `lshade` (0.8586), and `brkga` (0.8046); on 5-fold cross-validation (`40 train / 10 held-out test`), black-box `sa-sepcma` (**0.8871**) matches a white-box heuristic coordinate-ascent baseline (`0.8828`, paired diff `+0.0044`, 95% query-level bootstrap CI `[-0.0077, +0.0163]`) on held-out queries from the corpus.
+- **Multi-Objective & Quality-Diversity**: `MoeaD` reaches **98.1%–99.3%** of analytical continuous Pareto Hypervolume on 10D ZDT1–ZDT3 & DTLZ2 (IGD+ `0.0038–0.0055`), and `MapElites` achieves **3.25×** higher QD-score than equal-budget random search on the 6-DOF planar arm.
 
-Detailed campaign reports: [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md).
+Detailed campaign reports: [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md).
 
 ---
 
@@ -197,8 +198,9 @@ ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_
 
 # 2. Report & witness integrity checks (headers, apps, tests, corpora, 130 recomputed witnesses)
 python3 -O benchmarks/v6/report.py --check
+python3 -O benchmarks/v6_1/report.py --check
 python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check
-python3 -O tests/test_report_integrity.py   # 43 tampering mutations rejected
+python3 -O tests/test_report_integrity.py   # 63 tampering mutations rejected (30 V5+V6 + 13 V4 + 20 V6.1)
 ```
 
 ---
@@ -242,5 +244,7 @@ codingame/      Historical single-file TSP exports
 - **`MaxSat::evaluate()`**: returns the lexicographic `MaxSatCost` struct (minimized by `Engine<MaxSat, Objective::minimize>`) instead of a `double` (use `satisfied_weight()` / `satisfied_weight_int()` for satisfied weight).
 - **`ga/alloc_tracker.hpp`**: requires `#define GA_ALLOC_TRACKER_IMPLEMENTATION` in exactly one translation unit to install global `operator new`/`delete` overrides.
 - **`Workspace`**: hooks on any problem defining `struct Workspace` must be `const` (legacy problems without `Workspace` remain mutable).
+- **`RankGpModel::ready()` vs `fresh()` (V6.1)**: `add_sample()` now preserves the last immutable fitted snapshot for amortized refits; `ready()` returns `true` whenever a valid (possibly slightly stale) snapshot exists, while `fresh()` returns `true` strictly when zero new samples arrived since `fit()`.
+- **`PfspConfig::swap_polish` (V6.1)**: default changed from `true` to `false` because adjacent swaps are already a subset of exhaustive 1-job insertion (`--swap` restores the historical adjacent-swap pass).
 
 </details>

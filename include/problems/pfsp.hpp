@@ -12,10 +12,11 @@ namespace problems {
 
 struct PfspConfig {
     int ig_destruction = 4;       // Number of jobs removed/reinserted in Ruiz-Stuetzle Iterated Greedy
-    bool local_search = true;     // Taillard O(n*m)-per-job Iterative Insertion Local Search
-    bool swap_polish = true;      // Adjacent swap polish
+    bool local_search = true;     // Cached-prefix/suffix Taillard O(n*m)-per-job Insertion Local Search
+    bool swap_polish = false;     // Legacy adjacent swap polish (subsumed by exhaustive 1-job insertion; disabled by default)
     bool sjox_crossover = true;   // Similar Job Order Crossover (SJOX)
     double mutation = 0.25;
+    int max_ls_passes = 0;        // 0 = full convergence; >0 = cap insertion LS passes per offspring
 };
 
 // Permutation Flowshop Scheduling Problem (PFSP, Taillard instances: minimize makespan C_max):
@@ -33,8 +34,8 @@ class Pfsp {
 
 public:
     struct Workspace {
-        std::vector<int> heads, tails, comp;
-        std::vector<int> seq, order, removed;
+        std::vector<int> heads, tails, full_heads, full_tails, comp;
+        std::vector<int> seq, pos_of, order, removed;
         std::vector<std::uint32_t> seen;
         std::uint32_t stamp = 1;
         std::uint64_t insert_evals = 0, local_moves = 0, ig_kicks = 0;
@@ -42,8 +43,10 @@ public:
         Workspace(int n, int m) :
             heads(std::size_t(n + 2) * m, 0),
             tails(std::size_t(n + 2) * m, 0),
+            full_heads(std::size_t(n + 2) * m, 0),
+            full_tails(std::size_t(n + 2) * m, 0),
             comp(m, 0),
-            seq(n + 1, 0), order(n, 0), removed(n, 0), seen(n, 0) {}
+            seq(n + 1, 0), pos_of(n, 0), order(n, 0), removed(n, 0), seen(n, 0) {}
     };
 
 private:
@@ -51,7 +54,8 @@ private:
 
     static int validate_dims(int n, int m, std::size_t sz, PfspConfig const& cfg) {
         if (n < 1 || n > 2000 || m < 1 || m > 500 || sz != std::size_t(n) * m ||
-            cfg.ig_destruction < 0 || !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
+            cfg.ig_destruction < 0 || cfg.max_ls_passes < 0 ||
+            !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
             throw std::invalid_argument("invalid PFSP dimensions or configuration");
         return n;
     }
@@ -277,37 +281,156 @@ public:
         }
     }
 
-    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+    // MoveObserver (ProbeObserver) receives (u, old_pos, best_pos, old_cmax, new_cmax, examined_pos, pruned_pos, ws)
+    // right after each job insertion probe is evaluated & applied (and its cached full_heads/full_tails updated).
+    template<class ProbeObserver>
+    void improve_observed(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget,
+                          ProbeObserver&& on_probe) const {
         if (!config_.local_search || n_ < 2 || budget.stopped()) {
             cost = double(makespan(x.data, n_, ws));
             return;
         }
-        int best_cmax = makespan(x.data, n_, ws);
         std::copy(x.begin(), x.end(), ws.seq.begin());
         std::iota(ws.order.begin(), ws.order.end(), 0);
 
+        // Maintain exact forward heads full_heads[0..n-1] and backward tails full_tails[0..n] of ws.seq.
+        // Probing any job at old_pos reuses full_heads[0..old_pos-1] and full_tails[old_pos+1..n],
+        // cutting head+tail DP rows strictly in half (n-1 instead of 2*(n-1)) with zero sequence copy on misses.
+        auto rebuild_full_dp = [&](int head_from, int tail_from) noexcept {
+            for (int p = head_from; p < n_; ++p) {
+                const int job = ws.seq[p];
+                ws.pos_of[job] = p;
+                const int* pj = job_row(job);
+                int* eh = ws.full_heads.data() + std::size_t(p) * m_;
+                const int* eprev = (p > 0) ? (ws.full_heads.data() + std::size_t(p - 1) * m_) : nullptr;
+                int prev_m = 0;
+                for (int j = 0; j < m_; ++j) {
+                    const int up = eprev ? eprev[j] : 0;
+                    const int val = (up > prev_m ? up : prev_m) + pj[j];
+                    eh[j] = val;
+                    prev_m = val;
+                }
+            }
+            if (tail_from >= n_ - 1) {
+                std::fill(ws.full_tails.begin() + std::size_t(n_) * m_,
+                          ws.full_tails.begin() + std::size_t(n_ + 1) * m_, 0);
+                tail_from = n_ - 1;
+            }
+            for (int p = tail_from; p >= 0; --p) {
+                const int* pj = job_row(ws.seq[p]);
+                int* qt = ws.full_tails.data() + std::size_t(p) * m_;
+                const int* qnext = ws.full_tails.data() + std::size_t(p + 1) * m_;
+                int next_m = 0;
+                for (int j = m_ - 1; j >= 0; --j) {
+                    const int dn = qnext[j];
+                    const int val = (dn > next_m ? dn : next_m) + pj[j];
+                    qt[j] = val;
+                    next_m = val;
+                }
+            }
+        };
+
+        rebuild_full_dp(0, n_ - 1);
+        int best_cmax = ws.full_heads[std::size_t(n_ - 1) * m_ + (m_ - 1)];
+
+        const int L = n_ - 1;
         bool improved = true;
+        int passes = 0;
         while (improved && !budget.stopped()) {
+            if (config_.max_ls_passes > 0 && passes >= config_.max_ls_passes) break;
+            ++passes;
             improved = false;
             rng.shuffle(ws.order.data(), std::size_t(n_));
             for (int idx = 0; idx < n_; ++idx) {
                 if (!budget.tick()) goto finish_pfsp;
+                ++ws.insert_evals;
                 const int u = ws.order[idx];
-                int old_pos = 0;
-                while (old_pos < n_ && ws.seq[old_pos] != u) ++old_pos;
-                for (int t = old_pos; t + 1 < n_; ++t) ws.seq[t] = ws.seq[t + 1];
+                const int old_pos = ws.pos_of[u];
+                const int* pu = job_row(u);
 
-                int new_pos = old_pos;
-                const int cand_cmax = taillard_best_insert(ws.seq.data(), n_ - 1, u, ws, &new_pos);
-                if (cand_cmax < best_cmax) {
-                    best_cmax = cand_cmax;
+                // 1. Recompute only suffix forward heads e[old_pos .. L-1] of seq \ {u}
+                for (int p = old_pos; p < L; ++p) {
+                    const int* pj = job_row(ws.seq[p + 1]);
+                    int* eh = ws.heads.data() + std::size_t(p) * m_;
+                    const int* eprev = (p == 0) ? nullptr
+                                     : ((p == old_pos) ? (ws.full_heads.data() + std::size_t(old_pos - 1) * m_)
+                                                       : (ws.heads.data() + std::size_t(p - 1) * m_));
+                    int prev_m = 0;
+                    for (int j = 0; j < m_; ++j) {
+                        const int up = eprev ? eprev[j] : 0;
+                        const int val = (up > prev_m ? up : prev_m) + pj[j];
+                        eh[j] = val;
+                        prev_m = val;
+                    }
+                }
+
+                // 2. Recompute only prefix backward tails q[old_pos-1 .. 0] of seq \ {u}
+                for (int p = old_pos - 1; p >= 0; --p) {
+                    const int* pj = job_row(ws.seq[p]);
+                    int* qt = ws.tails.data() + std::size_t(p) * m_;
+                    const int* qnext = (p == old_pos - 1) ? (ws.full_tails.data() + std::size_t(old_pos + 1) * m_)
+                                                          : (ws.tails.data() + std::size_t(p + 1) * m_);
+                    int next_m = 0;
+                    for (int j = m_ - 1; j >= 0; --j) {
+                        const int dn = qnext[j];
+                        const int val = (dn > next_m ? dn : next_m) + pj[j];
+                        qt[j] = val;
+                        next_m = val;
+                    }
+                }
+
+                // 3. Exact insertion scan across pos = 0 .. L with exact monotonic lower-bound early abort
+                const int old_cmax = best_cmax;
+                int cand_best = best_cmax;
+                int best_pos = -1;
+                int examined_pos = 0, pruned_pos = 0;
+                for (int pos = 0; pos <= L; ++pos) {
+                    if (pos == old_pos) continue;
+                    ++examined_pos;
+                    const int* eprev = (pos == 0) ? nullptr
+                                     : ((pos - 1 < old_pos) ? (ws.full_heads.data() + std::size_t(pos - 1) * m_)
+                                                            : (ws.heads.data() + std::size_t(pos - 1) * m_));
+                    const int* qt = (pos < old_pos) ? (ws.tails.data() + std::size_t(pos) * m_)
+                                                    : (ws.full_tails.data() + std::size_t(pos + 1) * m_);
+                    int prev_f = 0;
+                    int cmax = 0;
+                    bool pruned = false, early_aborted = false;
+                    for (int j = 0; j < m_; ++j) {
+                        const int up = eprev ? eprev[j] : 0;
+                        const int fj = (up > prev_f ? up : prev_f) + pu[j];
+                        prev_f = fj;
+                        const int path_len = fj + qt[j];
+                        if (path_len >= cand_best) {
+                            pruned = true;
+                            early_aborted = (j + 1 < m_);
+                            break;
+                        }
+                        if (path_len > cmax) cmax = path_len;
+                    }
+                    if (early_aborted) {
+                        ++pruned_pos;
+                    }
+                    if (!pruned) {
+                        cand_best = cmax;
+                        best_pos = pos;
+                    }
+                }
+
+                if (best_pos >= 0) {
+                    if (best_pos < old_pos) {
+                        for (int t = old_pos; t > best_pos; --t) ws.seq[t] = ws.seq[t - 1];
+                        ws.seq[best_pos] = u;
+                        rebuild_full_dp(best_pos, old_pos);
+                    } else {
+                        for (int t = old_pos; t < best_pos; ++t) ws.seq[t] = ws.seq[t + 1];
+                        ws.seq[best_pos] = u;
+                        rebuild_full_dp(old_pos, best_pos);
+                    }
+                    best_cmax = cand_best;
                     improved = true;
                     ++ws.local_moves;
-                } else if (new_pos != old_pos) {
-                    for (int t = new_pos; t + 1 < n_; ++t) ws.seq[t] = ws.seq[t + 1];
-                    for (int t = n_ - 1; t > old_pos; --t) ws.seq[t] = ws.seq[t - 1];
-                    ws.seq[old_pos] = u;
                 }
+                on_probe(u, old_pos, best_pos, old_cmax, best_cmax, examined_pos, pruned_pos, ws);
             }
             if (!improved && config_.swap_polish && n_ >= 3 && !budget.stopped()) {
                 for (int i = 0; i + 1 < n_; ++i) {
@@ -318,6 +441,7 @@ public:
                         best_cmax = sc;
                         improved = true;
                         ++ws.local_moves;
+                        rebuild_full_dp(i, i + 1);
                     } else {
                         std::swap(ws.seq[i], ws.seq[i + 1]);
                     }
@@ -327,6 +451,10 @@ public:
 finish_pfsp:
         std::copy(ws.seq.begin(), ws.seq.begin() + n_, x.begin());
         cost = double(best_cmax);
+    }
+    void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
+        improve_observed(x, cost, ws, rng, budget,
+                         [](int, int, int, int, int, int, int, Workspace const&) noexcept {});
     }
     void improve(ga::Genes x, double& cost, ga::Random& rng, ga::Budget& budget) {
         improve(x, cost, default_ws_, rng, budget);

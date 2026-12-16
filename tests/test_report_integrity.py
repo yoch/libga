@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Unified mutation test suite verifying both benchmarks/v6/report.py (live) and benchmarks/v4/report.py (--frozen)
-catch tampering/staleness even under `python3 -O`."""
+"""Unified mutation test suite verifying benchmarks/v6/report.py (live), benchmarks/v4/report.py (--frozen),
+and benchmarks/v6_1/report.py (live) catch tampering/staleness even under `python3 -O`."""
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -9,7 +9,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 def make_sandbox(td: Path) -> Path:
     sb = td / 'repo'
-    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v6', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
+    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
     (sb / 'tests').mkdir(parents=True, exist_ok=True)
     for tfile in ('validate.py', 'test.cpp', 'audit_test.cpp', 'multitu_a.cpp', 'multitu_b.cpp'):
@@ -20,6 +20,11 @@ def make_sandbox(td: Path) -> Path:
 
 def run_v6_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess:
     cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v6/report.py'), '--repo', str(sb), '--check']
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def run_v6_1_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess:
+    cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v6_1/report.py'), '--repo', str(sb), '--check']
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
@@ -36,6 +41,9 @@ def main() -> None:
             r6 = run_v6_check(sb, optimize=opt)
             if r6.returncode != 0:
                 raise SystemExit(f'Clean V6 baseline failed (optimize={opt}):\n{r6.stderr}')
+            r61 = run_v6_1_check(sb, optimize=opt)
+            if r61.returncode != 0:
+                raise SystemExit(f'Clean V6.1 baseline failed (optimize={opt}):\n{r61.stderr}')
             r4 = run_v4_frozen_check(sb, optimize=opt)
             if r4.returncode != 0:
                 raise SystemExit(f'Clean V4 frozen baseline failed (optimize={opt}):\n{r4.stderr}')
@@ -388,7 +396,183 @@ def main() -> None:
         p.write_text(json.dumps(d))
     expect_rejected(run_v4_frozen_check, 'v4_final_meta_corpus_sha_mismatch', mut_v4_corpus_sha)
 
-    print('All 43 report integrity mutations (30 V5+V6 live + 13 V4 frozen) killed under python3 -O.')
+    # === PART 3: 16 V6.1 LIVE MUTATIONS + 1 AUTHENTIC UNFAVORABLE-RESULT ACCEPTANCE TEST (A05) ===
+    # 1. Baseline binary swapped with optimized binary (identical SHA-256!)
+    def mut_v61_swap_bin(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['base_binaries_sha256']['vrptw'] = d['provenance']['opt_binaries_sha256']['vrptw']
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_swapped_base_opt_binary', mut_v61_swap_bin)
+
+    # 2. Invalid/stale opt binary SHA
+    def mut_v61_bad_bin(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['opt_binaries_sha256']['qual'] = 'not_a_sha'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_invalid_opt_binary_sha', mut_v61_bad_bin)
+
+    # 3. Dropped TSP scaling row
+    def mut_v61_drop_tsp(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['tsp_scaling'].pop()
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_dropped_tsp_row', mut_v61_drop_tsp)
+
+    # 4. Altered VRPTW seed count
+    def mut_v61_vrptw_seeds(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['vrptw_ab'][0]['seeds'] = 4
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_altered_vrptw_seeds', mut_v61_vrptw_seeds)
+
+    # 5. Altered VRPTW throughput gain inconsistent with raw runs
+    def mut_v61_vrptw_gain(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['vrptw_ab'][0]['paired_ratio_mean'] += 0.5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_altered_vrptw_gain', mut_v61_vrptw_gain)
+
+    # 6. Dishonest VRPTW fixed_work exact_float_match claim
+    def mut_v61_vrptw_fw(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['vrptw_ab'][0]['fixed_work_check']['opt_cost'] += 1e-6
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_dishonest_vrptw_fixed_work', mut_v61_vrptw_fw)
+
+    # 7. Altered PFSP aggregate mean inconsistent with raw runs
+    def mut_v61_pfsp_mean(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['pfsp_ab'][0]['opt_full_mean'] -= 2.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_altered_pfsp_mean', mut_v61_pfsp_mean)
+
+    # 8. Altered MAP-Elites coverage inconsistent with raw runs
+    def mut_v61_me_cov(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['moqd_qual']['map_elites'][0]['me_coverage_pct'] += 1.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_altered_map_elites_cov', mut_v61_me_cov)
+
+    # 9. Altered surrogate trace rentability budget
+    def mut_v61_rent_budget(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['surrogate_qual']['hartmann6']['rentability_trace_estimated'][0]['budget_ms'] = 999.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_altered_rentability_budget', mut_v61_rent_budget)
+
+    # 10. Duplicated surrogate refit policy
+    def mut_v61_dup_pol(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['surrogate_qual']['hartmann6']['refit_ablation'][1]['policy'] = 'K=1'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_duplicated_refit_policy', mut_v61_dup_pol)
+
+    # 11. Altered Ranking real_evals on a CV fold run
+    def mut_v61_rk_evals(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['ranking_qual']['cv_5fold'][2]['runs'][0]['real_evals'] = 240
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_altered_ranking_cv_evals', mut_v61_rk_evals)
+
+    # 12. Tampered disk corpus file
+    def mut_v61_corpus(sb: Path):
+        p = sb / 'benchmarks/data/vrptw-solomon50.txt'
+        p.write_text(p.read_text() + '\n')
+    expect_rejected(run_v6_1_check, 'v61_tampered_corpus_sha', mut_v61_corpus)
+
+    # 13. Tampered qual.cpp source after generation
+    def mut_v61_qual_src(sb: Path):
+        p = sb / 'benchmarks/v6_1/qual.cpp'
+        p.write_text(p.read_text() + '\n// modified\n')
+    expect_rejected(run_v6_1_check, 'v61_tampered_qual_source', mut_v61_qual_src)
+
+    # 14. Tampered header after generation
+    def mut_v61_hdr_src(sb: Path):
+        p = sb / 'include/problems/vrptw.hpp'
+        p.write_text(p.read_text() + '\n// modified\n')
+    expect_rejected(run_v6_1_check, 'v61_tampered_header_source', mut_v61_hdr_src)
+
+    # 15. Corrupted Taillard machine-0 verification prefix
+    def mut_v61_taillard(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['generated_corpora']['ta051-50x20']['m0_first10'][0] = 99
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_tampered_taillard_prefix', mut_v61_taillard)
+
+    # 16. Altered direct timed winner inconsistent with scores
+    def mut_v61_dir_win(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        row = d['surrogate_qual']['hartmann6']['rentability_direct_timed'][0]
+        row['winner'] = 'lshade' if row['winner'] != 'lshade' else 'bo'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_altered_direct_timed_winner', mut_v61_dir_win)
+
+    # 17. VRPTW fixed_work distance tamper with exact_float_match=False (Codex P2!)
+    def mut_v61_vrptw_dist(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        fw = d['vrptw_ab'][0]['fixed_work_check']
+        fw['opt_distance'] += 100.0
+        fw['exact_float_match'] = False
+        d['vrptw_ab'][0]['category'] = 'numerically_equivalent'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_vrptw_fw_distance_tamper', mut_v61_vrptw_dist)
+
+    # 18. PFSP fabricated kernel_fixed_work_speedup (Codex P2!)
+    def mut_v61_pfsp_fw_sp(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['pfsp_ab'][0]['fixed_work_check']['kernel_fixed_work_speedup'] = 9999.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_pfsp_fabricated_fw_speedup', mut_v61_pfsp_fw_sp)
+
+    # 19. Direct timed mean_overshoot_ms tamper (Codex P2!)
+    def mut_v61_dir_ovsh(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['surrogate_qual']['hartmann6']['rentability_direct_timed'][0]['mean_overshoot_ms']['bo'] = 567.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_direct_timed_overshoot_tamper', mut_v61_dir_ovsh)
+
+    # 20. Ranking CV paired mean_diff_vs_coord200 tamper (Codex P2!)
+    def mut_v61_rk_diff(sb: Path):
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        d['ranking_qual']['cv_5fold'][5]['mean_diff_vs_coord200'] = -0.5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_1_check, 'v61_ranking_paired_diff_tamper', mut_v61_rk_diff)
+
+    # Positive integrity check (A05): authentic unfavorable performance (MOEA/D HV < Random HV when consistent with raw runs) MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v6_1/results.json'
+        d = json.loads(p.read_text())
+        row = d['moqd_qual']['moead'][0]
+        for r in row['runs']:
+            r['moead_hv'] = 0.05
+            r['rand_hv'] = 0.50
+        row['moead_hv'] = 0.05
+        row['rand_hv'] = 0.50
+        p.write_text(json.dumps(d))
+        r_ok = run_v6_1_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic unfavorable MOEA/D result was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v61_authentic_unfavorable_moead_result: PASS (integrity != forced wins)')
+
+    print('All 63 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live) killed + unfavorable-result test passed under python3 -O.')
 
 
 if __name__ == '__main__':

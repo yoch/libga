@@ -65,9 +65,11 @@ int main(int argc, char** argv) {
             else if (key == "--seed") seed = parse_u64(val());
             else if (key == "--population") config.population = std::size_t(parse_u64(val()));
             else if (key == "--ig-d") pfsp_cfg.ig_destruction = parse_i32(val());
+            else if (key == "--max-ls-passes") pfsp_cfg.max_ls_passes = parse_i32(val());
             else if (key == "--no-ls") pfsp_cfg.local_search = false;
             else if (key == "--no-sjox") pfsp_cfg.sjox_crossover = false;
             else if (key == "--no-swap") pfsp_cfg.swap_polish = false;
+            else if (key == "--swap") pfsp_cfg.swap_polish = true;
             else if (key == "--json") json = true;
             else throw std::invalid_argument("unknown option: " + key);
         }
