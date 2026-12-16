@@ -378,6 +378,14 @@ template<class P, class = void> struct HasValidPlain : std::false_type {};
 template<class P> struct HasValidPlain<P, std::void_t<
     std::enable_if_t<std::is_convertible<decltype(std::declval<PlainRef<P>>().valid(
         std::declval<ImmutableGenome<P>>())), bool>::value>>> : std::true_type {};
+
+#ifndef GA_CODINGAME
+template<class P, class = void> struct TrustImproveScore : std::false_type {};
+template<class P> struct TrustImproveScore<P, std::void_t<
+    std::enable_if_t<std::is_same<decltype(&P::improve_returns_exact_score), const bool*>::value>,
+    std::bool_constant<P::improve_returns_exact_score>>>
+    : std::bool_constant<P::improve_returns_exact_score> {};
+#endif
 } // namespace detail
 
 template<class P, class = void> struct HasImprove : std::bool_constant<detail::HasImproveWs<P>::value || detail::HasImprovePlain<P>::value> {};
@@ -607,7 +615,13 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
                 modified = false;
             }
             if (modified) {
+#ifndef GA_CODINGAME
+                if constexpr (!detail::TrustImproveScore<Problem>::value) {
+                    score = call_evaluate(readonly(x));
+                }
+#else
                 score = call_evaluate(readonly(x));
+#endif
                 if (!score_finite(score)) throw std::domain_error("nonfinite fitness");
             }
         }

@@ -8,7 +8,8 @@ namespace ga {
 // QDProblem exposes:
 //   - size(), descriptor_dim()
 //   - initialize(View<Gene>, Random&, size_t)
-//   - evaluate(View<const Gene>, View<double> descriptor_out) -> double (descriptors normalized in [0, 1])
+//   - evaluate(View<const Gene>, View<double> descriptor_out) -> double
+//     (must write all descriptor_dim() finite entries normalized in [0, 1]; unwritten entries trigger domain_error)
 //   - crossover(View<const Gene>, View<const Gene>, View<Gene>, Random&, Budget&)
 //   - mutate(View<Gene>, Random&)
 template<class QDProblem, Objective Direction = Objective::minimize> class MapElites {
@@ -95,6 +96,7 @@ public:
             if (init_done_ > 0 && !budget.tick()) break;
             if (init_done_ == 0) (void)budget.tick();
             problem_.initialize({child_.data(), n_}, rng_, init_done_);
+            std::fill(desc_.begin(), desc_.end(), std::numeric_limits<double>::quiet_NaN());
             const double sc = problem_.evaluate(ConstGenes{child_.data(), n_}, {desc_.data(), d_dim_});
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite MapElites fitness");
             const std::size_t cell = cell_index();
@@ -115,6 +117,7 @@ public:
                 copy(p1, {child_.data(), n_});
             }
             problem_.mutate({child_.data(), n_}, rng_);
+            std::fill(desc_.begin(), desc_.end(), std::numeric_limits<double>::quiet_NaN());
             const double sc = problem_.evaluate(ConstGenes{child_.data(), n_}, {desc_.data(), d_dim_});
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite MapElites fitness");
             const std::size_t cell = cell_index();
@@ -128,8 +131,15 @@ public:
     std::size_t initialized_count() const noexcept { return init_done_; }
     double coverage() const noexcept { return double(active_cells_.size()) / double(total_cells_); }
     bool cell_occupied(std::size_t cell) const noexcept { return cell < total_cells_ && occupied_[cell] != 0; }
-    double cell_fitness(std::size_t cell) const noexcept { return fitness_[cell]; }
-    ConstGenes cell_genome(std::size_t cell) const noexcept { return {archive_.data() + cell * n_, n_}; }
+    double cell_fitness(std::size_t cell) const {
+        if (cell >= total_cells_) throw std::out_of_range("MapElites cell index out of range");
+        return fitness_[cell];
+    }
+    ConstGenes cell_genome(std::size_t cell) const {
+        if (cell >= total_cells_ || !occupied_[cell])
+            throw std::out_of_range("MapElites cell out of range or unoccupied");
+        return {archive_.data() + cell * n_, n_};
+    }
     std::vector<std::size_t> const& active_cells() const noexcept { return active_cells_; }
     double qd_score(double floor_offset = 0.0) const noexcept {
         double sum = 0.0;
@@ -262,6 +272,7 @@ public:
             const std::size_t i = init_done_;
             Genes xi{pop_genes_.data() + i * n_, n_};
             problem_.initialize(xi, rng_, i);
+            std::fill(child_objs_.begin(), child_objs_.end(), std::numeric_limits<double>::quiet_NaN());
             problem_.evaluate_multi(readonly(xi), {child_objs_.data(), m_});
             for (std::size_t j = 0; j < m_; ++j) {
                 if (!std::isfinite(child_objs_[j])) throw std::domain_error("nonfinite MoeaD objective");
@@ -296,6 +307,7 @@ public:
                                    ConstGenes{pop_genes_.data() + p2 * n_, n_},
                                    {child_.data(), n_}, rng_, budget);
                 problem_.mutate({child_.data(), n_}, rng_);
+                std::fill(child_objs_.begin(), child_objs_.end(), std::numeric_limits<double>::quiet_NaN());
                 problem_.evaluate_multi(ConstGenes{child_.data(), n_}, {child_objs_.data(), m_});
                 for (std::size_t j = 0; j < m_; ++j) {
                     if (!std::isfinite(child_objs_[j])) throw std::domain_error("nonfinite MoeaD child objective");
@@ -332,8 +344,14 @@ public:
     }
 
     std::size_t population_size() const noexcept { return init_done_; }
-    ConstGenes member(std::size_t i) const noexcept { return {pop_genes_.data() + i * n_, n_}; }
-    View<const double> member_objectives(std::size_t i) const noexcept { return {objs_.data() + i * m_, m_}; }
+    ConstGenes member(std::size_t i) const {
+        if (i >= init_done_) throw std::out_of_range("MoeaD member index out of range");
+        return {pop_genes_.data() + i * n_, n_};
+    }
+    View<const double> member_objectives(std::size_t i) const {
+        if (i >= init_done_) throw std::out_of_range("MoeaD member index out of range");
+        return {objs_.data() + i * m_, m_};
+    }
     View<const double> ideal_point() const noexcept { return {ideal_.data(), m_}; }
 };
 

@@ -26,8 +26,14 @@ inline double safe_lerp(double lo, double hi, double u) noexcept {
     if (hi < lo) std::swap(lo, hi);
     if (lo == hi) return lo;
     const double t = clamp_box(u, 0.0, 1.0);
+    if (t <= 0.0) return lo;
+    if (t >= 1.0) return hi;
     const double span = hi - lo;
-    if (std::isfinite(span)) return clamp_box(lo + t * span, lo, hi);
+    if (std::isfinite(span)) {
+        const double val = (t <= 0.5) ? (lo + t * span) : (hi - (1.0 - t) * span);
+        if (std::isfinite(val)) return val < lo ? lo : (val > hi ? hi : val);
+        return (t <= 0.5) ? lo : hi;
+    }
     // Opposite-sign huge bounds where hi - lo overflows DBL_MAX: lo*(1-t) and hi*t have opposite signs -> never overflows.
     return clamp_box(lo * (1.0 - t) + hi * t, lo, hi);
 }
@@ -581,7 +587,10 @@ public:
         }
     }
     // Direct Implicit Path-Relinking (Andrade et al.) towards best seen guide vector.
-    // Returns true iff x was modified (avoids redundant re-decode in Engine::polish when untouched).
+    // Exact score contract: every accepted modification comes directly from call_decode(x, ws), so Engine::polish()
+    // skips redundant verification re-decoding and every budget.tick() maps strictly 1-to-1 to a real decode call
+    // (both inside Engine and on direct calls to improve()).
+    static constexpr bool improve_returns_exact_score = true;
     bool improve(View<double> x, double& score, Workspace& ws, Random& rng, Budget& budget) const {
         if (!ws.has_guide || better(score, ws.guide_score)) {
             copy(readonly(x), View<double>{ws.guide.data(), n_});
@@ -599,12 +608,6 @@ public:
         copy(readonly(x), View<double>{ws.candidate.data(), n_});
         bool modified = false;
         for (std::size_t pos = 0; pos + blk < ndiff; pos += blk) {
-            // Reserve 1 tick for Engine::polish()'s verification re-evaluate() on first modification
-            // so total real decode calls stay 1-to-1 with a fixed work Budget.
-            if (!modified && !budget.is_timed() &&
-                budget.limit() < std::numeric_limits<std::uint64_t>::max() &&
-                (budget.work >= budget.limit() || (budget.limit() - budget.work) < 2))
-                break;
             if (!budget.tick()) break;
             for (std::size_t k = 0; k < blk; ++k) {
                 const std::size_t idx = ws.diff_idx[pos + k];
@@ -613,7 +616,6 @@ public:
             const double sc = call_decode({ws.candidate.data(), n_}, ws);
             if (!std::isfinite(sc)) throw std::domain_error("nonfinite BRKGA IPR fitness");
             if (better(sc, score)) {
-                if (!modified) (void)budget.tick();
                 score = sc;
                 copy(View<const double>{ws.candidate.data(), n_}, x);
                 modified = true;
@@ -634,68 +636,64 @@ public:
 
 struct SepCmaConfig {
     std::size_t lambda = 0;     // 0 => auto max(6, 4 + floor(3 * ln(n)))
-    double initial_sigma = 0.3; // fraction of (upper - lower) per coordinate
+    double initial_sigma = 0.3; // fraction of (upper - lower) per coordinate; admissible in [1e-12, 1e6]
 };
 
-// Separable Covariance Matrix Adaptation Evolution Strategy (sep-CMA-ES, Ros & Hansen 2008).
-// O(n) memory and O(n) per candidate (diagonal covariance + cumulative step-size adaptation CSA).
-// Zero heap allocations inside run(); resumable across multiple run() calls; deterministic under fixed work Budget.
-template<class ContinuousProblem, Objective Direction = Objective::minimize> class SepCmaEs {
-    ContinuousProblem& problem_;
-    SepCmaConfig cfg_;
-    Random rng_;
-    std::size_t n_, lambda_, mu_, gen_cursor_ = 0;
-    std::vector<double> mean_, old_mean_, ps_, pc_, diag_d_, diag_c_, scale_;
-    std::vector<double> weights_, samples_, fitness_;
-    std::vector<std::size_t> order_;
-    std::vector<double> best_;
-    double sigma_ = 1.0, best_score_;
-    double mueff_, cs_, damps_, cc_, ccov1_, ccovmu_, chi_n_;
-    std::uint64_t gen_ = 0;
-    bool initialized_ = false;
-    bool has_best_ = false;
+namespace detail {
+
+// Shared normalized [0, 1]^n separable CMA-ES core (used by both SepCmaEs and SurrogateSepCmaEs).
+// Operating evolution paths strictly in unit-box coordinates guarantees exact scale invariance and
+// eliminates overflow/underflow of sigma * scale * diag_d across arbitrary spans in [DBL_MIN, DBL_MAX].
+struct SepCmaCore {
+    static constexpr double MIN_INITIAL_SIGMA = 1e-12;
+    static constexpr double MAX_INITIAL_SIGMA = 1e6;
+    static constexpr double MIN_ACTIVE_SIGMA = 1e-15;
+    static constexpr double MIN_DIAG_C = 1e-24;
+    static constexpr double MAX_DIAG_C = 1e12;
+
+    std::size_t n_ = 0, lambda_ = 0, mu_ = 0;
+    double initial_sigma_ = 0.3, sigma_ = 0.3;
+    double mueff_ = 1.0, cs_ = 0.0, damps_ = 1.0, cc_ = 0.0, ccov1_ = 0.0, ccovmu_ = 0.0, chi_n_ = 1.0;
+    std::vector<double> mean_u_, old_mean_u_, mean_, best_u_, ps_, pc_, diag_d_, diag_c_, lo_, hi_, scale_, weights_;
 
     static std::size_t checked_mul(std::size_t a, std::size_t b) {
         if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a)
             throw std::invalid_argument("SepCmaEs buffer size overflow");
         return a * b;
     }
-    bool better(double a, double b) const noexcept {
-        if constexpr (Direction == Objective::minimize) return a < b;
-        else return a > b;
-    }
-public:
-    std::uint64_t evaluations = 0;
 
-    SepCmaEs(ContinuousProblem& problem, std::uint64_t seed, SepCmaConfig cfg = {}) :
-        problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
-        lambda_(cfg.lambda ? cfg.lambda : std::max<std::size_t>(6, 4 + static_cast<std::size_t>(
-            3.0 * std::log(double(std::max<std::size_t>(2, problem.size())))))),
-        mu_(lambda_ / 2) {
-        if (!n_ || lambda_ < 4 || cfg.initial_sigma <= 0.0 || !std::isfinite(cfg.initial_sigma) || cfg.initial_sigma > 1e6)
-            throw std::invalid_argument("SepCmaEs requires dim >= 1, lambda >= 4 and positive finite initial_sigma <= 1e6");
+    template<class ContinuousProblem>
+    void configure(ContinuousProblem& problem, std::size_t lambda_cfg, double initial_sigma) {
+        n_ = problem.size();
+        lambda_ = lambda_cfg ? lambda_cfg : std::max<std::size_t>(6, 4 + static_cast<std::size_t>(
+            3.0 * std::log(double(std::max<std::size_t>(2, n_)))));
+        mu_ = lambda_ / 2;
+        initial_sigma_ = initial_sigma;
+        if (!n_ || lambda_ < 4 || !std::isfinite(initial_sigma_) ||
+            initial_sigma_ < MIN_INITIAL_SIGMA || initial_sigma_ > MAX_INITIAL_SIGMA)
+            throw std::invalid_argument("SepCmaEs requires dim >= 1, lambda >= 4 and initial_sigma in [1e-12, 1e6]");
+        lo_.resize(n_);
+        hi_.resize(n_);
+        scale_.resize(n_);
         for (std::size_t d = 0; d < n_; ++d) {
-            const double lo = problem_.lower(d), hi = problem_.upper(d);
+            const double lo = problem.lower(d), hi = problem.upper(d);
             const double span = hi - lo;
             if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi) ||
                 !std::isfinite(span) || !(span >= std::numeric_limits<double>::min()))
                 throw std::invalid_argument("SepCmaEs requires finite normal-span bounds lo < hi");
+            lo_[d] = lo;
+            hi_[d] = hi;
+            scale_[d] = span;
         }
-
-        mean_.resize(n_);
-        old_mean_.resize(n_);
+        mean_u_.assign(n_, 0.5);
+        old_mean_u_.assign(n_, 0.5);
+        mean_.assign(n_, 0.0);
+        best_u_.assign(n_, 0.5);
         ps_.assign(n_, 0.0);
         pc_.assign(n_, 0.0);
         diag_d_.assign(n_, 1.0);
         diag_c_.assign(n_, 1.0);
-        scale_.assign(n_, 1.0);
         weights_.resize(mu_);
-        samples_.resize(checked_mul(lambda_, n_));
-        fitness_.resize(lambda_);
-        order_.resize(lambda_);
-        best_.assign(n_, 0.0);
-        best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
-                                                         : -std::numeric_limits<double>::infinity();
 
         double w_sum = 0.0, w_sq = 0.0;
         for (std::size_t i = 0; i < mu_; ++i) {
@@ -719,43 +717,170 @@ public:
         chi_n_ = std::sqrt(dn) * (1.0 - 1.0 / (4.0 * dn) + 1.0 / (21.0 * dn * dn));
     }
 
-    void run(Budget& budget) {
-        if (!initialized_) {
-            sigma_ = cfg_.initial_sigma;
+    double map_coord(std::size_t d, double u) const noexcept {
+        return safe_lerp(lo_[d], hi_[d], u);
+    }
+
+    void sync_mean_world() noexcept {
+        for (std::size_t d = 0; d < n_; ++d) mean_[d] = map_coord(d, mean_u_[d]);
+    }
+
+    void init_state(Random& rng) noexcept {
+        sigma_ = initial_sigma_;
+        std::fill(ps_.begin(), ps_.end(), 0.0);
+        std::fill(pc_.begin(), pc_.end(), 0.0);
+        for (std::size_t d = 0; d < n_; ++d) {
+            mean_u_[d] = 0.25 + 0.5 * rng.unit();
+            diag_c_[d] = 1.0;
+            diag_d_[d] = 1.0;
+        }
+        sync_mean_world();
+    }
+
+    void sample_point(Random& rng, double* u_out, double* x_out) const noexcept {
+        for (std::size_t d = 0; d < n_; ++d) {
+            const double z = rng.normal();
+            const double raw_u = mean_u_[d] + sigma_ * diag_d_[d] * z;
+            const double u = clamp_box(raw_u, 0.0, 1.0);
+            u_out[d] = u;
+            x_out[d] = map_coord(d, u);
+        }
+    }
+
+    void update_generation(std::vector<double> const& samples_u, std::vector<std::size_t> const& order,
+                           std::uint64_t gen, double eff_chi) noexcept {
+        std::copy(mean_u_.begin(), mean_u_.end(), old_mean_u_.begin());
+        std::fill(mean_u_.begin(), mean_u_.end(), 0.0);
+        for (std::size_t i = 0; i < mu_; ++i) {
+            const double w = weights_[i];
+            const double* uk = samples_u.data() + order[i] * n_;
+            for (std::size_t d = 0; d < n_; ++d) mean_u_[d] += w * uk[d];
+        }
+        for (std::size_t d = 0; d < n_; ++d) mean_u_[d] = clamp_box(mean_u_[d], 0.0, 1.0);
+
+        const double cs_fac = std::sqrt(cs_ * (2.0 - cs_) * mueff_);
+        const double cc_fac = std::sqrt(cc_ * (2.0 - cc_) * mueff_);
+        double ps_norm2 = 0.0;
+        bool state_ok = std::isfinite(sigma_) && sigma_ >= MIN_ACTIVE_SIGMA;
+        for (std::size_t d = 0; d < n_ && state_ok; ++d) {
+            const double denom = sigma_ * diag_d_[d];
+            if (!std::isfinite(denom) || !(denom > 0.0)) { state_ok = false; break; }
+            const double step_std = (mean_u_[d] - old_mean_u_[d]) / denom;
+            ps_[d] = (1.0 - cs_) * ps_[d] + cs_fac * step_std;
+            if (!std::isfinite(ps_[d])) { state_ok = false; break; }
+            ps_norm2 += ps_[d] * ps_[d];
+        }
+        if (state_ok && !std::isfinite(ps_norm2)) state_ok = false;
+
+        if (state_ok) {
+            const double ps_norm = std::sqrt(ps_norm2);
+            const double hsig_thresh = (1.4 + 2.0 / (double(n_) + 1.0)) * eff_chi *
+                                       std::sqrt(1.0 - std::pow(1.0 - cs_, 2.0 * double(gen)));
+            const double hsig = (ps_norm < hsig_thresh) ? 1.0 : 0.0;
+
+            for (std::size_t d = 0; d < n_ && state_ok; ++d) {
+                const double step_cov = (mean_u_[d] - old_mean_u_[d]) / sigma_;
+                pc_[d] = (1.0 - cc_) * pc_[d] + hsig * cc_fac * step_cov;
+                double rank_mu = 0.0;
+                for (std::size_t i = 0; i < mu_; ++i) {
+                    const double* uk = samples_u.data() + order[i] * n_;
+                    const double y = (uk[d] - old_mean_u_[d]) / sigma_;
+                    rank_mu += weights_[i] * y * y;
+                }
+                const double old_loss = (1.0 - hsig) * cc_ * (2.0 - cc_);
+                const double next_c = (1.0 - ccov1_ - ccovmu_ + ccov1_ * old_loss) * diag_c_[d]
+                                    + ccov1_ * pc_[d] * pc_[d]
+                                    + ccovmu_ * rank_mu;
+                if (!std::isfinite(pc_[d]) || !std::isfinite(rank_mu) || !std::isfinite(next_c)) {
+                    state_ok = false;
+                    break;
+                }
+                diag_c_[d] = clamp_box(next_c, MIN_DIAG_C, MAX_DIAG_C);
+                diag_d_[d] = std::sqrt(diag_c_[d]);
+            }
+
+            if (state_ok) {
+                const double exponent = clamp_box((cs_ / damps_) * (ps_norm / eff_chi - 1.0), -2.0, 2.0);
+                sigma_ *= std::exp(exponent);
+            }
+        }
+
+        const double max_sigma = std::max(1e3, 4.0 * initial_sigma_);
+        if (!state_ok || !std::isfinite(sigma_) || sigma_ < MIN_ACTIVE_SIGMA || sigma_ > max_sigma) {
+            sigma_ = std::max(MIN_INITIAL_SIGMA, initial_sigma_ * 0.5);
             std::fill(ps_.begin(), ps_.end(), 0.0);
             std::fill(pc_.begin(), pc_.end(), 0.0);
-            for (std::size_t d = 0; d < n_; ++d) {
-                const double lo = problem_.lower(d), hi = problem_.upper(d);
-                scale_[d] = hi - lo;
-                mean_[d] = lo + (0.25 + 0.5 * rng_.unit()) * (hi - lo);
-                diag_c_[d] = 1.0;
-                diag_d_[d] = 1.0;
-            }
+            std::fill(diag_c_.begin(), diag_c_.end(), 1.0);
+            std::fill(diag_d_.begin(), diag_d_.end(), 1.0);
+            std::copy(best_u_.begin(), best_u_.end(), mean_u_.begin());
+        }
+        sync_mean_world();
+    }
+};
+
+} // namespace detail
+
+// Separable Covariance Matrix Adaptation Evolution Strategy (sep-CMA-ES, Ros & Hansen 2008).
+// O(n) memory and O(n) per candidate (diagonal covariance + cumulative step-size adaptation CSA).
+// Internal evolution paths operate strictly in unit-normalized [0, 1]^n coordinates for exact scale invariance.
+// Zero heap allocations inside run(); resumable across multiple run() calls; deterministic under fixed work Budget.
+template<class ContinuousProblem, Objective Direction = Objective::minimize> class SepCmaEs {
+    ContinuousProblem& problem_;
+    SepCmaConfig cfg_;
+    Random rng_;
+    detail::SepCmaCore core_;
+    std::size_t gen_cursor_ = 0;
+    std::vector<double> samples_u_, cur_x_, fitness_;
+    std::vector<std::size_t> order_;
+    std::vector<double> best_;
+    double best_score_;
+    std::uint64_t gen_ = 0;
+    bool initialized_ = false;
+    bool has_best_ = false;
+
+    bool better(double a, double b) const noexcept {
+        if constexpr (Direction == Objective::minimize) return a < b;
+        else return a > b;
+    }
+public:
+    std::uint64_t evaluations = 0;
+
+    SepCmaEs(ContinuousProblem& problem, std::uint64_t seed, SepCmaConfig cfg = {}) :
+        problem_(problem), cfg_(cfg), rng_(seed) {
+        core_.configure(problem_, cfg_.lambda, cfg_.initial_sigma);
+        samples_u_.resize(detail::SepCmaCore::checked_mul(core_.lambda_, core_.n_));
+        cur_x_.resize(core_.n_);
+        fitness_.resize(core_.lambda_);
+        order_.resize(core_.lambda_);
+        best_.assign(core_.n_, 0.0);
+        best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
+                                                         : -std::numeric_limits<double>::infinity();
+    }
+
+    void run(Budget& budget) {
+        if (!initialized_) {
+            core_.init_state(rng_);
             initialized_ = true;
         }
 
         while (!budget.stopped() || evaluations == 0) {
-            for (; gen_cursor_ < lambda_; ++gen_cursor_) {
+            for (; gen_cursor_ < core_.lambda_; ++gen_cursor_) {
                 if (evaluations == 0 && gen_cursor_ == 0) (void)budget.tick();
                 else if (!budget.tick()) break;
-                double* xk = samples_.data() + gen_cursor_ * n_;
-                for (std::size_t d = 0; d < n_; ++d) {
-                    const double lo = problem_.lower(d), hi = problem_.upper(d);
-                    const double z = rng_.normal();
-                    const double raw = mean_[d] + sigma_ * scale_[d] * diag_d_[d] * z;
-                    xk[d] = clamp_box(raw, lo, hi);
-                }
-                const double sc = problem_.evaluate(View<const double>{xk, n_});
+                double* uk = samples_u_.data() + gen_cursor_ * core_.n_;
+                core_.sample_point(rng_, uk, cur_x_.data());
+                const double sc = problem_.evaluate(View<const double>{cur_x_.data(), core_.n_});
                 if (!std::isfinite(sc)) throw std::domain_error("nonfinite SepCmaEs fitness");
                 fitness_[gen_cursor_] = sc;
                 ++evaluations;
                 if (!has_best_ || better(sc, best_score_)) {
                     best_score_ = sc;
-                    copy(View<const double>{xk, n_}, View<double>{best_.data(), n_});
+                    copy(View<const double>{cur_x_.data(), core_.n_}, View<double>{best_.data(), core_.n_});
+                    copy(View<const double>{uk, core_.n_}, View<double>{core_.best_u_.data(), core_.n_});
                     has_best_ = true;
                 }
             }
-            if (gen_cursor_ < lambda_) break;
+            if (gen_cursor_ < core_.lambda_) break;
             gen_cursor_ = 0;
             ++gen_;
 
@@ -763,68 +888,20 @@ public:
             std::sort(order_.begin(), order_.end(), [&](std::size_t a, std::size_t b) {
                 return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
             });
-
-            std::copy(mean_.begin(), mean_.end(), old_mean_.begin());
-            std::fill(mean_.begin(), mean_.end(), 0.0);
-            for (std::size_t i = 0; i < mu_; ++i) {
-                const double w = weights_[i];
-                const double* xk = samples_.data() + order_[i] * n_;
-                for (std::size_t d = 0; d < n_; ++d) mean_[d] += w * xk[d];
-            }
-
-            const double cs_fac = std::sqrt(cs_ * (2.0 - cs_) * mueff_);
-            const double cc_fac = std::sqrt(cc_ * (2.0 - cc_) * mueff_);
-            double ps_norm2 = 0.0;
-            for (std::size_t d = 0; d < n_; ++d) {
-                const double denom = sigma_ * scale_[d] * std::max(1e-30, diag_d_[d]);
-                const double step_std = (denom > 0.0) ? ((mean_[d] - old_mean_[d]) / denom) : 0.0;
-                ps_[d] = (1.0 - cs_) * ps_[d] + cs_fac * step_std;
-                ps_norm2 += ps_[d] * ps_[d];
-            }
-            const double ps_norm = std::sqrt(ps_norm2);
-            const double hsig_thresh = (1.4 + 2.0 / (double(n_) + 1.0)) * chi_n_ *
-                                       std::sqrt(1.0 - std::pow(1.0 - cs_, 2.0 * double(gen_)));
-            const double hsig = (ps_norm < hsig_thresh) ? 1.0 : 0.0;
-
-            for (std::size_t d = 0; d < n_; ++d) {
-                const double denom_c = sigma_ * scale_[d];
-                const double step_cov = (denom_c > 0.0) ? ((mean_[d] - old_mean_[d]) / denom_c) : 0.0;
-                pc_[d] = (1.0 - cc_) * pc_[d] + hsig * cc_fac * step_cov;
-                double rank_mu = 0.0;
-                for (std::size_t i = 0; i < mu_; ++i) {
-                    const double* xk = samples_.data() + order_[i] * n_;
-                    const double y = (denom_c > 0.0) ? ((xk[d] - old_mean_[d]) / denom_c) : 0.0;
-                    rank_mu += weights_[i] * y * y;
-                }
-                const double old_loss = (1.0 - hsig) * cc_ * (2.0 - cc_);
-                diag_c_[d] = (1.0 - ccov1_ - ccovmu_ + ccov1_ * old_loss) * diag_c_[d]
-                           + ccov1_ * pc_[d] * pc_[d]
-                           + ccovmu_ * rank_mu;
-                diag_c_[d] = clamp_box(diag_c_[d], 1e-24, 1e12);
-                diag_d_[d] = std::sqrt(diag_c_[d]);
-            }
-
-            const double exponent = clamp_box((cs_ / damps_) * (ps_norm / chi_n_ - 1.0), -2.0, 2.0);
-            sigma_ *= std::exp(exponent);
-            const double max_sigma = std::max(1e3, 4.0 * cfg_.initial_sigma);
-            if (!std::isfinite(sigma_) || sigma_ < 1e-15 || sigma_ > max_sigma) {
-                sigma_ = cfg_.initial_sigma * 0.5;
-                std::fill(ps_.begin(), ps_.end(), 0.0);
-                std::fill(pc_.begin(), pc_.end(), 0.0);
-                std::fill(diag_c_.begin(), diag_c_.end(), 1.0);
-                std::fill(diag_d_.begin(), diag_d_.end(), 1.0);
-                std::copy(best_.begin(), best_.end(), mean_.begin());
-            }
+            core_.update_generation(samples_u_, order_, gen_, core_.chi_n_);
         }
     }
 
     bool has_best() const noexcept { return has_best_; }
     std::uint64_t generations() const noexcept { return gen_; }
-    std::size_t lambda() const noexcept { return lambda_; }
-    double sigma() const noexcept { return sigma_; }
-    View<const double> mean() const noexcept { return {mean_.data(), n_}; }
-    View<const double> diag_cov() const noexcept { return {diag_c_.data(), n_}; }
-    View<const double> best() const noexcept { return {best_.data(), n_}; }
+    std::size_t lambda() const noexcept { return core_.lambda_; }
+    double sigma() const noexcept { return core_.sigma_; }
+    View<const double> mean() const noexcept { return {core_.mean_.data(), core_.n_}; }
+    View<const double> diag_cov() const noexcept { return {core_.diag_c_.data(), core_.n_}; }
+    View<const double> diag_d() const noexcept { return {core_.diag_d_.data(), core_.n_}; }
+    View<const double> ps() const noexcept { return {core_.ps_.data(), core_.n_}; }
+    View<const double> pc() const noexcept { return {core_.pc_.data(), core_.n_}; }
+    View<const double> best() const noexcept { return {best_.data(), core_.n_}; }
     double best_score() const noexcept { return best_score_; }
 };
 

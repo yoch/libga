@@ -110,7 +110,7 @@ private:
     double y_min_warped_ = 0.0;
     double active_nugget_ = 1e-5;
 
-    std::vector<double> lo_, span_;
+    std::vector<double> lo_, hi_, span_;
     std::vector<double> u_arch_;      // [cap_ * d_] normalized archive coordinates in [0, 1]^d
     std::vector<double> y_oriented_;  // [cap_] oriented objective (smaller = better)
     std::vector<std::uint64_t> age_;  // [cap_] insertion timestamp for hybrid elite+recency eviction
@@ -132,9 +132,14 @@ private:
         return (1.0 + s5r + (5.0 / 3.0) * r2) * std::exp(-s5r);
     }
 
-    void to_unit(View<const double> x, double* u_out) const noexcept {
+    void to_unit_checked(View<const double> x, double* u_out, const char* ctx) const {
+        if (x.size != d_) throw std::invalid_argument(ctx);
         for (std::size_t j = 0; j < d_; ++j) {
-            u_out[j] = real::clamp_box((x[j] - lo_[j]) / span_[j], 0.0, 1.0);
+            if (!std::isfinite(x[j])) throw std::domain_error("nonfinite RankGpModel coordinate");
+            const double lo = lo_[j], hi = hi_[j];
+            if (x[j] <= lo) u_out[j] = 0.0;
+            else if (x[j] >= hi) u_out[j] = 1.0;
+            else u_out[j] = real::clamp_box((x[j] - lo) / span_[j], 0.0, 1.0);
         }
     }
 
@@ -145,6 +150,7 @@ public:
             !std::isfinite(cfg.nugget) || cfg.nugget <= 0.0)
             throw std::invalid_argument("RankGpModel invalid dimension, archive capacity (<=2048) or hyperparameters");
         lo_.assign(d_, 0.0);
+        hi_.assign(d_, 1.0);
         span_.assign(d_, 1.0);
         u_arch_.assign(detail::checked_mul(cap_, d_), 0.0);
         y_oriented_.assign(cap_, 0.0);
@@ -161,6 +167,8 @@ public:
 
     template<class Problem>
     void reset(Problem const& problem) {
+        if (problem.size() != d_)
+            throw std::invalid_argument("RankGpModel::reset problem dimension mismatch");
         detail::validate_box_bounds(problem, d_);
         m_ = 0;
         step_ = 0;
@@ -169,19 +177,26 @@ public:
         std::fill(alpha_.begin(), alpha_.end(), 0.0);
         for (std::size_t j = 0; j < d_; ++j) {
             lo_[j] = problem.lower(j);
-            span_[j] = problem.upper(j) - lo_[j];
+            hi_[j] = problem.upper(j);
+            span_[j] = hi_[j] - lo_[j];
             ell_[j] = std::sqrt(double(d_)) * 0.35;
         }
     }
 
+    std::size_t dim() const noexcept { return d_; }
     std::size_t size() const noexcept { return m_; }
     std::size_t capacity() const noexcept { return cap_; }
     bool ready() const noexcept { return fitted_ && m_ >= 4; }
     double active_nugget() const noexcept { return active_nugget_; }
 
-    // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations.
-    void add_sample(View<const double> x, double oriented_y) noexcept {
-        if (!std::isfinite(oriented_y)) return;
+    // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations on valid inputs.
+    // Finite coordinates outside [lo, hi] are clamped to box boundaries; non-finite coordinates or targets throw domain_error.
+    void add_sample(View<const double> x, double oriented_y) {
+        if (x.size != d_) throw std::invalid_argument("RankGpModel::add_sample dimension mismatch");
+        if (!std::isfinite(oriented_y)) throw std::domain_error("nonfinite RankGpModel target");
+        for (std::size_t j = 0; j < d_; ++j) {
+            if (!std::isfinite(x[j])) throw std::domain_error("nonfinite RankGpModel coordinate");
+        }
         std::size_t slot = m_;
         if (m_ < cap_) {
             ++m_;
@@ -203,7 +218,7 @@ public:
             }
             slot = victim;
         }
-        to_unit(x, u_arch_.data() + slot * d_);
+        to_unit_checked(x, u_arch_.data() + slot * d_, "RankGpModel::add_sample dimension mismatch");
         y_oriented_[slot] = oriented_y;
         age_[slot] = ++step_;
         fitted_ = false;
@@ -343,11 +358,13 @@ public:
         return true;
     }
 
-    // Thread-safe const posterior (mean, latent_std) using explicit QueryScratch. Zero allocations.
+    // Thread-safe const posterior (mean, latent_std) using explicit QueryScratch. Zero allocations on valid inputs.
     // Latent GP variance: k(x, x) - k_*^T (K + sigma_n^2 I)^{-1} k_* = max(0, 1.0 - ||v||^2) in [0, 1].
-    void predict(View<const double> x, double& mean_out, double& std_out, QueryScratch& q) const noexcept {
+    void predict(View<const double> x, double& mean_out, double& std_out, QueryScratch& q) const {
+        if (q.u_q.size() != d_ || q.k_q.size() != cap_ || q.v_q.size() != cap_)
+            throw std::invalid_argument("RankGpModel::predict incompatible QueryScratch");
+        to_unit_checked(x, q.u_q.data(), "RankGpModel::predict input dimension mismatch");
         if (!ready()) { mean_out = 0.0; std_out = 1.0; return; }
-        to_unit(x, q.u_q.data());
         double mu = 0.0;
         for (std::size_t i = 0; i < m_; ++i) {
             const double ki = matern52(q.u_q.data(), u_arch_.data() + i * d_);
@@ -365,21 +382,21 @@ public:
         mean_out = mu;
         std_out = std::sqrt(std::max(0.0, 1.0 - v_norm2));
     }
-    void predict(View<const double> x, double& mean_out, double& std_out) noexcept {
+    void predict(View<const double> x, double& mean_out, double& std_out) {
         predict(x, mean_out, std_out, default_q_);
     }
 
-    double lcb(View<const double> x, QueryScratch& q, double kappa_override = -1.0) const noexcept {
+    double lcb(View<const double> x, QueryScratch& q, double kappa_override = -1.0) const {
         double mu = 0.0, sd = 1.0;
         predict(x, mu, sd, q);
         const double kap = (kappa_override >= 0.0) ? kappa_override : cfg_.lcb_kappa;
         return mu - kap * sd;
     }
-    double lcb(View<const double> x, double kappa_override = -1.0) noexcept {
+    double lcb(View<const double> x, double kappa_override = -1.0) {
         return lcb(x, default_q_, kappa_override);
     }
 
-    double expected_improvement(View<const double> x, QueryScratch& q, double xi = 0.01) const noexcept {
+    double expected_improvement(View<const double> x, QueryScratch& q, double xi = 0.01) const {
         double mu = 0.0, sd = 1.0;
         predict(x, mu, sd, q);
         const double imp = y_min_warped_ - mu - xi;
@@ -387,7 +404,7 @@ public:
         const double z = imp / sd;
         return std::max(0.0, imp * detail::norm_cdf(z) + sd * detail::norm_pdf(z));
     }
-    double expected_improvement(View<const double> x, double xi = 0.01) noexcept {
+    double expected_improvement(View<const double> x, double xi = 0.01) {
         return expected_improvement(x, default_q_, xi);
     }
 };
@@ -897,19 +914,19 @@ struct SurrogateSepCmaConfig {
 // Surrogate-Assisted Separable CMA-ES (Rank-GP sep-CMA-ES):
 // Draws (oversample_factor * lambda) Gaussian candidates per generation, ranks them on the Rank-Warped Matérn-5/2 GP,
 // evaluates only the top (lambda - 1) candidates + 1 unbiased Gaussian witness on the real objective, and updates
-// CSA step-size + diagonal covariance. Zero heap allocations inside run(); bit-for-bit chunk-invariant resumable.
+// unit-normalized CSA step-size + diagonal covariance via shared real::detail::SepCmaCore.
+// Zero heap allocations inside run(); bit-for-bit chunk-invariant resumable.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class SurrogateSepCmaEs {
     ContinuousProblem& problem_;
     SurrogateSepCmaConfig cfg_;
     Random rng_;
-    std::size_t n_, lambda_, mu_, pool_sz_, gen_cursor_ = 0;
+    real::detail::SepCmaCore core_;
+    std::size_t pool_sz_ = 0, gen_cursor_ = 0;
     RankGpModel gp_;
-    std::vector<double> mean_, old_mean_, ps_, pc_, diag_d_, diag_c_, scale_;
-    std::vector<double> weights_, pool_samples_, pool_lcb_, samples_, fitness_;
+    std::vector<double> pool_u_, pool_samples_, pool_lcb_, samples_u_, cur_x_, fitness_;
     std::vector<std::size_t> pool_order_, order_;
     std::vector<double> best_;
-    double sigma_ = 1.0, best_score_;
-    double mueff_, cs_, damps_, cc_, ccov1_, ccovmu_, chi_n_;
+    double best_score_;
     std::uint64_t gen_ = 0;
     bool initialized_ = false, pool_drawn_ = false, gen_used_surr_ = false, has_best_ = false;
 
@@ -927,124 +944,85 @@ public:
     std::uint64_t surrogate_queries = 0;
 
     SurrogateSepCmaEs(ContinuousProblem& problem, std::uint64_t seed, SurrogateSepCmaConfig cfg = {}) :
-        problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
-        lambda_(cfg.base.lambda ? cfg.base.lambda : std::max<std::size_t>(6, 4 + static_cast<std::size_t>(
-            3.0 * std::log(double(std::max<std::size_t>(2, problem.size())))))),
-        mu_(lambda_ / 2),
-        pool_sz_(detail::checked_mul(lambda_, std::max<std::size_t>(1, cfg.oversample_factor))),
+        problem_(problem), cfg_(cfg), rng_(seed),
         gp_(std::max<std::size_t>(1, problem.size()),
             SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, cfg.lcb_kappa, 1e-5, true}) {
-        if (!n_ || lambda_ < 4 || cfg.base.initial_sigma <= 0.0 || !std::isfinite(cfg.base.initial_sigma) ||
-            cfg.base.initial_sigma > 1e6 || cfg.oversample_factor < 1)
-            throw std::invalid_argument("SurrogateSepCmaEs invalid configuration");
-        detail::validate_box_bounds(problem_, n_);
+        if (cfg.oversample_factor < 1)
+            throw std::invalid_argument("SurrogateSepCmaEs requires oversample_factor >= 1");
+        core_.configure(problem_, cfg.base.lambda, cfg.base.initial_sigma);
+        pool_sz_ = detail::checked_mul(core_.lambda_, cfg.oversample_factor);
 
-        mean_.resize(n_);
-        old_mean_.resize(n_);
-        ps_.assign(n_, 0.0);
-        pc_.assign(n_, 0.0);
-        diag_d_.assign(n_, 1.0);
-        diag_c_.assign(n_, 1.0);
-        scale_.assign(n_, 1.0);
-        weights_.resize(mu_);
-        pool_samples_.resize(detail::checked_mul(pool_sz_, n_));
+        pool_u_.resize(detail::checked_mul(pool_sz_, core_.n_));
+        pool_samples_.resize(detail::checked_mul(pool_sz_, core_.n_));
         pool_lcb_.resize(pool_sz_);
         pool_order_.resize(pool_sz_);
-        samples_.resize(detail::checked_mul(lambda_, n_));
-        fitness_.resize(lambda_);
-        order_.resize(lambda_);
-        best_.assign(n_, 0.0);
+        samples_u_.resize(detail::checked_mul(core_.lambda_, core_.n_));
+        cur_x_.resize(core_.n_);
+        fitness_.resize(core_.lambda_);
+        order_.resize(core_.lambda_);
+        best_.assign(core_.n_, 0.0);
         best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
                                                          : -std::numeric_limits<double>::infinity();
-
-        double w_sum = 0.0, w_sq = 0.0;
-        for (std::size_t i = 0; i < mu_; ++i) {
-            weights_[i] = std::log(double(mu_) + 0.5) - std::log(double(i + 1));
-            w_sum += weights_[i];
-        }
-        for (std::size_t i = 0; i < mu_; ++i) {
-            weights_[i] /= w_sum;
-            w_sq += weights_[i] * weights_[i];
-        }
-        mueff_ = 1.0 / w_sq;
-        const double dn = double(n_);
-        cs_ = (mueff_ + 2.0) / (dn + mueff_ + 3.0);
-        damps_ = 1.0 + 2.0 * std::max(0.0, std::sqrt((mueff_ - 1.0) / (dn + 1.0)) - 1.0) + cs_;
-        cc_ = 4.0 / (dn + 4.0);
-        const double c1_base = 2.0 / ((dn + 1.3) * (dn + 1.3) + mueff_);
-        const double cmu_base = std::min(1.0 - c1_base, 2.0 * (mueff_ - 2.0 + 1.0 / mueff_) / ((dn + 2.0) * (dn + 2.0) + mueff_));
-        const double sep_factor = (dn + 2.0) / 3.0;
-        ccov1_ = std::min(0.5, sep_factor * c1_base);
-        ccovmu_ = std::min(1.0 - ccov1_ - 1e-6, sep_factor * cmu_base);
-        chi_n_ = std::sqrt(dn) * (1.0 - 1.0 / (4.0 * dn) + 1.0 / (21.0 * dn * dn));
     }
 
     void run(Budget& budget) {
         if (!initialized_) {
             gp_.reset(problem_);
-            sigma_ = cfg_.base.initial_sigma;
-            std::fill(ps_.begin(), ps_.end(), 0.0);
-            std::fill(pc_.begin(), pc_.end(), 0.0);
-            for (std::size_t d = 0; d < n_; ++d) {
-                const double lo = problem_.lower(d), hi = problem_.upper(d);
-                scale_[d] = hi - lo;
-                mean_[d] = lo + (0.25 + 0.5 * rng_.unit()) * (hi - lo);
-                diag_c_[d] = 1.0;
-                diag_d_[d] = 1.0;
-            }
+            core_.init_state(rng_);
             initialized_ = true;
         }
 
         while (!budget.stopped() || evaluations == 0) {
             if (!pool_drawn_) {
-                gen_used_surr_ = (gen_ >= 1) && (pool_sz_ > lambda_) && gp_.fit();
-                const std::size_t draw_cnt = gen_used_surr_ ? pool_sz_ : lambda_;
+                gen_used_surr_ = (gen_ >= 1) && (pool_sz_ > core_.lambda_) && gp_.fit();
+                const std::size_t draw_cnt = gen_used_surr_ ? pool_sz_ : core_.lambda_;
 
                 for (std::size_t p = 0; p < draw_cnt; ++p) {
-                    double* xp = pool_samples_.data() + p * n_;
-                    for (std::size_t d = 0; d < n_; ++d) {
-                        const double lo = problem_.lower(d), hi = problem_.upper(d);
-                        const double raw = mean_[d] + sigma_ * scale_[d] * diag_d_[d] * rng_.normal();
-                        xp[d] = real::clamp_box(raw, lo, hi);
-                    }
+                    double* up = pool_u_.data() + p * core_.n_;
+                    double* xp = pool_samples_.data() + p * core_.n_;
+                    core_.sample_point(rng_, up, xp);
                     if (gen_used_surr_) {
-                        pool_lcb_[p] = gp_.lcb({xp, n_});
+                        pool_lcb_[p] = gp_.lcb({xp, core_.n_});
                         ++surrogate_queries;
                     }
                     pool_order_[p] = p;
                 }
 
                 if (gen_used_surr_) {
-                    std::partial_sort(pool_order_.begin(), pool_order_.begin() + (lambda_ - 1),
+                    std::partial_sort(pool_order_.begin(), pool_order_.begin() + (core_.lambda_ - 1),
                                       pool_order_.begin() + draw_cnt, [&](std::size_t a, std::size_t b) {
                         return pool_lcb_[a] == pool_lcb_[b] ? a < b : pool_lcb_[a] < pool_lcb_[b];
                     });
-                    const std::size_t rand_pick = (lambda_ - 1) + rng_.index(draw_cnt - (lambda_ - 1));
-                    std::swap(pool_order_[lambda_ - 1], pool_order_[rand_pick]);
+                    const std::size_t rand_pick = (core_.lambda_ - 1) + rng_.index(draw_cnt - (core_.lambda_ - 1));
+                    std::swap(pool_order_[core_.lambda_ - 1], pool_order_[rand_pick]);
                 }
                 pool_drawn_ = true;
                 gen_cursor_ = 0;
             }
 
-            for (; gen_cursor_ < lambda_; ++gen_cursor_) {
+            for (; gen_cursor_ < core_.lambda_; ++gen_cursor_) {
                 if (evaluations == 0 && gen_cursor_ == 0) (void)budget.tick();
                 else if (!budget.tick()) break;
-                const double* src = pool_samples_.data() + pool_order_[gen_cursor_] * n_;
-                double* xk = samples_.data() + gen_cursor_ * n_;
-                copy(View<const double>{src, n_}, View<double>{xk, n_});
+                const std::size_t src_idx = pool_order_[gen_cursor_];
+                const double* src_u = pool_u_.data() + src_idx * core_.n_;
+                const double* src_x = pool_samples_.data() + src_idx * core_.n_;
+                double* uk = samples_u_.data() + gen_cursor_ * core_.n_;
+                copy(View<const double>{src_u, core_.n_}, View<double>{uk, core_.n_});
+                copy(View<const double>{src_x, core_.n_}, View<double>{cur_x_.data(), core_.n_});
 
-                const double sc = problem_.evaluate(View<const double>{xk, n_});
+                const double sc = problem_.evaluate(View<const double>{cur_x_.data(), core_.n_});
                 if (!std::isfinite(sc)) throw std::domain_error("nonfinite SurrogateSepCmaEs fitness");
                 fitness_[gen_cursor_] = sc;
                 ++evaluations;
-                gp_.add_sample({xk, n_}, orient(sc));
+                gp_.add_sample({cur_x_.data(), core_.n_}, orient(sc));
                 if (!has_best_ || better(sc, best_score_)) {
                     best_score_ = sc;
-                    copy(View<const double>{xk, n_}, View<double>{best_.data(), n_});
+                    copy(View<const double>{cur_x_.data(), core_.n_}, View<double>{best_.data(), core_.n_});
+                    copy(View<const double>{uk, core_.n_}, View<double>{core_.best_u_.data(), core_.n_});
                     has_best_ = true;
                 }
             }
-            if (gen_cursor_ < lambda_) break;
+            if (gen_cursor_ < core_.lambda_) break;
             pool_drawn_ = false;
             gen_cursor_ = 0;
             ++gen_;
@@ -1053,65 +1031,21 @@ public:
             std::sort(order_.begin(), order_.end(), [&](std::size_t a, std::size_t b) {
                 return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
             });
-
-            std::copy(mean_.begin(), mean_.end(), old_mean_.begin());
-            std::fill(mean_.begin(), mean_.end(), 0.0);
-            for (std::size_t i = 0; i < mu_; ++i) {
-                const double w = weights_[i];
-                const double* xk = samples_.data() + order_[i] * n_;
-                for (std::size_t d = 0; d < n_; ++d) mean_[d] += w * xk[d];
-            }
-
-            const double eff_chi = gen_used_surr_ ? (chi_n_ * (1.0 + 0.15 * std::log(double(cfg_.oversample_factor)))) : chi_n_;
-            const double cs_fac = std::sqrt(cs_ * (2.0 - cs_) * mueff_);
-            const double cc_fac = std::sqrt(cc_ * (2.0 - cc_) * mueff_);
-            double ps_norm2 = 0.0;
-            for (std::size_t d = 0; d < n_; ++d) {
-                const double denom = sigma_ * scale_[d] * std::max(1e-30, diag_d_[d]);
-                const double step_std = (denom > 0.0) ? ((mean_[d] - old_mean_[d]) / denom) : 0.0;
-                ps_[d] = (1.0 - cs_) * ps_[d] + cs_fac * step_std;
-                ps_norm2 += ps_[d] * ps_[d];
-            }
-            const double ps_norm = std::sqrt(ps_norm2);
-            const double hsig_thresh = (1.4 + 2.0 / (double(n_) + 1.0)) * eff_chi *
-                                       std::sqrt(1.0 - std::pow(1.0 - cs_, 2.0 * double(gen_)));
-            const double hsig = (ps_norm < hsig_thresh) ? 1.0 : 0.0;
-
-            for (std::size_t d = 0; d < n_; ++d) {
-                const double denom_c = sigma_ * scale_[d];
-                const double step_cov = (denom_c > 0.0) ? ((mean_[d] - old_mean_[d]) / denom_c) : 0.0;
-                pc_[d] = (1.0 - cc_) * pc_[d] + hsig * cc_fac * step_cov;
-                double rank_mu = 0.0;
-                for (std::size_t i = 0; i < mu_; ++i) {
-                    const double* xk = samples_.data() + order_[i] * n_;
-                    const double y = (denom_c > 0.0) ? ((xk[d] - old_mean_[d]) / denom_c) : 0.0;
-                    rank_mu += weights_[i] * y * y;
-                }
-                const double old_loss = (1.0 - hsig) * cc_ * (2.0 - cc_);
-                diag_c_[d] = (1.0 - ccov1_ - ccovmu_ + ccov1_ * old_loss) * diag_c_[d]
-                           + ccov1_ * pc_[d] * pc_[d]
-                           + ccovmu_ * rank_mu;
-                diag_c_[d] = real::clamp_box(diag_c_[d], 1e-24, 1e12);
-                diag_d_[d] = std::sqrt(diag_c_[d]);
-            }
-
-            const double exponent = real::clamp_box((cs_ / damps_) * (ps_norm / eff_chi - 1.0), -2.0, 2.0);
-            sigma_ *= std::exp(exponent);
-            const double max_sigma = std::max(1e3, 4.0 * cfg_.base.initial_sigma);
-            if (!std::isfinite(sigma_) || sigma_ < 1e-15 || sigma_ > max_sigma) {
-                sigma_ = cfg_.base.initial_sigma * 0.5;
-                std::fill(ps_.begin(), ps_.end(), 0.0);
-                std::fill(pc_.begin(), pc_.end(), 0.0);
-                std::fill(diag_c_.begin(), diag_c_.end(), 1.0);
-                std::fill(diag_d_.begin(), diag_d_.end(), 1.0);
-                std::copy(best_.begin(), best_.end(), mean_.begin());
-            }
+            const double eff_chi = gen_used_surr_ ? (core_.chi_n_ * (1.0 + 0.15 * std::log(double(cfg_.oversample_factor)))) : core_.chi_n_;
+            core_.update_generation(samples_u_, order_, gen_, eff_chi);
         }
     }
 
     bool has_best() const noexcept { return has_best_; }
     std::uint64_t generations() const noexcept { return gen_; }
-    View<const double> best() const noexcept { return {best_.data(), n_}; }
+    std::size_t lambda() const noexcept { return core_.lambda_; }
+    double sigma() const noexcept { return core_.sigma_; }
+    View<const double> mean() const noexcept { return {core_.mean_.data(), core_.n_}; }
+    View<const double> diag_cov() const noexcept { return {core_.diag_c_.data(), core_.n_}; }
+    View<const double> diag_d() const noexcept { return {core_.diag_d_.data(), core_.n_}; }
+    View<const double> ps() const noexcept { return {core_.ps_.data(), core_.n_}; }
+    View<const double> pc() const noexcept { return {core_.pc_.data(), core_.n_}; }
+    View<const double> best() const noexcept { return {best_.data(), core_.n_}; }
     double best_score() const noexcept { return best_score_; }
 };
 
