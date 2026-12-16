@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Verify V5+V6 provenance/integrity (headers, apps, scripts, 6 binaries, 8 corpora, canonical campaign manifest,
-independent witness recomputation, and raw per-run aggregation) and generate docs/RAPPORT-V5-V6.md + summary.json.
+independent witness recomputation, and raw per-run aggregation) and generate docs/REPORT-V5-V6.md + summary.json.
 
 All checks raise ValueError explicitly (never Python `assert`), so `python3 -O` enforces 100% of checks.
 """
@@ -606,55 +606,55 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
     (root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 
     lines = [
-        '# libga V5 + V6 : Passage à l’échelle TSP sparse ($N \\le 15\\,000$), sep-CMA-ES, MO/QD, Surrogates Rank-GP et 5 nouvelles applications (PFSP, VRPTW, GCP, Ranking, Surrogate)', '',
-        f'Empilée sur la **V4 durcie** (Rounds 1 + 2 + Final), cette génération étend `libga` à **10 applications CLI** et **3 moteurs sur-modélisés** sur la même machine (`{res["platform"]}`, `{res["compiler"]}`, `{prov["compile_flags"]}`), avec **0 allocation dans la boucle chaude** vérifiée sur 100 % des essais et cohérence vérifiée sur l’ensemble des sources (`headers`, `apps`, scripts : `sources_digest: {prov["sources_digest"][:16]}`), des 6 binaires déclarés, des 8 corpus, des manifestes de campagne et des solutions témoins recalculées indépendamment en Python.', '',
-        '## Nouveautés V5 + V6 et durcissement d’audit (Rounds 1 + 2)', '',
-        '- **Moteurs génériques (`include/ga/`)** :',
-        '  - **`SepCmaEs` (`include/ga/real.hpp`)** : CMA-ES séparable en $O(n)$ avec cœur normalisé `[0, 1]^n` partagé (`SepCmaCore`), `initial_sigma` admissible dans `[1e-12, 1e6]` (restarts sûrs), invariance affine exacte sur boîtes `[0, DBL_MIN]`..`[0, 1e308]`, reprise de génération exacte (`gen_cursor_`) et oracle de transition 1 génération.',
-        '  - **`BrkgaProblem` (`include/ga/real.hpp` + `include/ga/core.hpp`)** : contrat `improve_returns_exact_score` éliminant tout redécodage redondant dans `Engine::polish()` et tout tick fantôme sur appel direct (`1 tick == 1 decode` exact pour tout budget $W \\ge 1$, 1 incumbent documenté à $W = 0$).',
-        '  - **`MapElites` & `MoeaD` (`include/ga/moqd.hpp`)** : pré-remplissage `NaN` avant chaque hook (rejet déterministe des sorties partiellement écrites), accesseurs lecture seule bornés (`std::out_of_range`), mating strictement intra-voisinage sans remise, Tchebycheff sûr sur `±1e308` et subnormaux `DBL_TRUE_MIN`.',
-        '  - **Surrogates Rank-GP (`include/ga/surrogate.hpp`)** : `RankGpModel` Matérn-5/2 Copula Kriging (Blom symétrique exact `r + 0.625`, standardisation robuste $10^{-310}$..$\\pm 10^{308}$, validation stricte des dimensions/`QueryScratch`/coordonnées `NaN`, oracle Cholesky indépendant), **`BayesOpt`**, **`SurrogateLShade`** (gardes V4 anti-débordement/Lehmer, `population_size()` exact en init partielle) et **`SurrogateSepCmaEs`** (cœur `SepCmaCore` partagé).',
-        '- **Passage à l’échelle & 5 nouvelles applications (`include/problems/`, `apps/`)** :',
-        '  - **TSP Sparse & Dense (`include/problems/tsp.hpp`)** : primitive unifiée `euclid_distance()` (`std::hypot` aux échelles $\\le 10^{-150}$ et $\\ge 10^{150}$ sur les chemins dense, sparse et CodinGame) ; grille spatiale sans matrice $O(N^2)$ pour $2\\,000 < N \\le 15\\,000$ ; même SHA-256 dense `a8b83905...` que V4.',
-        '  - **`pfsp` (`include/problems/pfsp.hpp`)** : Flowshop de permutation (NEH $O(n^2 m)$, Taillard $O(L \\cdot m)$ exact vérifié contre matrice 2D, SJOX, Iterated Greedy).',
-        '  - **`vrptw` (`include/problems/vrptw.hpp`)** : contrat explicite **capacité dure + Time-Warp pénalisé**, `Split` DP **exact** sur les $2^{n-1}$ partitions capacité-faisables, normalisation sélective de l’origine temporelle + concaténation sans annulation (invariant aux translations $0..10^{16}$), oracle de mouvements de production (`improve_observed`), et vérificateur indépendant double-double 106 bits dans `apps/vrptw.cpp`.',
-        '  - **`gcp` (`include/problems/gcp.hpp`)** : graphes simples DIMACS (rejet self-loops, vérification stricte $E$/headers/indices), GPX + TabuCol vérifié mouvement par mouvement (`improve_observed`), canonicalisation invariante aux $K!$ permutations.',
-        '  - **`ranking` (`include/problems/ranking.hpp`)** : calibration NDCG@k (validation dimensions/`Scratch`, tie-break déterministe, comptage exact des appels `evaluate_ndcg` == 200 sur les 6 moteurs, témoins 17 chiffres vérifiés indépendamment).', '',
-        '## 1. TSP Sparse ($N = 2\\,500$ et $N = 4\\,000$ villes, au-delà de la limite dense $N = 2\\,000$)', '',
-        '| Instance | Villes | Budget | Local LK seul | GA V5+V6 (gain %) | Succès GPX2 | Allocs |',
+        '# libga V5 + V6: Sparse TSP Scaling ($N \\le 15{,}000$), sep-CMA-ES, MO/QD, Rank-GP Surrogates, and 5 New Applications (PFSP, VRPTW, GCP, Ranking, Surrogate)', '',
+        f'Built on top of **hardened V4** (Rounds 1 + 2 + Final), this generation extends `libga` to **10 CLI applications** and **3 surrogate-assisted engines** on the same machine (`{res["platform"]}`, `{res["compiler"]}`, `{prov["compile_flags"]}`), with **zero allocations inside the hot loop** verified on 100% of trials and end-to-end consistency verified across all sources (`headers`, `apps`, `tests`, scripts: `sources_digest: {prov["sources_digest"][:16]}`), all 6 declared binaries, all 8 corpora, canonical campaign manifests, and witness solutions independently recomputed in Python.', '',
+        '## V5 + V6 Features and Audit Hardening (Rounds 1 + 2)', '',
+        '- **Generic engines (`include/ga/`)**:',
+        '  - **`SepCmaEs` (`include/ga/real.hpp`)**: $O(n)$ separable CMA-ES built on a shared normalized `[0, 1]^n` core (`SepCmaCore`), admissible `initial_sigma` in `[1e-12, 1e6]` (safe restarts), exact affine invariance across boxes `[0, DBL_MIN]`..`[0, 1e308]`, exact generation resume (`gen_cursor_`), and a 1-generation mathematical transition oracle.',
+        '  - **`BrkgaProblem` (`include/ga/real.hpp` + `include/ga/core.hpp`)**: `improve_returns_exact_score` contract eliminating redundant re-decodes in `Engine::polish()` and spurious ticks on direct calls (exact `1 tick == 1 decode` for every budget $W \\ge 1$, with 1 documented incumbent decode at $W = 0$).',
+        '  - **`MapElites` & `MoeaD` (`include/ga/moqd.hpp`)**: `NaN` pre-fill before each user hook (deterministic rejection of partially written outputs), bounds-checked read-only archive accessors (`std::out_of_range`), strictly intra-neighborhood mating without replacement, and overflow-safe Tchebycheff scalarization across `±1e308` and subnormal `DBL_TRUE_MIN`.',
+        '  - **Rank-GP Surrogates (`include/ga/surrogate.hpp`)**: `RankGpModel` Matérn-5/2 Copula Kriging (exact symmetric Blom rank `r + 0.625`, robust standardization across $10^{-310}$..$\\pm 10^{308}$, strict dimension/`QueryScratch`/`NaN`-coordinate validation, independent Cholesky oracle), **`BayesOpt`** (TuRBO-1), **`SurrogateLShade`** (V4 overflow/Lehmer guards, exact `population_size()` during partial initialization), and **`SurrogateSepCmaEs`** (shared `SepCmaCore`).',
+        '- **Scaling & 5 new applications (`include/problems/`, `apps/`)**:',
+        '  - **Sparse & Dense TSP (`include/problems/tsp.hpp`)**: unified `euclid_distance()` primitive (`std::hypot` at scales $\\le 10^{-150}$ and $\\ge 10^{150}$ across dense, sparse, and standalone paths); spatial-grid k-NN without an $O(N^2)$ distance matrix for $2{,}000 < N \\le 15{,}000$; identical dense tour SHA-256 `a8b83905...` as V4.',
+        '  - **`pfsp` (`include/problems/pfsp.hpp`)**: Permutation Flowshop Scheduling (NEH $O(n^2 m)$, exact Taillard $O(L \\cdot m)$ insertion verified against a full 2D completion-time matrix, SJOX crossover, Iterated Greedy).',
+        '  - **`vrptw` (`include/problems/vrptw.hpp`)**: explicit **hard capacity + penalized Time-Warp** contract, **exact** `Split` DP over all $2^{n-1}$ capacity-feasible partitions, selective time-origin normalization + cancellation-free monoid concatenation (invariant to time translations $0..10^{16}$), production move oracle (`improve_observed`), and independent 106-bit Double-Double feasibility verifier in `apps/vrptw.cpp`.',
+        '  - **`gcp` (`include/problems/gcp.hpp`)**: DIMACS simple graphs (explicit rejection of self-loops, strict edge-count/header/index validation), GPX + TabuCol verified move-by-move (`improve_observed`), and canonicalization invariant to all $K!$ color permutations.',
+        '  - **`ranking` (`include/problems/ranking.hpp`)**: NDCG@k linear calibration (strict dimension/`Scratch` checks, deterministic tie-breaking, exact `evaluate_ndcg` call counting == 200 across all 6 engines, 17-digit witness weight vectors independently verified).', '',
+        '## 1. Sparse TSP ($N = 2{,}500$ and $N = 4{,}000$ Cities, Beyond the $N = 2{,}000$ Dense Limit)', '',
+        '| Instance | Cities | Budget | Multistart LK local | V5+V6 GA (gain %) | GPX2 successes | Allocs |',
         '|---|---:|---:|---:|---:|---:|---:|',
     ]
     for st in res['sparse_tsp']:
         lines.append(
             f'| `{st["name"]}` | {st["n"]} | {st["seconds"]:.1f} s × {st["seeds"]} | {st["local_mean"]:.1f} | '
-            f'**{st["ga_mean"]:.1f} ({st["mean_gain_percent"]:+.3f} %)** | {st["mean_gpx_success"]:.0f} | 0 |'
+            f'**{st["ga_mean"]:.1f} ({st["mean_gain_percent"]:+.3f}%)** | {st["mean_gpx_success"]:.0f} | 0 |'
         )
 
     lines += [
         '',
-        '## 2. Nouveaux solveurs combinatoires (PFSP, VRPTW, GCP — vérifiés indépendamment)', '',
-        '| Problème / Instance | Configuration | Ablation / Référence | Résultat V5+V6 | Allocs |',
+        '## 2. New Combinatorial Solvers (PFSP, VRPTW, GCP — Independently Verified)', '',
+        '| Problem / Instance | Configuration | Ablation / Baseline | V5+V6 Result | Allocs |',
         '|---|---|---|---|---:|',
     ]
     for pf in res['pfsp']:
         lines.append(
-            f'| PFSP `{pf["name"]}` ({pf["jobs"]}×{pf["machines"]}) | {pf["seconds"]:.2f} s × {pf["seeds"]} | Sans LS : {pf["no_ls_mean"]:.1f} | '
-            f'**{pf["full_mean"]:.1f} ({pf["mean_gain_percent"]:+.3f} %, min {pf["full_min"]})** | 0 |'
+            f'| PFSP `{pf["name"]}` ({pf["jobs"]}×{pf["machines"]}) | {pf["seconds"]:.2f} s × {pf["seeds"]} | No LS: {pf["no_ls_mean"]:.1f} | '
+            f'**{pf["full_mean"]:.1f} ({pf["mean_gain_percent"]:+.3f}%, min {pf["full_min"]})** | 0 |'
         )
     for vr in res['vrptw']:
         lines.append(
-            f'| VRPTW `{vr["name"]}` ($N={vr["customers"]}, Q={vr["capacity"]}$) | {vr["seconds"]:.2f} s × {vr["seeds"]} | Sans LS : {vr["no_ls_mean_dist"]:.1f} ({vr["no_ls_feasible_runs"]}/{vr["seeds"]} faisables) | '
-            f'**{vr["full_mean_dist"]:.1f} ({vr["mean_gain_percent"]:+.3f} %, min {vr["full_min_dist"]:.1f})**, {vr["full_mean_routes"]:.1f} routes, **{vr["feasible_runs"]}/{vr["seeds"]} faisables** | 0 |'
+            f'| VRPTW `{vr["name"]}` ($N={vr["customers"]}, Q={vr["capacity"]}$) | {vr["seconds"]:.2f} s × {vr["seeds"]} | No LS: {vr["no_ls_mean_dist"]:.1f} ({vr["no_ls_feasible_runs"]}/{vr["seeds"]} feasible) | '
+            f'**{vr["full_mean_dist"]:.1f} ({vr["mean_gain_percent"]:+.3f}%, min {vr["full_min_dist"]:.1f})**, {vr["full_mean_routes"]:.1f} routes, **{vr["feasible_runs"]}/{vr["seeds"]} feasible** | 0 |'
         )
     for gc in res['gcp']:
         lines.append(
-            f'| GCP `{gc["name"]}` ($V={gc["vertices"]}, E={gc["edges"]}, K={gc["colors"]}$) | {gc["seconds"]:.2f} s × {gc["seeds"]} | Uniforme : {gc["uniform_mean_conflicts"]:.1f} ({gc["uniform_zero_runs"]}/5 à 0) ; Tabu seul : {gc["tabu_mean_conflicts"]:.1f} | '
-            f'**HEA GPX+TabuCol : {gc["hea_mean_conflicts"]:.1f} conflits ({gc["hea_zero_runs"]}/5 à 0)** | 0 |'
+            f'| GCP `{gc["name"]}` ($V={gc["vertices"]}, E={gc["edges"]}, K={gc["colors"]}$) | {gc["seconds"]:.2f} s × {gc["seeds"]} | Uniform: {gc["uniform_mean_conflicts"]:.1f} ({gc["uniform_zero_runs"]}/5 at 0); Tabu only: {gc["tabu_mean_conflicts"]:.1f} | '
+            f'**HEA GPX+TabuCol: {gc["hea_mean_conflicts"]:.1f} conflicts ({gc["hea_zero_runs"]}/5 at 0)** | 0 |'
         )
 
     lines += [
         '',
-        '## 3. Optimisation coûteuse sur-modélisée (150 évaluations réelles × 5 graines, témoins recalculés en Python)', '',
+        '## 3. Surrogate-Assisted Expensive Optimization (150 Real Evaluations × 5 Seeds, Witnesses Recomputed in Python)', '',
         '| Benchmark | `lshade` | `sepcma` | `bo` (TuRBO Rank-GP) | `sa-lshade` | `sa-sepcma` |',
         '|---|---:|---:|---:|---:|---:|',
     ]
@@ -668,8 +668,8 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
 
     lines += [
         '',
-        '## 4. Calibration Ranking BM25F (`ranking-bm25f-50q.txt`, exactement 200 évaluations réelles × 5 graines, témoins recalculés en Python)', '',
-        '| Solveur | NDCG@10 moyen | NDCG@10 max | Requêtes surrogate / essai | Allocs |',
+        '## 4. Ranking BM25F Calibration (`ranking-bm25f-50q.txt`, Exactly 200 Real Evaluations × 5 Seeds, Witnesses Recomputed in Python)', '',
+        '| Solver | Mean NDCG@10 | Max NDCG@10 | Surrogate queries / trial | Allocs |',
         '|---|---:|---:|---:|---:|',
     ]
     rk = res['ranking_200evals']['solvers']
@@ -681,13 +681,13 @@ def run_report(repo: Path, check_only: bool = False) -> dict:
 
     lines += [
         '',
-        '## Contrôles qualité, concurrence, intégrité et export CodinGame', '',
-        '- **3 suites CTest (`correctness`, `audit` V4 R1+R2+Final + V5/V6 R1+R2+R3, `multitu` couvrant tous les en-têtes V4+V5+V6)** : 100 % passées en Release (`-Werror`), **Debug** (assertions actives), **ASan+UBSan** (`GA_SANITIZE=ON`, `-fno-sanitize-recover=undefined`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`) et **TSan** (`-fsanitize=thread`, `TSAN_OPTIONS=halt_on_error=1`).',
-        '- **Oracles indépendants V5+V6** : parité TSP dense/sparse `std::hypot` ($N \\in \\{2, 2000, 2001\\}$ à $10^{-200}$), VRPTW `Split` exhaustif $2^{n-1}$ + invariance par translation $0..10^{16}$ + simulateur double-double 106 bits + oracle de mouvements de production (`improve_observed` avec preuve de mutation), oracle différentiel TabuCol mouvement par mouvement (avec preuve de mutation), `BRKGA-IPR` exact 1-pour-1 sur grille `1..200` et appel direct, états internes `SepCmaEs`/`SurrogateSepCmaEs` par génération et invariance affine, oracle Matérn-5/2 Cholesky + contrats API/NaN `RankGpModel`, détection des sorties partielles `MapElites`/`MoeaD`, oracle matrice 2D PFSP.',
-        f'- **Export CodinGame** : `codingame/travelling_salesman.cpp` et `codingame/travelling_salesman_v5.cpp` (**{standalone["source_bytes"]:,} octets**, `< 100 000`, compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic).',
-        '- **Intégrité vérifiée sous `python3 -O`** : `python3 -O benchmarks/v6/report.py --check` (en-têtes, `apps/*.cpp`, `tests/*.cpp`, scripts, 6 binaires, 8 corpus, manifeste de campagne, témoins Ranking & Surrogate recalculés indépendamment en Python, agrégats bruts, validation, sanitizers, export ; note : les empreintes de binaires vérifient la cohérence et détectent toute dérive de sources sans constituer une attestation cryptographique externe d’exécution) + `python3 -O benchmarks/v4/report.py --frozen --check` (avec option `--verify-git-ref` contre le commit historique V4 `cd89a23`) + `python3 -O tests/test_report_integrity.py` (**43 mutations V6+V4 rejetées par `ValueError`**).', '',
+        '## Quality, Concurrency, Integrity, and Standalone Export Checks', '',
+        '- **3 CTest suites (`correctness`, `audit` V4 R1+R2+Final + V5/V6 R1+R2+R3, `multitu` covering all V4+V5+V6 headers)**: 100% passing under Release (`-Werror`), **Debug** (active assertions), **ASan+UBSan** (`GA_SANITIZE=ON`, `-fno-sanitize-recover=undefined`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`), and **TSan** (`-fsanitize=thread`, `TSAN_OPTIONS=halt_on_error=1`).',
+        '- **Independent V5+V6 oracles**: TSP dense/sparse `std::hypot` parity ($N \\in \\{2, 2000, 2001\\}$ at $10^{-200}$), exhaustive $2^{n-1}$ VRPTW `Split` + $0..10^{16}$ translation invariance + 106-bit Double-Double simulator + production move oracle (`improve_observed` with mutation proof), move-by-move differential TabuCol oracle (with mutation proof), exact 1-to-1 `BRKGA-IPR` across budgets `1..200` and direct calls, per-generation internal state & affine-invariance verification for `SepCmaEs`/`SurrogateSepCmaEs`, independent Matérn-5/2 Cholesky oracle + API/`NaN` contracts for `RankGpModel`, partial-output rejection in `MapElites`/`MoeaD`, and 2D-matrix PFSP oracle.',
+        f'- **Standalone single-file TSP export**: `codingame/travelling_salesman.cpp` and `codingame/travelling_salesman_v5.cpp` (**{standalone["source_bytes"]:,} bytes**, `< 100,000`, compiles cleanly with `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror`).',
+        '- **Integrity verified under `python3 -O`**: `python3 -O benchmarks/v6/report.py --check` (headers, `apps/*.cpp`, `tests/*.cpp`, scripts, 6 binaries, 8 corpora, campaign manifest, Ranking & Surrogate witnesses independently recomputed in Python, raw aggregates, validation, sanitizers, export; note: declared binary hashes verify consistency and detect source drift rather than serving as an external cryptographic execution attestation) + `python3 -O benchmarks/v4/report.py --frozen --check` (with `--verify-git-ref` against historical V4 commit `cd89a23`) + `python3 -O tests/test_report_integrity.py` (**43 V6+V4 mutations rejected with `ValueError`**).', '',
     ]
-    (repo / 'docs/RAPPORT-V5-V6.md').write_text('\n'.join(lines))
+    (repo / 'docs/REPORT-V5-V6.md').write_text('\n'.join(lines))
     return summary
 
 

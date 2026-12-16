@@ -1,6 +1,6 @@
 {
   "provenance_headers_digest": "9e22962d49698f3277802fc33813866e56abe0c7f8e2d3707d8fe91319632b6c",
-  "provenance_sources_digest": "c35a903d1f400dffe5e0ceaf10165aedcdede660bea87b208cbc2c3f2aa31ad5",
+  "provenance_sources_digest": "875c590409b0323e3d3d7a932a56f239eb99caee7d019588801071d7c1dbc158",
   "tsp_sha256": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",
   "binaries_sha256": {
     "tsp": "05a73e7a0dd058afce81b4fc24746d87b9f96f7e3647775d3d1f25c47be38324",

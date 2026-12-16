@@ -104,31 +104,31 @@ a2 = ops['assignment_v2']
 a3 = ops['assignment_v3']
 
 text = [
-    '# Optimisation V3 : moteur génétique, candidats Held-Karp, Lin-Kernighan et crowding', '',
-    'La référence est la V2 (commit `d23b902` de `libga`, issu du commit `da2e4d2` de `yoch/archives-simulations-optimisation`).', '',
-    'Retour de l’utilisateur sur CodinGame (27 tests, budget 5 s à horloge) : **203 006 pour la V2 → 201 404 pour la V3 pré-revue (`three_opt=20, lk_depth=5`) → 201 387 puis 201 382 pour la V3.1** (sur deux relances successives), égalant le meilleur score connu du classement (**201 382**, **1 624 points gagnés** face à la V2 ; provenance : `benchmarks/v3/codingame-feedback.json`). Ces scores en ligne sont rapportés par l’utilisateur ; les mesures indépendantes ci-dessous sont locales.', '',
-    f'Sur le corpus final apparié (8 instances de 150 à 300 villes, 3 graines, 4,8 s par essai), la V3 produit des circuits **{statistics.mean(gains):.3f} % plus courts en moyenne** que la V2 sur 24 paires : **{wins} gains, {ties} égalités et {losses} régressions** (intervalle bootstrap hiérarchique descriptif à 95 % : **[{ci[0]:.3f} ; {ci[1]:.3f}] %**). La V3 atteint la **même longueur exacte sur les 3 graines pour {zero_var_v3}/8 instances** (contre {zero_var_v2}/8 pour la V2). Le temps extérieur maximal de la V3 est **{summary["max_wall_v3"]:.4f} s** (0 dépassement de 5 s), avec **zéro allocation dans la boucle chaude** sur les 48 essais.', '',
-    f'Sur **12 instances officielles TSPLIB** (`EUC_2D`, 150 à 299 villes, 5 graines = 60 essais indépendants) :', '',
-    f'- À **0,25 s** : V3 atteint l’optimum exact publié sur **{tsp_025["v3_exact_total"]}/{tsp_025["total_runs"]} essais (écart moyen {tsp_025["v3_mean_gap"]:.4f} %)**, contre **{tsp_025["v2_exact_total"]}/{tsp_025["total_runs"]} (écart moyen {tsp_025["v2_mean_gap"]:.4f} %)** pour la V2.',
-    f'- À **1,0 s** : V3 atteint l’optimum exact publié sur **{tsp_100["v3_exact_total"]}/{tsp_100["total_runs"]} essais (écart moyen {tsp_100["v3_mean_gap"]:.4f} %)**, contre **{tsp_100["v2_exact_total"]}/{tsp_100["total_runs"]} (écart moyen {tsp_100["v2_mean_gap"]:.4f} %)** pour la V2.', '',
-    '## Changements retenus', '',
-    '### Moteur générique (`include/ga/core.hpp`)', '',
-    '- **SplitMix64 sans division** : tirage borné sans biais par méthode de Lemire (`__uint128_t` quand disponible, repli portable sinon).',
-    '- **Suppression du double `evaluate()`** dans `polish()` pour les problèmes sans hook `improve()` (problèmes purement génétiques tels que `Assignment` et `RealProblem`).',
-    '- **Égalité rapide et diversité optimisée** : hook facultatif stateless `same(a, b)` détecté à la compilation (`O(1)` moyen pour les tours TSP normalisés), calcul unique des distances dans `insert()`, rang de diversité en O(P), bornes `infinity` sans plafond à 2, et aucune allocation de matrice `distances_` lorsque `!diversity || crowding`.',
-    '- **Horloge monotone allégée** : vérification de `steady_clock::now()` tous les 1024 ticks au lieu de 64 (et validation stricte du paramètre `seconds`).',
-    '- **Crowding déterministe (`config.crowding`)** : appariement mélangé façon Nagata–Kobayashi où l’enfant remplace son parent `a` s’il l’améliore, préservant naturellement la diversité des lignées.',
-    '- **Correction du renouvellement (`renewal`) et de la reprise d’initialisation** : les `count_/4` pires emplacements distincts sont renouvelés sans s’écraser mutuellement, et `initialize()` reprend proprement si un premier appel a été interrompu.', '',
-    '### Solveur TSP (`include/problems/tsp.hpp`)', '',
-    '- **Candidats α-nearness de Held-Karp (Helsgaun)** : ascension de sous-gradient exacte sur 1-tree puis calcul exact de α(i, j) par BFS sur le MST (comparateur strictement faible après seuillage du bruit numérique).',
-    '- **2-opt et Or-opt(1..3) accélérés** : listes `{city, dist}` en L1, arrêt anticipé exact (`break`) sur distance triée, inversion du segment le plus court (`flip_arc`), bitmask `dont_` unique, et don’t-look bits incrémentaux après EAX/kick (`incremental_dlb`, avec passes complètes périodiques et remise à zéro à chaque run).',
-    '- **Lin-Kernighan séquentiel unifié (`sequential_kopt`, profondeur 4 par défaut) + 4-opt non-séquentiel** : noyau général `try_apply_kopt` O(k) vérifiant la connexité hamiltonienne avant toute écriture, filtrage des arêtes déjà présentes dans le tour à chaque étape, `TourAdj` résident en L1, et double-bridge améliorant non-séquentiel (`nonseq_four_opt`).',
-    '- **EAX amélioré et réparation O(n·k)** : fusion par plus petite composante sur voisins proches avec relabeling small-to-large (~10× plus rapide), décomposition complète des cycles AB, tournoi de delta sur 2 cycles (EAX-1AB) + EAX-Rand.',
-    '- **Perturbation double-bridge uniforme** : tirage stars-and-bars exact (algorithme de Floyd, O(1)) combiné à des kicks localisés.',
-    '- **Profil TSP V3 par défaut** : `population = 56`, `crowding = true`, `renewal = true`, `stagnation = 450`, `neighbours = 24`, `relocation = true`, `three_opt = 0` (couvert par la passe unifiée LK), `lk_depth = 4`, `nonseq_four_opt = true`, `alpha_candidates = true`, `mutation = 0.30`.', '',
-    '## Performances bas niveau et moteur pur', '',
-    f'Compilateur : `{ops["compiler"]}` sur `{ops["platform"]}`. Les deux versions (V2 et V3) sont compilées avec le même `benchmarks/operations.cpp` corrigé (tours aléatoires fixes identiques, indépendants de `initialize()`).', '',
-    '| Opération | V2 | V3 | Accélération | Allocations boucle |',
+    '# V3 Optimization: Genetic Engine, Held-Karp Candidates, Lin-Kernighan, and Crowding', '',
+    'The baseline is V2 (commit `d23b902` of `libga`, derived from commit `da2e4d2` of `yoch/archives-simulations-optimisation`).', '',
+    'User feedback on CodinGame (27 tests, 5 s wall-clock budget): **203,006 for V2 → 201,404 for pre-review V3 (`three_opt=20, lk_depth=5`) → 201,387 then 201,382 for V3.1** (across two consecutive runs), matching the known best leaderboard score (**201,382**, **1,624 points gained** over V2; provenance: `benchmarks/v3/codingame-feedback.json`). These online scores were reported by the user; the independent measurements below are local.', '',
+    f'On the paired final corpus (8 instances of 150–300 cities, 3 seeds, 4.8 s per trial), V3 produces tours **{statistics.mean(gains):.3f}% shorter on average** than V2 across 24 pairs: **{wins} wins, {ties} ties, and {losses} regressions** (descriptive 95% hierarchical bootstrap interval: **[{ci[0]:.3f}, {ci[1]:.3f}]%**). V3 achieves the **exact same tour length across all 3 seeds on {zero_var_v3}/8 instances** (vs {zero_var_v2}/8 for V2). Maximum external wall time for V3 is **{summary["max_wall_v3"]:.4f} s** (0 trials over 5 s), with **zero allocations inside the hot loop** across all 48 trials.', '',
+    f'On **12 official TSPLIB instances** (`EUC_2D`, 150–299 cities, 5 seeds = 60 independent trials):', '',
+    f'- At **0.25 s**: V3 reaches the published exact optimum on **{tsp_025["v3_exact_total"]}/{tsp_025["total_runs"]} trials (mean gap {tsp_025["v3_mean_gap"]:.4f}%)**, versus **{tsp_025["v2_exact_total"]}/{tsp_025["total_runs"]} (mean gap {tsp_025["v2_mean_gap"]:.4f}%)** for V2.',
+    f'- At **1.0 s**: V3 reaches the published exact optimum on **{tsp_100["v3_exact_total"]}/{tsp_100["total_runs"]} trials (mean gap {tsp_100["v3_mean_gap"]:.4f}%)**, versus **{tsp_100["v2_exact_total"]}/{tsp_100["total_runs"]} (mean gap {tsp_100["v2_mean_gap"]:.4f}%)** for V2.', '',
+    '## Selected Changes', '',
+    '### Generic Engine (`include/ga/core.hpp`)', '',
+    '- **Division-free SplitMix64**: unbiased bounded sampling via Lemire’s method (`__uint128_t` when available, portable fallback otherwise).',
+    '- **Eliminated double `evaluate()`** in `polish()` for problems without an `improve()` hook (purely genetic problems such as `Assignment` and `RealProblem`).',
+    '- **Fast equality and optimized diversity**: optional stateless `same(a, b)` hook detected at compile time (`O(1)` average for canonicalized TSP tours), single-pass distance computation in `insert()`, O(P) diversity ranking, `infinity` bounds without capping at 2, and no `distances_` matrix allocation when `!diversity || crowding`.',
+    '- **Lower-overhead monotonic clock**: check `steady_clock::now()` every 1,024 ticks instead of 64, with strict validation of the `seconds` parameter.',
+    '- **Deterministic crowding (`config.crowding`)**: Nagata–Kobayashi shuffled pairing where an offspring replaces its parent `a` if better, preserving lineage diversity naturally.',
+    '- **Fixed partial renewal (`renewal`) and initialization resume**: the `count_/4` worst distinct slots are renewed without overwriting one another, and `initialize()` resumes cleanly if an earlier call was interrupted by the budget.', '',
+    '### TSP Solver (`include/problems/tsp.hpp`)', '',
+    '- **Held-Karp α-nearness candidates (Helsgaun)**: exact 1-tree subgradient ascent followed by exact α(i, j) computation via MST BFS (strict weak ordering after thresholding numerical noise).',
+    '- **Accelerated 2-opt and Or-opt(1..3)**: L1-friendly `{city, dist}` candidate lists, exact sorted-distance early `break`, shorter-arc reversal (`flip_arc`), single `dont_` bitmask, and incremental don’t-look bits after EAX/kick (`incremental_dlb`, with periodic full passes and reset on each run).',
+    '- **Unified sequential Lin-Kernighan (`sequential_kopt`, default depth 4) + non-sequential 4-opt**: general O(k) `try_apply_kopt` kernel verifying Hamiltonian connectivity before writing, filtering of edges already in the tour at each step, L1-resident `TourAdj`, and improving non-sequential double-bridge (`nonseq_four_opt`).',
+    '- **Enhanced EAX and O(n·k) repair**: smallest-component merging over nearest neighbors with small-to-large relabeling (~10× faster), full AB-cycle decomposition, 2-cycle delta tournament (EAX-1AB) + EAX-Rand.',
+    '- **Uniform double-bridge perturbation**: exact stars-and-bars sampling (Floyd’s algorithm, O(1)) combined with localized kicks.',
+    '- **Default V3 TSP profile**: `population = 56`, `crowding = true`, `renewal = true`, `stagnation = 450`, `neighbours = 24`, `relocation = true`, `three_opt = 0` (subsumed by the unified LK pass), `lk_depth = 4`, `nonseq_four_opt = true`, `alpha_candidates = true`, `mutation = 0.30`.', '',
+    '## Low-Level and Pure-Engine Performance', '',
+    f'Compiler: `{ops["compiler"]}` on `{ops["platform"]}`. Both versions (V2 and V3) are compiled with the same fixed `benchmarks/operations.cpp` (identical fixed random tours independent of `initialize()`).', '',
+    '| Operation | V2 | V3 | Speedup | Loop allocations |',
     '|---|---:|---:|---:|---:|',
 ]
 for op_name in ['evaluate-300', 'two-opt-delta', 'ox-300', 'eax-300-with-repair', 'local-search-300']:
@@ -137,14 +137,14 @@ for op_name in ['evaluate-300', 'two-opt-delta', 'ox-300', 'eax-300-with-repair'
     ratio = r3['per_second'] / r2['per_second']
     text.append(f'| `{op_name}` | {r2["per_second"]:,.0f} ops/s | {r3["per_second"]:,.0f} ops/s | **{ratio:.2f}×** | {r3["allocations"]} |')
 assign_ratio = a2['median_seconds'] / a3['median_seconds']
-text.append(f'| `assignment` pb2 (500k work, médiane / 5) | {a2["median_seconds"]:.4f} s | {a3["median_seconds"]:.4f} s | **{assign_ratio:.2f}×** | 0 |')
+text.append(f'| `assignment` pb2 (500k work, median / 5) | {a2["median_seconds"]:.4f} s | {a3["median_seconds"]:.4f} s | **{assign_ratio:.2f}×** | 0 |')
 
 text += [
     '',
-    'Note : `local-search-300` en V3 inclut 2-opt, Or-opt(1..3), LK séquentiel 3/4-opt et 4-opt non-séquentiel (contre 2-opt, Or-opt 1 et 3-opt largeur 8 en V2), sur exactement le même tour aléatoire de 300 villes.', '',
-    '## Mesures finales appariées V2 vs V3 (4,8 s)', '',
-    'Corpus gelé `benchmarks/v2/data/final-*`, graines 1801, 1802 et 1803 (48 essais indépendants).', '',
-    '| Instance | V2 moyenne | V3 moyenne | Écart-type V3 | Gain moyen apparié (%) |',
+    'Note: `local-search-300` in V3 includes 2-opt, Or-opt(1..3), sequential 3/4-opt LK, and non-sequential 4-opt (vs 2-opt, 1-city Or-opt, and width-8 3-opt in V2) on the exact same random 300-city tour.', '',
+    '## Paired Final Measurements: V2 vs V3 (4.8 s)', '',
+    'Frozen corpus `benchmarks/v2/data/final-*`, seeds 1801, 1802, and 1803 (48 independent trials).', '',
+    '| Instance | V2 mean | V3 mean | V3 std dev | Paired mean gain (%) |',
     '|---|---:|---:|---:|---:|',
 ]
 for n in names:
@@ -155,34 +155,34 @@ for n in names:
     text.append(f'| {n} | {v2m:.3f} | {v3m:.3f} | {v3sd:.3f} | {statistics.mean(grouped[n]):+.4f} |')
 
 regs = [(a, b, 100 * (b['length'] / a['length'] - 1)) for a, b in pairs if 100 * (b['length'] / a['length'] - 1) > 1e-8]
-text += ['', 'Régressions individuelles (même instance et même graine) : ' + ('**aucune** (0 sur 24 paires).' if not regs else f'{len(regs)}.'), '']
+text += ['', 'Individual regressions (same instance and same seed): ' + ('**none** (0 out of 24 pairs).' if not regs else f'{len(regs)}.'), '']
 
 text += [
-    '## Vérité terrain : 12 instances officielles TSPLIB (optimums exacts publiés)', '',
-    'Distances `EUC_2D` arrondies (`--integer`), 5 graines (4101–4105) par instance. Les archives `.tsp.gz` et empreintes SHA-256 sont livrées dans `benchmarks/data/` et `benchmarks/v3/tsplib/` (`benchmarks/v3/tsplib-manifest.json`).', '',
-    '| Instance | Villes | Optimum | V2 @ 0,25 s (écart / exacts) | V3 @ 0,25 s (écart / exacts) | V2 @ 1,0 s (écart / exacts) | V3 @ 1,0 s (écart / exacts) |',
+    '## Ground Truth: 12 Official TSPLIB Instances (Published Exact Optima)', '',
+    'Rounded `EUC_2D` distances (`--integer`), 5 seeds (4101–4105) per instance. Compressed `.tsp.gz` archives and SHA-256 digests are stored under `benchmarks/data/` and `benchmarks/v3/tsplib/` (`benchmarks/v3/tsplib-manifest.json`).', '',
+    '| Instance | Cities | Optimum | V2 @ 0.25 s (gap / exact) | V3 @ 0.25 s (gap / exact) | V2 @ 1.0 s (gap / exact) | V3 @ 1.0 s (gap / exact) |',
     '|---|---:|---:|---:|---:|---:|---:|',
 ]
 for p025, p100 in zip(tsp_025['per_instance'], tsp_100['per_instance']):
     text.append(
         f'| {p025["instance"]} | {p025["n"]} | {p025["optimum"]} | '
-        f'{p025["v2_gap"]:.4f} % ({p025["v2_exact"]}/5) | **{p025["v3_gap"]:.4f} % ({p025["v3_exact"]}/5)** | '
-        f'{p100["v2_gap"]:.4f} % ({p100["v2_exact"]}/5) | **{p100["v3_gap"]:.4f} % ({p100["v3_exact"]}/5)** |'
+        f'{p025["v2_gap"]:.4f}% ({p025["v2_exact"]}/5) | **{p025["v3_gap"]:.4f}% ({p025["v3_exact"]}/5)** | '
+        f'{p100["v2_gap"]:.4f}% ({p100["v2_exact"]}/5) | **{p100["v3_gap"]:.4f}% ({p100["v3_exact"]}/5)** |'
     )
 text.append(
-    f'| **Total / moyenne** | 150–299 | — | '
-    f'{tsp_025["v2_mean_gap"]:.4f} % ({tsp_025["v2_exact_total"]}/60) | **{tsp_025["v3_mean_gap"]:.4f} % ({tsp_025["v3_exact_total"]}/60)** | '
-    f'{tsp_100["v2_mean_gap"]:.4f} % ({tsp_100["v2_exact_total"]}/60) | **{tsp_100["v3_mean_gap"]:.4f} % ({tsp_100["v3_exact_total"]}/60)** |'
+    f'| **Total / mean** | 150–299 | — | '
+    f'{tsp_025["v2_mean_gap"]:.4f}% ({tsp_025["v2_exact_total"]}/60) | **{tsp_025["v3_mean_gap"]:.4f}% ({tsp_025["v3_exact_total"]}/60)** | '
+    f'{tsp_100["v2_mean_gap"]:.4f}% ({tsp_100["v2_exact_total"]}/60) | **{tsp_100["v3_mean_gap"]:.4f}% ({tsp_100["v3_exact_total"]}/60)** |'
 )
 
 text += [
-    '', '## Validation et fichiers', '',
-    '- Tests C++ (`tests/test.cpp`) : propriétés EAX/OX/réparations, 3-opt (4 types), LK 3/4/5-opt, 4-opt non-séquentiel, `same()`, moteur avec diversité et crowding (y compris reprise d’initialisation et distances > 2), optimums exacts sur petites tailles, cas dégénérés/extrêmes, interruptions et affectation.',
-    '- AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`) : `benchmarks/v3/sanitizers.txt` (100 % passés).',
-    f'- Reproductibilité stricte sur 10 processus neufs (`--seed 611 --work 10000000` sur `final-uniform-300.txt`) : même parcours et mêmes compteurs non temporels, longueur **{val["fixed_work"]["stats"]["length"]:.3f}** (contre 13454.354 en V2), SHA-256 `{val["fixed_work"]["tour_sha256"]}`, 0 allocation dans la boucle.',
-    f'- Export autonome CodinGame généré par `tools/export_codingame.py` : [travelling_salesman.cpp](../codingame/travelling_salesman.cpp) (copie figée V3.1 : [travelling_salesman_v3.cpp](../codingame/travelling_salesman_v3.cpp), **{standalone["source_bytes"]:,} octets**, sous la limite CodinGame de 100 Ko), compilé avec `-std=c++17 -O3 -Wall -Wextra -Wpedantic` sans aucun diagnostic ; vérifié sur 300 villes (`benchmarks/v3/standalone.json`, longueur {standalone["length"]:.3f} en {standalone["wall"]:.4f} s).',
-    '- Versions précédentes conservées : [travelling_salesman_v2.cpp](../codingame/travelling_salesman_v2.cpp) et [travelling_salesman_v1.cpp](../codingame/versions/travelling_salesman_v1.cpp).', '',
-    '## Reproduire', '',
+    '', '## Validation and Files', '',
+    '- C++ tests (`tests/test.cpp`): EAX/OX/repair properties, 3-opt (4 reconnection types), LK 3/4/5-opt, non-sequential 4-opt, `same()`, engine with diversity and crowding (including initialization resume and distances > 2), exact optima on small sizes, degenerate/extreme cases, budget interruptions, and assignment.',
+    '- AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`): `benchmarks/v3/sanitizers.txt` (100% passed).',
+    f'- Strict reproducibility across 10 fresh processes (`--seed 611 --work 10000000` on `final-uniform-300.txt`): identical tour and non-timing counters, length **{val["fixed_work"]["stats"]["length"]:.3f}** (vs 13454.354 in V2), SHA-256 `{val["fixed_work"]["tour_sha256"]}`, 0 loop allocations.',
+    f'- Standalone single-file export generated by `tools/export_codingame.py`: [travelling_salesman.cpp](../codingame/travelling_salesman.cpp) (frozen V3.1 snapshot: [travelling_salesman_v3.cpp](../codingame/travelling_salesman_v3.cpp), **{standalone["source_bytes"]:,} bytes**, under the 100 KB limit), compiled with `-std=c++17 -O3 -Wall -Wextra -Wpedantic` with zero diagnostics; verified on 300 cities (`benchmarks/v3/standalone.json`, length {standalone["length"]:.3f} in {standalone["wall"]:.4f} s).',
+    '- Previous standalone snapshots preserved: [travelling_salesman_v2.cpp](../codingame/travelling_salesman_v2.cpp) and [travelling_salesman_v1.cpp](../codingame/versions/travelling_salesman_v1.cpp).', '',
+    '## Reproduce', '',
     '```sh',
     'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release',
     'cmake --build build -j4',
@@ -190,11 +190,11 @@ text += [
     'python3 tools/export_codingame.py',
     'c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic codingame/travelling_salesman.cpp -o travelling-salesman',
     'python3 tests/validate.py --build build --standalone ./travelling-salesman --output build/validation.json',
-    'python3 benchmarks/v3/compare.py --baseline /chemin/vers/v2/build/tsp --candidate build/tsp --output benchmarks/v3/results/reproduction.jsonl',
-    'python3 benchmarks/v3/tsplib_eval.py --baseline /chemin/vers/v2/build/tsp --candidate build/tsp --seconds 0.25 --output benchmarks/v3/results/tsplib-repro.jsonl',
+    'python3 benchmarks/v3/compare.py --baseline /path/to/v2/build/tsp --candidate build/tsp --output benchmarks/v3/results/reproduction.jsonl',
+    'python3 benchmarks/v3/tsplib_eval.py --baseline /path/to/v2/build/tsp --candidate build/tsp --seconds 0.25 --output benchmarks/v3/results/tsplib-repro.jsonl',
     '```', '',
-    'Le présent rapport se régénère depuis les traces enregistrées via `python3 benchmarks/v3/report.py`. Les campagnes antérieures restent dans [RAPPORT-V2.md](RAPPORT-V2.md) et [RAPPORT.md](RAPPORT.md).', ''
+    'This report regenerates from recorded traces via `python3 benchmarks/v3/report.py`. Earlier campaigns remain in [REPORT-V2.md](REPORT-V2.md) and [REPORT.md](REPORT.md).', ''
 ]
 
-(REPO / 'docs/RAPPORT-V3.md').write_text('\n'.join(text))
+(REPO / 'docs/REPORT-V3.md').write_text('\n'.join(text))
 print(json.dumps(summary, indent=2))

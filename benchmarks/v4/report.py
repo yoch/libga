@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify provenance/integrity and generate docs/RAPPORT-V4.md + benchmarks/v4/summary.json.
+"""Verify provenance/integrity and generate docs/REPORT-V4.md + benchmarks/v4/summary.json.
 
 All integrity checks raise ValueError explicitly (never Python `assert`), so running
 with `python3 -O` still enforces every cryptographic, schema, and arithmetic check.
@@ -396,44 +396,44 @@ def run_report(repo: Path, check_only: bool = False, frozen: bool = False, verif
         v4_wins = (v4_val_num < v3_val_num) if lower_is_better else (v4_val_num > v3_val_num)
         return (v3_s, f'**{v4_s}**') if v4_wins else (f'**{v3_s}**', v4_s)
 
-    def pl(n, s, p): return f'{n} {s if n <= 1 else p}'
+    def pl(n, s, p): return f'{n} {s if n == 1 else p}'
 
     text = [
-        '# libga V4 : architecture sans état caché, GPX2 + EAX-Block2, GOMEA, L-SHADE et nouvelles applications (CVRP, MAX-SAT, QAP)', '',
-        f'La référence de comparaison est la **V3.1** (`3dd7cca`, `codingame/travelling_salesman_v3.cpp`). Toutes les mesures appariées ci-dessous sont exécutées sur la même machine (`{ops["platform"]}`, `{ops["compiler"]}`) avec **zéro allocation dans la boucle chaude** vérifiée sur 100 % des essais et intégrité cryptographique des en-têtes (`headers_digest: {prov["headers_digest"][:16]}`), binaires et journaux sanitizers contrôlée par `benchmarks/v4/report.py` (y compris sous `python3 -O`).', '',
-        '## Résultats principaux V4-R2 face à V3.1', '',
-        f'- **Budget de travail fixe (`--work 5000000`, temps moyen V3.1 {fin_5m["mean_wall_v3"]:.3f} s / V4 {fin_5m["mean_wall_v4"]:.3f} s sur le corpus final gelé de 150 à 300 villes)** : circuits **{fin_5m["mean_gain"]:+.3f} %** face à V3.1 sur 24 paires (**{pl(fin_5m["wins"], "gain", "gains")}, {pl(fin_5m["ties"], "égalité", "égalités")}, {pl(fin_5m["losses"], "perte", "pertes")}** ; IC bootstrap hiérarchique 95 % **[{fin_5m["ci"][0]:+.3f} ; {fin_5m["ci"][1]:+.3f}] %**), avec variance nulle sur **{fin_5m["zero_v4"]}/8 instances** contre {fin_5m["zero_v3"]}/8 pour V3.1.',
-        f'- **Reproductibilité déterministe (`--seed 611 --work 10000000` sur `final-uniform-300.txt`, 10 processus neufs)** : longueur **{val["fixed_work"]["stats"]["length"]:.3f}** (contre **{v3_fixed_len:.3f}** en V3.1), SHA-256 `{val["fixed_work"]["tour_sha256"]}`, 0 allocation.',
-        f'- **Budget complet CodinGame (4,8 s, 48 essais appariés)** : **{fin_48s["zero_v4"]}/8 instances à variance strictement nulle**, **{pl(fin_48s["losses"], "régression", "régressions")}** ({pl(fin_48s["wins"], "gain", "gains")}, {pl(fin_48s["ties"], "égalité", "égalités")}, {pl(fin_48s["losses"], "perte", "pertes")}), temps extérieur maximal **{fin_48s["max_wall_v4"]:.4f} s** (0 dépassement de 5 s).',
-        '- **12 instances officielles TSPLIB (`EUC_2D`, 150 à 299 villes, 60 essais par budget)** :',
-        f'  - À **0,05 s** : V4 **{tsp_005["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_005["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_005["v3_exact_total"]}/60** ({tsp_005["v3_mean_gap"]:.4f} %).',
-        f'  - À **0,25 s** : V4 **{tsp_025["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_025["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_025["v3_exact_total"]}/60** ({tsp_025["v3_mean_gap"]:.4f} %).',
-        f'  - À **1,00 s** : V4 **{tsp_100["v4_exact_total"]}/60 exacts** (écart moyen **{tsp_100["v4_mean_gap"]:.4f} %**) contre V3.1 **{tsp_100["v3_exact_total"]}/60** ({tsp_100["v3_mean_gap"]:.4f} %).',
-        f'- **Passage à l’échelle jusqu’à 3 000 villes (`N = 600` et `N = 1 000`, au-delà de la limite V3 de 300 villes)** : en 1,5 s, le moteur hybride V4 surpasse la recherche locale LK multidépart de **+{new_apps["large_tsp"][0]["mean_gain_percent"]:.3f} %** (`uniform-600`), **+{new_apps["large_tsp"][1]["mean_gain_percent"]:.3f} %** (`clustered-600`) et **+{new_apps["large_tsp"][2]["mean_gain_percent"]:.3f} %** (`uniform-1000`), avec 0 allocation.', '',
-        '## Nouveautés architecturales, contrats publics et durcissement V4 (Rounds 1–3)', '',
-        '### 1. Cœur générique et modules d’opérateurs (`include/ga/`)', '',
-        '- **`include/ga/core.hpp`** :',
-        '  - **Contrat strict `const P&` sur les problèmes `Workspace`** : tous les traits `Has*Ws` et la délégation `Engine` exigent des méthodes `const` dès qu’un `struct Workspace` est déclaré ; les problèmes legacy sans `Workspace` conservent leurs hooks mutables `P&`. *Précision* : l’exigence `const` empêche les mutations accidentelles de membres ordinaires, mais ne garantit pas la réentrance multi-thread d’un `Problem` utilisateur qui modifierait des membres `mutable` ou un état global sans synchronisation. `noexcept` conditionnel sur `better()`, flag explicite `has_best_` évitant tout problème aux bornes `INT64_MAX`/`INT64_MIN` dans `Engine` et `IslandEngine`.',
-        '  - **Budget coopératif, tranches et résilience aux exceptions** : garde contre débordement `chrono::duration` / valeurs négatives / NaN dans `Budget::slice()`, saturation d’initialisation temporaire (récupérable par renouvellement même à `count_ == 1`), et durabilité d’état en cas d’exception dans les hooks problème (`Engine` et `IslandEngine`).',
-        '  - **Dispatch `if constexpr` mutuellement exclusif pour `recombine` scoré (`HasRecombineScoredWs`) + `improve()` booléen optionnel** : permet à un `Problem` d’exposer uniquement `recombine(a, fa, b, fb, out, ws, rng, budget)` sans `crossover`/`mutate` ni `recombine` non scoré, et élimine les réévaluations redondantes (ex. `BrkgaProblem` : 14 décodages pour 4 init + 10 enfants au lieu de 47).',
-        '  - **Dédoublonnage Zobrist en $O(1)$ (`HasHash`)**, injection publique vérifiée (`Engine::inject`), migration synchrone en anneau sans cascade (`IslandEngine`), bandit UCB1 actualisé (`OperatorBandit<K>`) et fitness biaisée paramétrique façon HGS.',
-        '- **`include/ga/real.hpp`** : opérateurs continus bornés sans allocation à arithmétique de milieu/interpolation anti-débordement (`safe_midpoint`, `safe_lerp`, valides sur tout intervalle fini `lo <= hi`, y compris dégénérés `lo == hi`, très étroits, proches de `DBL_MAX` ou `[-1e308, +1e308]`), **L-SHADE** avec reprise de génération (`gen_cursor_`), contrôle de débordement sur les tailles de buffers/archives et `has_best()` (*l’invariance bit-pour-bit au découpage des budgets s’applique avec un horizon LPSR explicite `cfg.lpsr_evaluations > 0` ; en mode adaptatif par défaut `lpsr_evaluations == 0`, la réduction suit la progression `budget.work / budget.limit()` de chaque budget actif*), et **BRKGA-IPR** sans décodage redondant (*limite heuristique* : IPR à guide unique issu du meilleur vecteur vu dans le `Workspace`, déclenché avec probabilité `ipr_rate = 0,20`, sans garantie d’optimalité globale sur décodeurs non séparables).',
-        '- **`include/ga/linkage.hpp`** : **LTGA / GOMEA** (*NN-Chain UPGMA* en $O(n^2)$ avec bris d’égalité déterministe anti-cycle, validation stricte d’alphabet `[0, K)` et anti-débordement, rollback RAII sur exception et repli élite standard sur *Forced Improvement* pour les fonctions déceptives).',
-        '- **`include/ga/alloc_tracker.hpp`** : modèle *opt-in* multi-TU (`#define GA_ALLOC_TRACKER_IMPLEMENTATION` dans une seule unité de traduction), compteur atomique partagé et délégation `nothrow` conforme C++17 honorant `std::get_new_handler()`. *Note TSan* : sous ThreadSanitizer, les surcharges globales `operator new`/`delete` sont désactivées automatiquement pour coexister avec `libclang_rt.tsan_cxx` ; les preuves « 0 allocation » proviennent exclusivement des builds Release et ASan+UBSan.', '',
-        '### 2. Solveur TSP V4 (`include/problems/tsp.hpp`)', '',
-        '- **Sémantique valeur propre (`Tsp`)**, **GPX2 $O(n)$ durci** (contrôle strict degré 2, interdiction d’auto-boucles / sous-tours / doublons de villes, ticks périodiques coopératifs ; *limite heuristique* : fusion heuristique bornée à 6 passes $O(n)$ sur les composantes infaisables et passes fantômes degré 4 conditionnelles si la passe 1 n’a pas déjà produit d’hybride distinct — exact sur les $2^q$ combinaisons des partitions faisables trouvées, mais pas solveur exponentiel exhaustif du graphe-union $G_u$), **cascade EAX Stage II (`Block2`) → GPX2** et mise à jour propre de `last_arm_work` / `last_arm_valid` lors d’une coupure de budget dans `recombine()`.',
-        f'- **Optimisations locales** : `or_opt(1..3)` chirurgical $O(|\\Delta|)$, `sequential_kopt` jusqu’à profondeur 7, `evaluate()` déroulé 4 voies (**{eval_ratio:.2f}×** plus rapide), et garde `dirty_tour_hash`.', '',
-        '### 3. Trois nouvelles applications (`include/problems/` et `apps/`)', '',
-        '- **`cvrp` (`include/problems/cvrp.hpp`)** : décodage exact **`Split` en $O(n)$ en arithmétique Double-Double 106 bits (Dekker)** pour `pref_d`, `dp_v` et `g_cache` (éliminant l’annulation numérique jusqu’aux ratios d’échelle $10^{14}$), croisement **SREX** + OX, recherche locale à listes doublement chaînées $O(1)$ (**SWAP\\*** Top-3 observable via `improve_observed` / `lookup_top3_excluding` + **2-opt\\*** inter-routes / fusion de routes) et phase exploratoire à **pénalité adaptative de surcapacité + réparation** façon HGS-CVRP (Vidal).',
-        '- **`maxsat` (`include/problems/maxsat.hpp`, `apps/maxsat.cpp`)** : séparation stricte et invariante à l’ordre des clauses entre **mode entier exact 64 bits** (`is_exact_int() == true`, arithmétique `int64_t` exacte sans dérive jusqu’à `INT64_MAX`, rejet par `std::overflow_error` au-delà) et **mode flottant approché** (`is_exact_int() == false`, IEEE-754 binary64 compensé **Neumaier**, où les accesseurs `*_int()` lèvent `std::logic_error`), **Partition Crossover (PX)** tické en $O(n + \\sum |c|)$, et recherche locale `good_list` + **BMS(32)**.',
-        '- **`qap` (`include/problems/qap.hpp`)** : mise à jour incrémentale **Taillard $O(1)$ par paire ($O(n^2)$ par pas)** généralisée aux matrices **asymétriques et à diagonales non nulles**, recherche tabou robuste tickée et **Path Relinking**.', '',
-        '### 4. Notes de migration V3 → V4', '',
-        '- **`Tsp::stats()`** : le membre référence public `tsp.stats` (qui cassait copie/déplacement) est remplacé par les accesseurs `tsp.stats()` / `const Tsp::stats()`.',
-        '- **`MaxSat::evaluate()`** : retourne un coût lexicographique structuré `MaxSatCost` (`{hard_unsat, soft_unsat_int, soft_unsat, exact_int}` minimisé par `Engine<MaxSat, Objective::minimize>`) au lieu d’un scalaire `double` ; utiliser `satisfied_weight()` ou `satisfied_weight_int()` pour le poids satisfait.',
-        '- **`ga/alloc_tracker.hpp`** : définir `#define GA_ALLOC_TRACKER_IMPLEMENTATION` dans exactement une unité de traduction d’un exécutable pour installer les surcharges globales `operator new`/`delete` (sûr par défaut en multi-TU).',
-        '- **Problèmes avec `Workspace`** : dès qu’un problème déclare `struct Workspace`, ses crochets doivent être qualifiés `const` (les problèmes legacy sans `Workspace` restent inchangés).', '',
-        '## Courbe anytime 3 versions : V3.1 (`3dd7cca`) vs V4-R0 (`9e70d62`) vs V4-R2 (12 TSPLIB × 3 graines = 36 essais / budget)', '',
-        '| Budget | V3.1 (`3dd7cca`) | V4-R0 (`9e70d62`) | V4-R2 (durcie) |',
+        '# libga V4: Stateless Architecture, GPX2 + EAX-Block2, GOMEA, L-SHADE, and New Applications (CVRP, MAX-SAT, QAP)', '',
+        f'The comparison baseline is **V3.1** (`3dd7cca`, `codingame/travelling_salesman_v3.cpp`). All paired measurements below ran on the same machine (`{ops["platform"]}`, `{ops["compiler"]}`) with **zero allocations inside the hot loop** verified on 100% of trials and cryptographic integrity of headers (`headers_digest: {prov["headers_digest"][:16]}`), binaries, and sanitizer logs enforced by `benchmarks/v4/report.py` (including under `python3 -O`).', '',
+        '## Headline V4-R2 Results vs V3.1', '',
+        f'- **Fixed work budget (`--work 5000000`, mean wall time V3.1 {fin_5m["mean_wall_v3"]:.3f} s / V4 {fin_5m["mean_wall_v4"]:.3f} s on the frozen 150–300-city final corpus)**: tours **{fin_5m["mean_gain"]:+.3f}%** vs V3.1 across 24 pairs (**{pl(fin_5m["wins"], "win", "wins")}, {pl(fin_5m["ties"], "tie", "ties")}, {pl(fin_5m["losses"], "loss", "losses")}**; 95% hierarchical bootstrap CI **[{fin_5m["ci"][0]:+.3f}, {fin_5m["ci"][1]:+.3f}]%**), with zero variance on **{fin_5m["zero_v4"]}/8 instances** vs {fin_5m["zero_v3"]}/8 for V3.1.',
+        f'- **Deterministic reproducibility (`--seed 611 --work 10000000` on `final-uniform-300.txt`, 10 fresh processes)**: length **{val["fixed_work"]["stats"]["length"]:.3f}** (vs **{v3_fixed_len:.3f}** in V3.1), SHA-256 `{val["fixed_work"]["tour_sha256"]}`, 0 loop allocations.',
+        f'- **Full 4.8 s budget (48 paired trials)**: **{fin_48s["zero_v4"]}/8 instances with strictly zero variance**, **{pl(fin_48s["losses"], "regression", "regressions")}** ({pl(fin_48s["wins"], "win", "wins")}, {pl(fin_48s["ties"], "tie", "ties")}, {pl(fin_48s["losses"], "loss", "losses")}), maximum external wall time **{fin_48s["max_wall_v4"]:.4f} s** (0 trials over 5 s).',
+        '- **12 official TSPLIB instances (`EUC_2D`, 150–299 cities, 60 trials per budget)**:',
+        f'  - At **0.05 s**: V4 **{tsp_005["v4_exact_total"]}/60 exact** (mean gap **{tsp_005["v4_mean_gap"]:.4f}%**) vs V3.1 **{tsp_005["v3_exact_total"]}/60** ({tsp_005["v3_mean_gap"]:.4f}%).',
+        f'  - At **0.25 s**: V4 **{tsp_025["v4_exact_total"]}/60 exact** (mean gap **{tsp_025["v4_mean_gap"]:.4f}%**) vs V3.1 **{tsp_025["v3_exact_total"]}/60** ({tsp_025["v3_mean_gap"]:.4f}%).',
+        f'  - At **1.00 s**: V4 **{tsp_100["v4_exact_total"]}/60 exact** (mean gap **{tsp_100["v4_mean_gap"]:.4f}%**) vs V3.1 **{tsp_100["v3_exact_total"]}/60** ({tsp_100["v3_mean_gap"]:.4f}%).',
+        f'- **Scaling up to 3,000 cities (`N = 600` and `N = 1,000`, beyond V3’s 300-city limit)**: in 1.5 s, the V4 hybrid engine beats multistart LK local search by **+{new_apps["large_tsp"][0]["mean_gain_percent"]:.3f}%** (`uniform-600`), **+{new_apps["large_tsp"][1]["mean_gain_percent"]:.3f}%** (`clustered-600`), and **+{new_apps["large_tsp"][2]["mean_gain_percent"]:.3f}%** (`uniform-1000`), with 0 loop allocations.', '',
+        '## Architectural Changes, Public Contracts, and V4 Hardening (Rounds 1–3)', '',
+        '### 1. Generic Core and Operator Modules (`include/ga/`)', '',
+        '- **`include/ga/core.hpp`**:',
+        '  - **Strict `const P&` contract on `Workspace` problems**: all `Has*Ws` traits and `Engine` dispatch require `const`-qualified hooks whenever `struct Workspace` is declared; legacy problems without `Workspace` keep mutable `P&` hooks. *Clarification*: `const` prevents accidental mutation of ordinary members, though it does not guarantee multi-thread reentrancy if a user `Problem` mutates `mutable` members or global state without synchronization. Conditional `noexcept` on `better()`, explicit `has_best_` flag avoiding `INT64_MAX`/`INT64_MIN` sentinel pitfalls in `Engine` and `IslandEngine`.',
+        '  - **Cooperative budgets, slicing, and exception safety**: guards against `chrono::duration` overflow, negative values, and `NaN` in `Budget::slice()`; recovery from temporary initialization saturation via renewal even at `count_ == 1`; state durability when user problem hooks throw (`Engine` and `IslandEngine`).',
+        '  - **Mutually exclusive `if constexpr` dispatch for scored `recombine` (`HasRecombineScoredWs`) + optional boolean `improve()`**: allows a `Problem` to expose only `recombine(a, fa, b, fb, out, ws, rng, budget)` without `crossover`/`mutate` or unscored `recombine`, eliminating redundant evaluations (e.g., `BrkgaProblem`: 14 decodes for 4 init + 10 offspring instead of 47).',
+        '  - **$O(1)$ Zobrist deduplication (`HasHash`)**, validated public injection (`Engine::inject`), synchronous ring migration without cascades (`IslandEngine`), updated UCB1 bandit (`OperatorBandit<K>`), and parametric HGS-style biased fitness.',
+        '- **`include/ga/real.hpp`**: allocation-free box-constrained continuous operators with overflow-safe midpoint/interpolation arithmetic (`safe_midpoint`, `safe_lerp`, valid for any finite interval `lo <= hi`, including degenerate `lo == hi`, ultra-narrow intervals, values near `DBL_MAX`, or `[-1e308, +1e308]`), **L-SHADE** with exact generation resume (`gen_cursor_`), overflow checks on buffer/archive sizes, and `has_best()` (*bit-exact budget-splitting invariance applies with an explicit LPSR horizon `cfg.lpsr_evaluations > 0`; in default adaptive mode `lpsr_evaluations == 0`, reduction tracks `budget.work / budget.limit()` of each active budget*), and **BRKGA-IPR** without redundant decodes (*heuristic limitation*: single-guide IPR using the best vector seen in `Workspace`, triggered with probability `ipr_rate = 0.20`, without global optimality guarantees on non-separable decoders).',
+        '- **`include/ga/linkage.hpp`**: **LTGA / GOMEA** (*NN-Chain UPGMA* in $O(n^2)$ with cycle-free deterministic tie-breaking, strict alphabet validation `[0, K)` and overflow guards, RAII rollback on exceptions, and standard elite fallback on *Forced Improvement* for deceptive landscapes).',
+        '- **`include/ga/alloc_tracker.hpp`**: opt-in multi-TU model (`#define GA_ALLOC_TRACKER_IMPLEMENTATION` in exactly one translation unit), shared atomic counter, and C++17-compliant `nothrow` delegation honoring `std::get_new_handler()`. *TSan note*: under ThreadSanitizer, global `operator new`/`delete` overrides are automatically disabled to coexist with `libclang_rt.tsan_cxx`; zero-allocation proofs come exclusively from Release and ASan+UBSan builds.', '',
+        '### 2. TSP V4 Solver (`include/problems/tsp.hpp`)', '',
+        '- **Proper value semantics (`Tsp`)**, **hardened $O(n)$ GPX2** (strict degree-2 checks, forbidding self-loops, sub-tours, and duplicate cities, cooperative periodic ticks; *heuristic limitation*: heuristic merging bounded to 6 $O(n)$ passes on infeasible components and conditional degree-4 ghost passes if pass 1 has not already produced a distinct hybrid—exact over the $2^q$ combinations of discovered feasible partitions, not an exhaustive exponential union-graph $G_u$ solver), **EAX Stage II (`Block2`) → GPX2 cascade**, and clean `last_arm_work` / `last_arm_valid` bookkeeping on mid-`recombine()` budget interruption.',
+        f'- **Local optimizations**: surgical $O(|\\Delta|)$ `or_opt(1..3)`, `sequential_kopt` up to depth 7, 4-way unrolled `evaluate()` (**{eval_ratio:.2f}×** faster), and `dirty_tour_hash` guard.', '',
+        '### 3. Three New Applications (`include/problems/` and `apps/`)', '',
+        '- **`cvrp` (`include/problems/cvrp.hpp`)**: exact **$O(n)$ `Split` decoding in 106-bit Double-Double arithmetic (Dekker)** for `pref_d`, `dp_v`, and `g_cache` (eliminating catastrophic cancellation up to $10^{14}$ scale ratios), **SREX** + OX crossover, $O(1)$ doubly-linked-list local search (**SWAP\\*** Top-3 observable via `improve_observed` / `lookup_top3_excluding` + inter-route **2-opt\\*** / route merging), and an exploratory phase with **adaptive overload penalty + repair** in the style of HGS-CVRP (Vidal).',
+        '- **`maxsat` (`include/problems/maxsat.hpp`, `apps/maxsat.cpp`)**: strict, clause-order-invariant separation between **exact 64-bit integer mode** (`is_exact_int() == true`, exact `int64_t` arithmetic up to `INT64_MAX`, rejecting overflow with `std::overflow_error`) and **approximate floating-point mode** (`is_exact_int() == false`, Neumaier-compensated IEEE-754 binary64 where `*_int()` accessors throw `std::logic_error`), ticked $O(n + \\sum |c|)$ **Partition Crossover (PX)**, and `good_list` + **BMS(32)** local search.',
+        '- **`qap` (`include/problems/qap.hpp`)**: **Taillard $O(1)$ per-pair ($O(n^2)$ per-step)** incremental move updates generalized to **asymmetric matrices with non-zero diagonals**, ticked Robust Tabu Search, and **Path Relinking**.', '',
+        '### 4. V3 → V4 Migration Notes', '',
+        '- **`Tsp::stats()`**: the public reference member `tsp.stats` (which broke copy/move semantics) is replaced by `tsp.stats()` / `const Tsp::stats()` accessors.',
+        '- **`MaxSat::evaluate()`**: returns a structured lexicographic cost `MaxSatCost` (`{hard_unsat, soft_unsat_int, soft_unsat, exact_int}` minimized by `Engine<MaxSat, Objective::minimize>`) instead of a `double` scalar; use `satisfied_weight()` or `satisfied_weight_int()` for total satisfied weight.',
+        '- **`ga/alloc_tracker.hpp`**: define `#define GA_ALLOC_TRACKER_IMPLEMENTATION` in exactly one translation unit per executable to install global `operator new`/`delete` hooks (safe by default across multiple TUs).',
+        '- **Problems with `Workspace`**: once a problem declares `struct Workspace`, its hooks must be `const`-qualified (legacy problems without `Workspace` remain unchanged).', '',
+        '## Three-Way Anytime Curve: V3.1 (`3dd7cca`) vs V4-R0 (`9e70d62`) vs V4-R2 (12 TSPLIB × 3 seeds = 36 trials / budget)', '',
+        '| Budget | V3.1 (`3dd7cca`) | V4-R0 (`9e70d62`) | V4-R2 (hardened) |',
         '|---:|---:|---:|---:|',
     ]
 
@@ -443,35 +443,35 @@ def run_report(repo: Path, check_only: bool = False, frozen: bool = False, verif
         e3, e0, e2 = row['v3_exact'], row['v4_r0_exact'], row['v4_r2_exact']
         best_g = min(g3, g0, g2)
         def fmt_cell(g, e):
-            s = f'{g:.4f} % ({e}/{n_r})'
+            s = f'{g:.4f}% ({e}/{n_r})'
             return f'**{s}**' if abs(g - best_g) <= 1e-9 else s
         text.append(f'| {row["budget_ms"]} ms | {fmt_cell(g3, e3)} | {fmt_cell(g0, e0)} | {fmt_cell(g2, e2)} |')
 
     text += [
         '',
-        '## Étude d’ablation GPX2 et bandit 2 bras (TSPLIB 6 instances dures @ 40 ms & `uniform-600` @ 500 ms)', '',
-        '| Variante | TSPLIB 6 dures @ 40 ms (30 essais) | `uniform-600` @ 500 ms (5 graines) | Enfants / essai (`N=600`) |',
+        '## GPX2 and 2-Arm Bandit Ablation Study (6 Hard TSPLIB @ 40 ms & `uniform-600` @ 500 ms)', '',
+        '| Variant | 6 Hard TSPLIB @ 40 ms (30 trials) | `uniform-600` @ 500 ms (5 seeds) | Offspring / trial (`N=600`) |',
         '|---|---:|---:|---:|',
     ]
     labels_gpx = [
-        ('hybrid_default', 'V4-R2 défaut (bandit EAX-1AB vs Block2+GPX2 fantôme conditionnel)'),
-        ('hybrid_always_ghost', 'Bandit + GPX2 fantôme systématique'),
-        ('hybrid_no_block2', 'Bandit + GPX2 sans Block2'),
-        ('eax_only', 'EAX seul (`--crossover eax`)'),
-        ('gpx2_only', 'GPX2 seul (`--crossover gpx2`)'),
+        ('hybrid_default', 'V4-R2 default (bandit EAX-1AB vs Block2+conditional-ghost GPX2)'),
+        ('hybrid_always_ghost', 'Bandit + always-ghost GPX2'),
+        ('hybrid_no_block2', 'Bandit + GPX2 without Block2'),
+        ('eax_only', 'EAX only (`--crossover eax`)'),
+        ('gpx2_only', 'GPX2 only (`--crossover gpx2`)'),
     ]
     for key, label in labels_gpx:
         t04 = gpx_study['tsplib_0.04s'][key]
         u6 = gpx_study['uniform_600_0.5s'][key]
         text.append(
-            f'| {label} | {t04["mean_gap"]:.4f} % ({t04["exact"]}/{t04["total"]}) | '
+            f'| {label} | {t04["mean_gap"]:.4f}% ({t04["exact"]}/{t04["total"]}) | '
             f'{u6["mean_length"]:.1f} (min {u6["min_length"]:.1f}) | {u6["mean_children"]:.1f} |'
         )
 
     text += [
         '',
-        '## Débits bas niveau (même machine, mêmes tours aléatoires fixes)', '',
-        '| Opération (300 villes) | V3.1 | V4-R2 | Rapport V4/V3 | Allocations boucle |',
+        '## Low-Level Throughput (Same Machine, Same Fixed Random Tours)', '',
+        '| Operation (300 cities) | V3.1 | V4-R2 | V4/V3 ratio | Loop allocations |',
         '|---|---:|---:|---:|---:|',
     ]
     for op_name in ['evaluate-300', 'two-opt-delta', 'ox-300', 'eax-300-with-repair', 'local-search-300']:
@@ -481,17 +481,17 @@ def run_report(repo: Path, check_only: bool = False, frozen: bool = False, verif
         ratio_s = f'**{ratio:.2f}×**' if ratio >= 1.01 else f'{ratio:.2f}×'
         text.append(f'| `{op_name}` | {r3["per_second"]:,.0f} ops/s | {r4["per_second"]:,.0f} ops/s | {ratio_s} | 0 |')
     gpx_op = ops_v4['gpx2-300']
-    text.append(f'| `gpx2-300` (nouveau) | — | {gpx_op["per_second"]:,.0f} ops/s | — | 0 |')
+    text.append(f'| `gpx2-300` (new) | — | {gpx_op["per_second"]:,.0f} ops/s | — | 0 |')
     assign_ratio = a3['median_seconds'] / a4['median_seconds']
     assign_ratio_s = f'**{assign_ratio:.2f}×**' if assign_ratio >= 1.01 else f'{assign_ratio:.2f}×'
-    text.append(f'| `assignment` pb2 (500k work, médiane / 5) | {a3["median_seconds"]:.4f} s | {a4["median_seconds"]:.4f} s | {assign_ratio_s} | 0 |')
+    text.append(f'| `assignment` pb2 (500k work, median / 5) | {a3["median_seconds"]:.4f} s | {a4["median_seconds"]:.4f} s | {assign_ratio_s} | 0 |')
     ls_ratio = ops_v4['local-search-300']['per_second'] / ops_v3['local-search-300']['per_second']
     text += [
         '',
-        f'*Note : sur `local-search-300`, le décompte exact des candidats non-arêtes dans `sequential_kopt` explore un voisinage Lin-Kernighan plus riche par appel ({ls_ratio:.2f}× en appels/s), ce qui se traduit par des gains nets dès 20–100 ms et à budget fixe ({fin_5m["mean_gain"]:+.3f} % à 5M work).*',
+        f'*Note: on `local-search-300`, exact non-tour-edge candidate counting inside `sequential_kopt` explores a richer Lin-Kernighan neighborhood per call ({ls_ratio:.2f}× calls/s), translating into net gains from 20–100 ms onward and at fixed work ({fin_5m["mean_gain"]:+.3f}% at 5M work).*',
         '',
-        '## Comparaison appariée sur le corpus final gelé à budget court (`--work 5000000`) et complet (`4,8 s`)', '',
-        '| Instance | V3.1 @ 5M work | V4-R2 @ 5M work | Gain V4 @ 5M (%) | V4-R2 @ 4,8 s (écart-type) |',
+        '## Paired Comparison on the Frozen Final Corpus at Short (`--work 5000000`) and Full (`4.8 s`) Budgets', '',
+        '| Instance | V3.1 @ 5M work | V4-R2 @ 5M work | V4 gain @ 5M (%) | V4-R2 @ 4.8 s (std dev) |',
         '|---|---:|---:|---:|---:|',
     ]
     for n in fin_5m['names']:
@@ -508,39 +508,39 @@ def run_report(repo: Path, check_only: bool = False, frozen: bool = False, verif
 
     text += [
         '',
-        '## Vérité terrain TSPLIB (12 instances `EUC_2D`, 5 graines = 60 essais par budget)', '',
-        '| Instance | Villes | Optimum | V3.1 @ 0,05 s | V4-R2 @ 0,05 s | V3.1 @ 0,25 s | V4-R2 @ 0,25 s | V3.1 @ 1,0 s | V4-R2 @ 1,0 s |',
+        '## TSPLIB Ground Truth (12 `EUC_2D` Instances, 5 Seeds = 60 Trials per Budget)', '',
+        '| Instance | Cities | Optimum | V3.1 @ 0.05 s | V4-R2 @ 0.05 s | V3.1 @ 0.25 s | V4-R2 @ 0.25 s | V3.1 @ 1.0 s | V4-R2 @ 1.0 s |',
         '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]
     for p05, p25, p10 in zip(tsp_005['per_instance'], tsp_025['per_instance'], tsp_100['per_instance']):
-        s3_05, s4_05 = fmt_pair(f'{p05["v3_gap"]:.3f} % ({p05["v3_exact"]}/5)', f'{p05["v4_gap"]:.3f} % ({p05["v4_exact"]}/5)', p05['v3_gap'], p05['v4_gap'])
-        s3_25, s4_25 = fmt_pair(f'{p25["v3_gap"]:.4f} % ({p25["v3_exact"]}/5)', f'{p25["v4_gap"]:.4f} % ({p25["v4_exact"]}/5)', p25['v3_gap'], p25['v4_gap'])
-        s3_10, s4_10 = fmt_pair(f'{p10["v3_gap"]:.4f} % ({p10["v3_exact"]}/5)', f'{p10["v4_gap"]:.4f} % ({p10["v4_exact"]}/5)', p10['v3_gap'], p10['v4_gap'])
+        s3_05, s4_05 = fmt_pair(f'{p05["v3_gap"]:.3f}% ({p05["v3_exact"]}/5)', f'{p05["v4_gap"]:.3f}% ({p05["v4_exact"]}/5)', p05['v3_gap'], p05['v4_gap'])
+        s3_25, s4_25 = fmt_pair(f'{p25["v3_gap"]:.4f}% ({p25["v3_exact"]}/5)', f'{p25["v4_gap"]:.4f}% ({p25["v4_exact"]}/5)', p25['v3_gap'], p25['v4_gap'])
+        s3_10, s4_10 = fmt_pair(f'{p10["v3_gap"]:.4f}% ({p10["v3_exact"]}/5)', f'{p10["v4_gap"]:.4f}% ({p10["v4_exact"]}/5)', p10['v3_gap'], p10['v4_gap'])
         text.append(f'| {p05["instance"]} | {p05["n"]} | {p05["optimum"]} | {s3_05} | {s4_05} | {s3_25} | {s4_25} | {s3_10} | {s4_10} |')
-    t3_05, t4_05 = fmt_pair(f'{tsp_005["v3_mean_gap"]:.4f} % ({tsp_005["v3_exact_total"]}/60)', f'{tsp_005["v4_mean_gap"]:.4f} % ({tsp_005["v4_exact_total"]}/60)', tsp_005['v3_mean_gap'], tsp_005['v4_mean_gap'])
-    t3_25, t4_25 = fmt_pair(f'{tsp_025["v3_mean_gap"]:.4f} % ({tsp_025["v3_exact_total"]}/60)', f'{tsp_025["v4_mean_gap"]:.4f} % ({tsp_025["v4_exact_total"]}/60)', tsp_025['v3_mean_gap'], tsp_025['v4_mean_gap'])
-    t3_10, t4_10 = fmt_pair(f'{tsp_100["v3_mean_gap"]:.4f} % ({tsp_100["v3_exact_total"]}/60)', f'{tsp_100["v4_mean_gap"]:.4f} % ({tsp_100["v4_exact_total"]}/60)', tsp_100['v3_mean_gap'], tsp_100['v4_mean_gap'])
-    text.append(f'| **Total / moyenne** | 150–299 | — | {t3_05} | {t4_05} | {t3_25} | {t4_25} | {t3_10} | {t4_10} |')
+    t3_05, t4_05 = fmt_pair(f'{tsp_005["v3_mean_gap"]:.4f}% ({tsp_005["v3_exact_total"]}/60)', f'{tsp_005["v4_mean_gap"]:.4f}% ({tsp_005["v4_exact_total"]}/60)', tsp_005['v3_mean_gap'], tsp_005['v4_mean_gap'])
+    t3_25, t4_25 = fmt_pair(f'{tsp_025["v3_mean_gap"]:.4f}% ({tsp_025["v3_exact_total"]}/60)', f'{tsp_025["v4_mean_gap"]:.4f}% ({tsp_025["v4_exact_total"]}/60)', tsp_025['v3_mean_gap'], tsp_025['v4_mean_gap'])
+    t3_10, t4_10 = fmt_pair(f'{tsp_100["v3_mean_gap"]:.4f}% ({tsp_100["v3_exact_total"]}/60)', f'{tsp_100["v4_mean_gap"]:.4f}% ({tsp_100["v4_exact_total"]}/60)', tsp_100['v3_mean_gap'], tsp_100['v4_mean_gap'])
+    text.append(f'| **Total / mean** | 150–299 | — | {t3_05} | {t4_05} | {t3_25} | {t4_25} | {t3_10} | {t4_10} |')
 
     text += [
         '',
-        '## Vérité terrain publique CVRPLIB Set X (Uchoa et al. 2017 — flotte libre, distances `EUC_2D` arrondies)', '',
-        'Instances téléchargées directement depuis CVRPLIB (`benchmarks/v4/cvrplib/manifest.json`) avec optima prouvés vérifiés indépendamment sur les fichiers `.sol` officiels. Objectif strictement compatible : coût total minimal `floor(d + 0.5)` sans contrainte de nombre fixe de véhicules. Budget : **1,0 s × 5 graines**, 0 allocation boucle.', '',
-        '| Instance | Clients ($N$) | Capacité ($Q$) | Optimum ($K_{\\text{ref}}$) | Sans SWAP* (écart moy.) | V4-R2 SWAP* (écart moy. / min) | Routes moy. |',
+        '## Public CVRPLIB Set X Ground Truth (Uchoa et al. 2017 — Unlimited Fleet, Rounded `EUC_2D`)', '',
+        'Instances downloaded directly from CVRPLIB (`benchmarks/v4/cvrplib/manifest.json`) with proven optima independently verified against the official `.sol` files. Strictly compatible objective: minimum total `floor(d + 0.5)` cost with free fleet size. Budget: **1.0 s × 5 seeds**, 0 loop allocations.', '',
+        '| Instance | Customers ($N$) | Capacity ($Q$) | Optimum ($K_{\\text{ref}}$) | Without SWAP* (mean gap) | V4-R2 SWAP* (mean / min gap) | Mean routes |',
         '|---|---:|---:|---:|---:|---:|---:|',
     ]
     for cv in new_apps['cvrplib']:
         text.append(
             f'| `{cv["name"]}` | {cv["n"]} | {cv["capacity"]} | {cv["optimum"]} ({cv["ref_routes"]}) | '
-            f'{cv["without_swap_star_mean"]:.1f} (+{cv["without_swap_star_gap_percent"]:.3f} %) | '
-            f'**{cv["with_swap_star_mean"]:.1f}** (+{cv["mean_gap_percent"]:.3f} % / min +{cv["min_gap_percent"]:.3f} %, {cv["with_swap_star_min"]}) | '
+            f'{cv["without_swap_star_mean"]:.1f} (+{cv["without_swap_star_gap_percent"]:.3f}%) | '
+            f'**{cv["with_swap_star_mean"]:.1f}** (+{cv["mean_gap_percent"]:.3f}% / min +{cv["min_gap_percent"]:.3f}%, {cv["with_swap_star_min"]}) | '
             f'{cv["mean_routes"]:.1f} |'
         )
     cv_by = {cv['name']: cv for cv in new_apps['cvrplib']}
     c101, c106, c115, c125 = cv_by['X-n101-k25'], cv_by['X-n106-k14'], cv_by['X-n115-k10'], cv_by['X-n125-k30']
     text += [
         '',
-        f'*Note méthodologique : avec l’ajout du 2-opt\\* inter-routes (dont fusion de routes) et de la recherche exploratoire à pénalité adaptative de surcapacité + réparation (façon HGS-CVRP), V4-R2 atteint **+{c115["mean_gap_percent"]:.3f} %** moy. (min +{c115["min_gap_percent"]:.3f} %, `{c115["with_swap_star_min"]}`) sur `X-n115-k10`, **+{c101["min_gap_percent"]:.3f} %** min (`{c101["with_swap_star_min"]}`) sur `X-n101-k25`, **+{c106["mean_gap_percent"]:.3f} %** moy. sur `X-n106-k14` et **+{c125["mean_gap_percent"]:.3f} %** moy. (min +{c125["min_gap_percent"]:.3f} %) sur `X-n125-k30`.*',
+        f'*Methodological note: adding inter-route 2-opt\\* (including route merging) and adaptive overload-penalty exploration + repair (HGS-CVRP style) brings V4-R2 to **+{c115["mean_gap_percent"]:.3f}%** mean (min +{c115["min_gap_percent"]:.3f}%, `{c115["with_swap_star_min"]}`) on `X-n115-k10`, **+{c101["min_gap_percent"]:.3f}%** min (`{c101["with_swap_star_min"]}`) on `X-n101-k25`, **+{c106["mean_gap_percent"]:.3f}%** mean on `X-n106-k14`, and **+{c125["mean_gap_percent"]:.3f}%** mean (min +{c125["min_gap_percent"]:.3f}%) on `X-n125-k30`.*',
     ]
 
     c50 = new_apps['cvrp_50']
@@ -548,40 +548,40 @@ def run_report(repo: Path, check_only: bool = False, frozen: bool = False, verif
     q20 = new_apps['qap_20']
     text += [
         '',
-        '## Passage à l’échelle ($N = 600$ à $1\\,000$) et nouvelles applications V4', '',
-        'Toutes les sorties sont vérifiées indépendamment par `benchmarks/v4/new_apps_eval.py`.', '',
-        '| Problème / Benchmark | Configuration | Référence / Ablation | Résultat V4-R2 | Allocations boucle |',
+        '## Scaling ($N = 600$ to $1{,}000$) and New V4 Applications', '',
+        'All outputs are verified independently by `benchmarks/v4/new_apps_eval.py`.', '',
+        '| Problem / Benchmark | Configuration | Baseline / Ablation | V4-R2 Result | Loop allocations |',
         '|---|---|---|---|---:|',
     ]
     for lt in new_apps['large_tsp']:
         text.append(
-            f'| TSP `{lt["name"]}` | 1,5 s, 3 graines | Local LK seul : {lt["local_mean"]:.1f} | '
-            f'**{lt["ga_mean"]:.1f} ({lt["mean_gain_percent"]:+.3f} %)**, {lt["mean_gpx_success"]:.0f} GPX2 | 0 |'
+            f'| TSP `{lt["name"]}` | 1.5 s, 3 seeds | Local LK only: {lt["local_mean"]:.1f} | '
+            f'**{lt["ga_mean"]:.1f} ({lt["mean_gain_percent"]:+.3f}%)**, {lt["mean_gpx_success"]:.0f} GPX2 | 0 |'
         )
     for cv in new_apps.get('cvrp_corpus', [c50]):
-        g_s = f'**{cv["with_swap_star_mean"]:.1f} ({cv["mean_gain_percent"]:+.3f} %, min {cv["with_swap_star_min"]})**' if cv["with_swap_star_mean"] < cv["without_swap_star_mean"] - 1e-9 else f'{cv["with_swap_star_mean"]:.1f} ({cv["mean_gain_percent"]:+.3f} %, min {cv["with_swap_star_min"]})'
+        g_s = f'**{cv["with_swap_star_mean"]:.1f} ({cv["mean_gain_percent"]:+.3f}%, min {cv["with_swap_star_min"]})**' if cv["with_swap_star_mean"] < cv["without_swap_star_mean"] - 1e-9 else f'{cv["with_swap_star_mean"]:.1f} ({cv["mean_gain_percent"]:+.3f}%, min {cv["with_swap_star_min"]})'
         text.append(
-            f'| `{cv["name"]}` ($N={cv["n"]}, Q={cv["capacity"]}$) | {cv["seconds"]:.2f} s, {cv["seeds"]} graines | Sans SWAP* : {cv["without_swap_star_mean"]:.1f} | '
+            f'| `{cv["name"]}` ($N={cv["n"]}, Q={cv["capacity"]}$) | {cv["seconds"]:.2f} s, {cv["seeds"]} seeds | Without SWAP*: {cv["without_swap_star_mean"]:.1f} | '
             f'{g_s} | 0 |'
         )
     m_px_str = f'**{m60["px_mean_satisfied"]:.1f}**' if m60["px_mean_satisfied"] > m60["uniform_mean_satisfied"] + 1e-9 else f'{m60["px_mean_satisfied"]:.1f}'
     text.append(
-        f'| `maxsat-60` (60 vars, 260 clauses) | 120k work, 5 graines | Uniforme : {m60["uniform_mean_satisfied"]:.1f} | '
-        f'{m_px_str} ({m60["mean_px_success"]:.1f} tunnels PX/essai, {m60["mean_wall"]*1000:.1f} ms) | 0 |'
+        f'| `maxsat-60` (60 vars, 260 clauses) | 120k work, 5 seeds | Uniform: {m60["uniform_mean_satisfied"]:.1f} | '
+        f'{m_px_str} ({m60["mean_px_success"]:.1f} PX tunnels/trial, {m60["mean_wall"]*1000:.1f} ms) | 0 |'
     )
     text.append(
-        f'| `qap-20` (QAPLIB $N=20$) | 800k work, 5 graines | Tabou Taillard $O(1)$ + PR | '
-        f'**min {q20["min_cost"]:.0f}**, moy. {q20["mean_cost"]:.1f} en {q20["mean_seconds"]*1000:.1f} ms | 0 |'
+        f'| `qap-20` (QAPLIB $N=20$) | 800k work, 5 seeds | Taillard $O(1)$ Tabu + PR | '
+        f'**min {q20["min_cost"]:.0f}**, mean {q20["mean_cost"]:.1f} in {q20["mean_seconds"]*1000:.1f} ms | 0 |'
     )
 
     text += [
         '',
-        '## Contrôles mémoire, concurrence, intégrité et export CodinGame', '',
-        '- **3 suites CTest (`tests/test.cpp`, `tests/audit_test.cpp` Rounds 1+2, `tests/multitu_a.cpp`+`multitu_b.cpp`)** : **MAX-SAT** (séparation de domaine invariante à l’ordre, rejet propre des débordements `int64_t` sans UB, Neumaier haute dynamique, PX BFS tické), **Cœur** (`has_best_` à `INT64_MAX`/`INT64_MIN`, rejet compile-time de tout hook `Workspace` non-`const`, récupération sur saturation d’initialisation, garde `Budget::slice()`, durabilité sur exceptions `Engine` & `IslandEngine`), **TSP** (oracle combinatoire graphe-union $G_u$ sur 300 paires, fuzzing métamorphique rotations/inversions/réétiquetages, ticks GPX2, garde `last_arm_valid` sur coupure budget), **CVRP** (vérification directe du cache Top-3 et des listes chaînées de production via `improve_observed`, test de mutation validé, `Split` Double-Double 106 bits à ratio $10^{14}$), **LinkageTree/GOMEA** (repli élite FI déceptif, alphabet $K \\ge 2$, validation bornes, rollback sur exception), **L-SHADE** (LPSR bit-pour-bit invariant au découpage de budgets), **BRKGA-IPR** (0 décodage redondant), **QAP** (oracle matrice complète Taillard $O(1)$ asymétrique + diagonales non nulles), **Multi-TU & `alloc_tracker`** (édition de liens 2 TU, `std::get_new_handler()` sur `nothrow`).',
-        '- **Sanitizers (mode fail-fast)** : AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`, `-fno-sanitize-recover=undefined`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`) et ThreadSanitizer (`-fsanitize=thread`, `TSAN_OPTIONS=halt_on_error=1`) — 3/3 suites CTest passées (0 fuite, 0 UB, 0 data race), journal horodaté par `headers_digest` dans `benchmarks/v4/sanitizers.txt`. Note : les preuves de 0 allocation chaude proviennent des builds Release et ASan+UBSan (non de TSan, où les opérateurs globaux de `alloc_tracker.hpp` sont désactivés pour compatibilité avec la runtime statique TSan).',
-        '- **Intégrité du rapport & CI** : `python3 -O benchmarks/v4/report.py --check` (vérification de la grille cartésienne exacte instances × graines × variantes, hashes de corpus et types entiers) et suite de mutations `tests/test_report_integrity.py` (13 falsifications rejetées par `ValueError`) + workflow GitHub Actions `.github/workflows/ci.yml`.',
-        f'- **Export autonome CodinGame V4** : copie figée [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**{standalone["source_bytes"]:,} octets**, soit {100000 - standalone["source_bytes"]:,} octets de marge sous la limite CodinGame de 100 000 octets ; compilation `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror` sans diagnostic ; longueur **{standalone["length"]:.3f}** sur `final-1-uniform-300` en **{standalone["wall"]:.4f} s**).', '',
-        '## Reproduire la campagne V4', '',
+        '## Memory, Concurrency, Integrity, and Standalone Export Checks', '',
+        '- **3 CTest suites (`tests/test.cpp`, `tests/audit_test.cpp` Rounds 1+2, `tests/multitu_a.cpp`+`multitu_b.cpp`)**: **MAX-SAT** (order-invariant domain separation, clean `int64_t` overflow rejection without UB, high-dynamic-range Neumaier, ticked PX BFS), **Core** (`has_best_` at `INT64_MAX`/`INT64_MIN`, compile-time rejection of non-`const` `Workspace` hooks, recovery from initialization saturation, `Budget::slice()` guards, exception durability in `Engine` & `IslandEngine`), **TSP** (union-graph $G_u$ combinatorial oracle over 300 pairs, metamorphic rotation/reversal/relabeling fuzzing, GPX2 ticks, `last_arm_valid` guard on budget cut), **CVRP** (direct verification of the production Top-3 cache and linked lists via `improve_observed`, validated mutation test, 106-bit Double-Double `Split` at $10^{14}$ scale ratio), **LinkageTree/GOMEA** (deceptive FI elite fallback, alphabet $K \\ge 2$, bounds validation, rollback on exception), **L-SHADE** (bit-exact LPSR budget-splitting invariance), **BRKGA-IPR** (0 redundant decodes), **QAP** (full-matrix oracle for asymmetric + non-zero-diagonal Taillard $O(1)$ deltas), **Multi-TU & `alloc_tracker`** (2-TU linkage, `std::get_new_handler()` on `nothrow`).',
+        '- **Sanitizers (fail-fast mode)**: AddressSanitizer + UndefinedBehaviorSanitizer (`GA_SANITIZE=ON`, `-fno-sanitize-recover=undefined`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`) and ThreadSanitizer (`-fsanitize=thread`, `TSAN_OPTIONS=halt_on_error=1`) — 3/3 CTest suites passed (0 leaks, 0 UB, 0 data races), log stamped by `headers_digest` in `benchmarks/v4/sanitizers.txt`. Note: zero-hot-allocation proofs come from Release and ASan+UBSan builds (not TSan, where global `alloc_tracker.hpp` operators are disabled for compatibility with the static TSan runtime).',
+        '- **Report integrity & CI**: `python3 -O benchmarks/v4/report.py --frozen --check` (verifying exact Cartesian instance × seed × variant grids, corpus hashes, and integer types) plus mutation suite `tests/test_report_integrity.py` (13 V4 tamperings rejected with `ValueError`) and GitHub Actions workflow `.github/workflows/ci.yml`.',
+        f'- **Standalone V4 export**: frozen snapshot [codingame/travelling_salesman_v4.cpp](../codingame/travelling_salesman_v4.cpp) (**{standalone["source_bytes"]:,} bytes**, leaving {100000 - standalone["source_bytes"]:,} bytes of headroom under the 100,000-byte limit; compiles cleanly with `-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror`; length **{standalone["length"]:.3f}** on `final-1-uniform-300` in **{standalone["wall"]:.4f} s**).', '',
+        '## Reproduce the V4 Campaign', '',
         '```sh',
         'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release',
         'cmake --build build -j4',
@@ -589,11 +589,11 @@ def run_report(repo: Path, check_only: bool = False, frozen: bool = False, verif
         'python3 tools/export_codingame.py',
         'c++ -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o travelling-salesman',
         'python3 tests/validate.py --build build --standalone ./travelling-salesman --output build/validation.json',
-        'python3 -O benchmarks/v4/report.py --check',
+        'python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check',
         'python3 -O tests/test_report_integrity.py',
         '```', '',
     ]
-    (repo / 'docs/RAPPORT-V4.md').write_text('\n'.join(text))
+    (repo / 'docs/REPORT-V4.md').write_text('\n'.join(text))
     return summary
 
 
