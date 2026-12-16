@@ -1,10 +1,13 @@
 #define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
+#include "ga/batch.hpp"
+#include "ga/constrained.hpp"
 #include "ga/core.hpp"
 #include "ga/linkage.hpp"
 #include "ga/moqd.hpp"
 #include "ga/real.hpp"
 #include "ga/surrogate.hpp"
+#include "ga/surrogate_mo.hpp"
 #include "problems/cvrp.hpp"
 #include "problems/gcp.hpp"
 #include "problems/maxsat.hpp"

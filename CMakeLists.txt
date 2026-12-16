@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libga VERSION 6.2.0 LANGUAGES CXX)
+project(libga VERSION 7.0.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -11,10 +11,12 @@ option(LIBGA_INSTALL "Generate CMake install target for libga" ${LIBGA_IS_TOP_LE
 option(GA_SANITIZE "Address and undefined-behaviour sanitizers" OFF)
 
 # Public header-only interface library (does not leak compiler warning flags to downstream consumers)
+find_package(Threads REQUIRED)
 add_library(ga INTERFACE)
 add_library(libga::ga ALIAS ga)
 add_library(libga::libga ALIAS ga)
 target_compile_features(ga INTERFACE cxx_std_17)
+target_link_libraries(ga INTERFACE Threads::Threads)
 target_include_directories(ga INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -46,7 +48,7 @@ if(LIBGA_IS_TOP_LEVEL)
 endif()
 
 if(LIBGA_BUILD_APPS)
-  foreach(_app tsp assignment cvrp maxsat qap pfsp vrptw gcp ranking surrogate)
+  foreach(_app tsp assignment cvrp maxsat qap pfsp vrptw gcp ranking surrogate constrained)
     add_executable(${_app} apps/${_app}.cpp)
     target_link_libraries(${_app} PRIVATE libga::libga libga_internal_flags)
   endforeach()

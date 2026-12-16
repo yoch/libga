@@ -10,8 +10,9 @@
 namespace ga::surrogate {
 
 enum class TargetTransform {
-    rank_normal,   // Blom rank-quantile normal warping (Copula GP: exact monotone invariance, robust to plateaus & outliers)
-    standardized   // Classical z-score standardization (y - mean) / std
+    rank_normal,        // Blom rank-quantile normal warping (Copula GP: exact monotone invariance, robust to plateaus & outliers)
+    standardized,       // Classical z-score standardization (y - mean) / std
+    bilog_standardized  // Scale-invariant signed-log h(y)=sign(y)*log1p(|y|/s) + z-score (zero- & sign-preserving for constraints)
 };
 
 enum class FitStatus : std::uint8_t {
@@ -71,6 +72,24 @@ inline double norm_cdf(double z) noexcept {
     return 0.5 * std::erfc(-z * 0.70710678118654752440);
 }
 
+// Overflow- and underflow-safe log(Phi(z)) accurate across (-inf, +inf) without collapsing to -inf in far left tails.
+// Note (C01): saturates at -DBL_MAX for z < -1.8e154 (non-strict ordering beyond saturation).
+inline double log_norm_cdf(double z) noexcept {
+    if (std::isnan(z)) return std::numeric_limits<double>::quiet_NaN();
+    if (z > 0.0) {
+        const double q = 0.5 * std::erfc(z * 0.70710678118654752440);
+        return (q <= 0.0) ? 0.0 : std::log1p(-q);
+    }
+    if (z >= -30.0) {
+        return std::log(std::max(1e-300, 0.5 * std::erfc(-z * 0.70710678118654752440)));
+    }
+    const double u = -z;
+    if (u > 1.8e154) return -std::numeric_limits<double>::max();
+    const double inv_u2 = 1.0 / (u * u);
+    const double series = 1.0 - inv_u2 * (1.0 - inv_u2 * (3.0 - 15.0 * inv_u2));
+    return -0.5 * u * u - 0.91893853320467274178 - std::log(u) + std::log(series);
+}
+
 inline std::size_t checked_mul(std::size_t a, std::size_t b) {
     if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a)
         throw std::invalid_argument("surrogate buffer size overflow");
@@ -116,6 +135,10 @@ private:
     FitStatus last_fit_status_ = FitStatus::numerical_failure;
     double y_min_warped_ = 0.0;
     double active_nugget_ = 0.0;
+    // Committed standardization stats (used by prob_leq / log_prob_leq / warped_target_of when standardized/bilog)
+    double std_y_lo_ = 0.0, std_span_ = 1.0, std_half_lo_ = 0.0, std_half_span_ = 1.0;
+    double std_mean_u_ = 0.0, std_sd_u_ = 1.0, std_bilog_scale_ = 1.0;
+    bool std_finite_span_ = true, std_is_const_ = true;
 
     std::vector<double> lo_, hi_, span_;
     std::vector<double> u_arch_;       // [cap_ * d_] normalized archive coordinates in [0, 1]^d
@@ -123,12 +146,26 @@ private:
     std::vector<double> y_oriented_;   // [cap_] oriented objective (smaller = better)
     std::vector<std::uint64_t> age_;   // [cap_] insertion timestamp for hybrid elite+recency eviction
     std::vector<double> y_warped_;     // [cap_] rank-normal or z-score target
+    std::vector<double> y_fit_oriented_, y_fit_warped_; // [cap_] committed sorted snapshot for exact target lookup
     std::vector<double> ell_, inv_ell_;// [d_] ARD lengthscales and precomputed reciprocals
     std::vector<double> L_;            // [cap_ * cap_] lower-triangular Cholesky factor
     std::vector<double> inv_L_diag_;   // [cap_] precomputed 1 / L[i, i]
     std::vector<double> alpha_;        // [cap_] L^{-T} L^{-1} y_warped_
     std::vector<std::size_t> order_;   // [cap_] rank sorting scratch
     QueryScratch default_q_;
+
+    static double apply_bilog(double y, double scale) noexcept {
+        const double ay = std::abs(y);
+        if (ay == 0.0) return 0.0;
+        const double ratio = ay / scale;
+        if (std::isfinite(ratio)) {
+            return std::copysign(std::log1p(ratio), y);
+        }
+        // Overflow-safe exact log(1 + ay/scale) = log(ay) - log(scale) + log1p(scale/ay)
+        const double inv = scale / ay;
+        const double mag = std::log(ay) - std::log(scale) + (std::isfinite(inv) ? std::log1p(inv) : 0.0);
+        return std::copysign(mag, y);
+    }
 
     double matern52_scaled(const double* sa, const double* sb) const noexcept {
         double r2 = 0.0;
@@ -166,6 +203,8 @@ public:
         y_oriented_.assign(cap_, 0.0);
         age_.assign(cap_, 0);
         y_warped_.assign(cap_, 0.0);
+        y_fit_oriented_.assign(cap_, 0.0);
+        y_fit_warped_.assign(cap_, 0.0);
         const double init_ell = std::sqrt(double(d_)) * 0.35;
         ell_.assign(d_, init_ell);
         inv_ell_.assign(d_, 1.0 / init_ell);
@@ -191,6 +230,8 @@ public:
         last_fit_status_ = FitStatus::numerical_failure;
         y_min_warped_ = 0.0;
         active_nugget_ = 0.0;
+        std_y_lo_ = 0.0; std_span_ = 1.0; std_half_lo_ = 0.0; std_half_span_ = 1.0;
+        std_mean_u_ = 0.0; std_sd_u_ = 1.0; std_bilog_scale_ = 1.0; std_finite_span_ = true; std_is_const_ = true;
         std::fill(alpha_.begin(), alpha_.end(), 0.0);
         const double init_ell = std::sqrt(double(d_)) * 0.35;
         for (std::size_t j = 0; j < d_; ++j) {
@@ -214,7 +255,31 @@ public:
     bool fresh() const noexcept { return fitted_ && m_fit_ >= 4 && samples_since_fit_ == 0; }
     // Exact committed nugget of the active fitted snapshot when ready(), or 0.0 when !ready().
     double active_nugget() const noexcept { return ready() ? active_nugget_ : 0.0; }
+    double y_min_warped() const noexcept { return ready() ? y_min_warped_ : 0.0; }
+    // True when ready() and the active snapshot has degenerate/constant targets (exact target equality on rank_normal,
+    // or identical / numerically degenerate transformed span or variance on standardized/bilog_standardized; R2-C02).
+    bool is_constant_snapshot() const noexcept { return ready() && std_is_const_; }
+    TargetTransform transform() const noexcept { return cfg_.transform; }
     FitStatus last_fit_status() const noexcept { return last_fit_status_; }
+
+    // Checks whether normalized coordinates of x exactly match any point currently in the archive (zero allocations).
+    bool contains_point(View<const double> x) const {
+        if (x.size != d_) throw std::invalid_argument("RankGpModel::contains_point dimension mismatch");
+        for (std::size_t j = 0; j < d_; ++j) {
+            if (!std::isfinite(x[j])) throw std::domain_error("nonfinite RankGpModel coordinate");
+        }
+        for (std::size_t i = 0; i < m_; ++i) {
+            const double* ui = u_arch_.data() + i * d_;
+            bool same = true;
+            for (std::size_t j = 0; j < d_; ++j) {
+                const double lo = lo_[j], hi = hi_[j];
+                const double u = (x[j] <= lo) ? 0.0 : ((x[j] >= hi) ? 1.0 : real::clamp_box((x[j] - lo) / span_[j], 0.0, 1.0));
+                if (u != ui[j]) { same = false; break; }
+            }
+            if (same) return true;
+        }
+        return false;
+    }
 
     // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations on valid inputs.
     // Finite coordinates outside [lo, hi] are clamped to box boundaries; non-finite coordinates or targets throw domain_error.
@@ -270,6 +335,11 @@ public:
             y_min_warped_ = 0.0;
             active_nugget_ = 0.0;
             std::fill(alpha_.begin(), alpha_.end(), 0.0);
+            // Reset lengthscales back to deterministic isotropic prior so kernel_corr() never exposes
+            // partially-updated lengthscales when !ready() (C05).
+            const double init_ell = std::sqrt(double(d_)) * 0.35;
+            std::fill(ell_.begin(), ell_.end(), init_ell);
+            std::fill(inv_ell_.begin(), inv_ell_.end(), 1.0 / init_ell);
             last_fit_status_ = st;
             return st;
         };
@@ -282,7 +352,12 @@ public:
         });
         if (is_cancelled()) { last_fit_status_ = FitStatus::cancelled; return FitStatus::cancelled; }
 
+        double new_std_y_lo = 0.0, new_std_span = 1.0, new_std_half_lo = 0.0, new_std_half_span = 1.0;
+        double new_std_mean_u = 0.0, new_std_sd_u = 1.0, new_bilog_scale = 1.0;
+        bool new_std_finite_span = true, new_std_is_const = true;
+
         if (cfg_.transform == TargetTransform::rank_normal) {
+            new_std_is_const = (y_oriented_[order_[0]] == y_oriented_[order_[m_ - 1]]);
             std::size_t r = 0;
             while (r < m_) {
                 std::size_t r_end = r + 1;
@@ -297,11 +372,30 @@ public:
                 r = r_end;
             }
         } else {
-            // Overflow- and subnormal-safe z-score standardization:
+            // Overflow- and subnormal-safe z-score standardization (or scale-invariant bilog + z-score):
             // - Never forms 1/span (which overflows for subnormal spans like 1e-310).
             // - Handles opposite-sign +/-DBL_MAX spans (where y_hi - y_lo overflows) via 0.5 rescaling.
-            const double y_lo = y_oriented_[order_[0]];
-            const double y_hi = y_oriented_[order_[m_ - 1]];
+            if (cfg_.transform == TargetTransform::bilog_standardized) {
+                // Scale s = median non-zero |y| (uses default_q_.v_q scratch before Cholesky; zero allocations)
+                double* abs_buf = default_q_.v_q.data();
+                std::size_t nz = 0;
+                for (std::size_t i = 0; i < m_; ++i) {
+                    const double ay = std::abs(y_oriented_[i]);
+                    if (ay > 0.0) abs_buf[nz++] = ay;
+                }
+                if (nz > 0) {
+                    const std::size_t mid = nz / 2;
+                    std::nth_element(abs_buf, abs_buf + mid, abs_buf + nz);
+                    new_bilog_scale = abs_buf[mid];
+                }
+            }
+            const bool is_bilog = (cfg_.transform == TargetTransform::bilog_standardized);
+            auto raw_val = [&](std::size_t idx) noexcept -> double {
+                return is_bilog ? apply_bilog(y_oriented_[idx], new_bilog_scale) : y_oriented_[idx];
+            };
+            const double y_lo = raw_val(order_[0]);
+            const double y_hi = raw_val(order_[m_ - 1]);
+            new_std_y_lo = is_bilog ? y_oriented_[order_[0]] : y_lo;
             if (y_lo == y_hi) {
                 std::fill(y_warped_.begin(), y_warped_.begin() + m_, 0.0);
             } else {
@@ -317,11 +411,11 @@ public:
                     std::fill(y_warped_.begin(), y_warped_.begin() + m_, 0.0);
                 } else {
                     double mean_u = 0.0;
-                    for (std::size_t i = 0; i < m_; ++i) mean_u += to_unit_y(y_oriented_[i]);
+                    for (std::size_t i = 0; i < m_; ++i) mean_u += to_unit_y(raw_val(i));
                     mean_u /= double(m_);
                     double var_u = 0.0;
                     for (std::size_t i = 0; i < m_; ++i) {
-                        const double df = to_unit_y(y_oriented_[i]) - mean_u;
+                        const double df = to_unit_y(raw_val(i)) - mean_u;
                         var_u += df * df;
                     }
                     const double sd_u = std::sqrt(var_u / double(m_));
@@ -329,8 +423,16 @@ public:
                         std::fill(y_warped_.begin(), y_warped_.begin() + m_, 0.0);
                     } else {
                         for (std::size_t i = 0; i < m_; ++i) {
-                            y_warped_[i] = (to_unit_y(y_oriented_[i]) - mean_u) / sd_u;
+                            y_warped_[i] = (to_unit_y(raw_val(i)) - mean_u) / sd_u;
                         }
+                        new_std_y_lo = y_lo;
+                        new_std_span = span;
+                        new_std_half_lo = half_lo;
+                        new_std_half_span = half_span;
+                        new_std_finite_span = finite_span;
+                        new_std_mean_u = mean_u;
+                        new_std_sd_u = sd_u;
+                        new_std_is_const = false;
                     }
                 }
             }
@@ -433,6 +535,19 @@ public:
         }
         if (is_cancelled()) return fail_fit(FitStatus::cancelled);
 
+        for (std::size_t r = 0; r < m_; ++r) {
+            y_fit_oriented_[r] = y_oriented_[order_[r]];
+            y_fit_warped_[r] = y_warped_[order_[r]];
+        }
+        std_y_lo_ = new_std_y_lo;
+        std_span_ = new_std_span;
+        std_half_lo_ = new_std_half_lo;
+        std_half_span_ = new_std_half_span;
+        std_finite_span_ = new_std_finite_span;
+        std_mean_u_ = new_std_mean_u;
+        std_sd_u_ = new_std_sd_u;
+        std_bilog_scale_ = new_bilog_scale;
+        std_is_const_ = new_std_is_const;
         y_min_warped_ = new_y_min;
         active_nugget_ = nug;
         m_fit_ = m_;
@@ -501,16 +616,142 @@ public:
         return lcb(x, default_q_, kappa_override);
     }
 
-    double expected_improvement(View<const double> x, QueryScratch& q, double xi = 0.01) const {
+    // Maps an oriented raw target value into the committed warped/standardized space of the active snapshot.
+    // Saturates symmetrically at +/-1e150 to preserve strict monotonicity across all finite binary64 thresholds.
+    double warped_target_of(double oriented_y) const noexcept {
+        if (!ready() || !std::isfinite(oriented_y)) return 0.0;
+        if (cfg_.transform == TargetTransform::standardized || cfg_.transform == TargetTransform::bilog_standardized) {
+            if (std_is_const_) return 0.0;
+            const double val = (cfg_.transform == TargetTransform::bilog_standardized)
+                ? apply_bilog(oriented_y, std_bilog_scale_)
+                : oriented_y;
+            const double u = std_finite_span_
+                ? (std::isfinite(val - std_y_lo_) ? ((val - std_y_lo_) / std_span_)
+                                                  : ((0.5 * val - 0.5 * std_y_lo_) / (0.5 * std_span_)))
+                : ((0.5 * val - std_half_lo_) / std_half_span_);
+            const double z = (u - std_mean_u_) / std_sd_u_;
+            static constexpr double z_cap = 1e150;
+            if (!std::isfinite(z)) return (val < std_y_lo_) ? -z_cap : z_cap;
+            if (z < -z_cap) return -z_cap;
+            if (z > z_cap) return z_cap;
+            return z;
+        }
+        if (oriented_y <= y_fit_oriented_[0]) return y_fit_warped_[0];
+        if (oriented_y >= y_fit_oriented_[m_fit_ - 1]) return y_fit_warped_[m_fit_ - 1];
+        const auto it = std::lower_bound(y_fit_oriented_.begin(), y_fit_oriented_.begin() + m_fit_, oriented_y);
+        const std::size_t idx = static_cast<std::size_t>(it - y_fit_oriented_.begin());
+        if (idx == 0 || y_fit_oriented_[idx] == oriented_y) return y_fit_warped_[idx];
+        const double y0 = y_fit_oriented_[idx - 1], y1 = y_fit_oriented_[idx];
+        const double dy = y1 - y0;
+        double t = 0.5;
+        if (std::isfinite(dy) && dy > 0.0) {
+            t = real::clamp_box((oriented_y - y0) / dy, 0.0, 1.0);
+        } else {
+            const double hdy = 0.5 * y1 - 0.5 * y0;
+            if (std::isfinite(hdy) && hdy > 0.0)
+                t = real::clamp_box((0.5 * oriented_y - 0.5 * y0) / hdy, 0.0, 1.0);
+        }
+        return y_fit_warped_[idx - 1] + t * (y_fit_warped_[idx] - y_fit_warped_[idx - 1]);
+    }
+
+    double expected_improvement_at(View<const double> x, double target_warped, QueryScratch& q, double xi = 0.01) const {
         double mu = 0.0, sd = 1.0;
         predict(x, mu, sd, q);
-        const double imp = y_min_warped_ - mu - xi;
+        const double imp = target_warped - mu - xi;
         if (sd <= 1e-12) return std::max(0.0, imp);
         const double z = imp / sd;
         return std::max(0.0, imp * detail::norm_cdf(z) + sd * detail::norm_pdf(z));
     }
+    double expected_improvement_at(View<const double> x, double target_warped, double xi = 0.01) {
+        return expected_improvement_at(x, target_warped, default_q_, xi);
+    }
+
+    double expected_improvement_for_raw(View<const double> x, double target_oriented, QueryScratch& q, double xi = 0.01) const {
+        return expected_improvement_at(x, warped_target_of(target_oriented), q, xi);
+    }
+    double expected_improvement_for_raw(View<const double> x, double target_oriented, double xi = 0.01) {
+        return expected_improvement_for_raw(x, target_oriented, default_q_, xi);
+    }
+
+    double expected_improvement(View<const double> x, QueryScratch& q, double xi = 0.01) const {
+        return expected_improvement_at(x, y_min_warped_, q, xi);
+    }
     double expected_improvement(View<const double> x, double xi = 0.01) {
         return expected_improvement(x, default_q_, xi);
+    }
+
+    // Posterior log-probability log P(Y(x) <= threshold) for standardized or bilog_standardized GP models.
+    // Requires TargetTransform::standardized or TargetTransform::bilog_standardized.
+    // Constant-archive policy (A06): when all transformed observations are identical (is_constant_snapshot()),
+    // returns deterministic saturation 0.0 if std_y_lo_ <= threshold else -1e6 (prob_leq() returns 1.0 / 0.0,
+    // matching exp(log_prob_leq()) in binary64); this is a deterministic saturation policy, not a non-degenerate
+    // stationary-prior GP posterior. Callers exploring flat plateaus should inspect is_constant_snapshot().
+    double log_prob_leq(View<const double> x, double threshold, QueryScratch& q) const {
+        if (cfg_.transform == TargetTransform::rank_normal)
+            throw std::logic_error("RankGpModel::log_prob_leq requires standardized or bilog_standardized transform");
+        if (!std::isfinite(threshold)) throw std::domain_error("nonfinite RankGpModel threshold");
+        if (q.u_q.size() != d_ || q.k_q.size() != cap_ || q.v_q.size() != cap_)
+            throw std::invalid_argument("RankGpModel::log_prob_leq incompatible QueryScratch");
+        if (!ready()) {
+            to_unit_checked(x, q.u_q.data(), "RankGpModel::log_prob_leq input dimension mismatch");
+            return -0.69314718055994530942; // log(0.5)
+        }
+        if (std_is_const_) {
+            to_unit_checked(x, q.u_q.data(), "RankGpModel::log_prob_leq input dimension mismatch");
+            return (std_y_lo_ <= threshold) ? 0.0 : -1e6;
+        }
+        double mu = 0.0, sd = 1.0;
+        predict(x, mu, sd, q);
+        const double z_thr = warped_target_of(threshold);
+        const double t = (z_thr - mu) / std::max(sd, 1e-12);
+        return detail::log_norm_cdf(t);
+    }
+    double log_prob_leq(View<const double> x, double threshold) {
+        return log_prob_leq(x, threshold, default_q_);
+    }
+
+    double prob_leq(View<const double> x, double threshold, QueryScratch& q) const {
+        if (cfg_.transform == TargetTransform::rank_normal)
+            throw std::logic_error("RankGpModel::prob_leq requires standardized or bilog_standardized transform");
+        if (!std::isfinite(threshold)) throw std::domain_error("nonfinite RankGpModel threshold");
+        if (q.u_q.size() != d_ || q.k_q.size() != cap_ || q.v_q.size() != cap_)
+            throw std::invalid_argument("RankGpModel::prob_leq incompatible QueryScratch");
+        if (ready() && std_is_const_) {
+            to_unit_checked(x, q.u_q.data(), "RankGpModel::prob_leq input dimension mismatch");
+            return (std_y_lo_ <= threshold) ? 1.0 : 0.0;
+        }
+        const double lp = log_prob_leq(x, threshold, q);
+        return (lp >= 0.0) ? 1.0 : std::exp(lp);
+    }
+    double prob_leq(View<const double> x, double threshold) {
+        return prob_leq(x, threshold, default_q_);
+    }
+
+    // ARD-scaled Matérn-5/2 correlation k(a, b) in [0, 1].
+    // Snapshot contract (C05): uses the committed snapshot's ARD lengthscales whenever ready() is true, and
+    // the deterministic isotropic prior lengthscale 0.35 * sqrt(d) whenever !ready() (never partial lengthscales).
+    // Computes scaled differences directly without aliasing hazard (safe even if &qa == &qb).
+    double kernel_corr(View<const double> a, View<const double> b) const {
+        if (a.size != d_) throw std::invalid_argument("RankGpModel::kernel_corr input a dimension mismatch");
+        if (b.size != d_) throw std::invalid_argument("RankGpModel::kernel_corr input b dimension mismatch");
+        double r2 = 0.0;
+        for (std::size_t j = 0; j < d_; ++j) {
+            if (!std::isfinite(a[j]) || !std::isfinite(b[j]))
+                throw std::domain_error("nonfinite RankGpModel coordinate");
+            const double lo = lo_[j], hi = hi_[j], sp = span_[j];
+            const double ua = (a[j] <= lo) ? 0.0 : ((a[j] >= hi) ? 1.0 : real::clamp_box((a[j] - lo) / sp, 0.0, 1.0));
+            const double ub = (b[j] <= lo) ? 0.0 : ((b[j] >= hi) ? 1.0 : real::clamp_box((b[j] - lo) / sp, 0.0, 1.0));
+            const double diff = (ua - ub) * inv_ell_[j];
+            r2 += diff * diff;
+        }
+        const double r = std::sqrt(r2);
+        const double s5r = 2.2360679774997896964 * r;
+        return (1.0 + s5r + (5.0 / 3.0) * r2) * std::exp(-s5r);
+    }
+    double kernel_corr(View<const double> a, View<const double> b, QueryScratch& qa, QueryScratch& qb) const {
+        if (qa.u_q.size() != d_ || qb.u_q.size() != d_)
+            throw std::invalid_argument("RankGpModel::kernel_corr incompatible QueryScratch");
+        return kernel_corr(a, b);
     }
 };
 

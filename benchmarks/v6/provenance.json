@@ -9,8 +9,8 @@
     "pfsp": "10e8aac89cc7132ea7a182b2e02650cafa699d92c0fbec8cfc6b3b47e3b39e45",
     "vrptw": "f307687e1133781b77541f8e2d54e27c8d9db235e1648ddb8c7d66a0e18370ee",
     "gcp": "21c79c3a8d3ae3d463a12d4d790f8f720cf74c0685ad0139018345c65078be0d",
-    "ranking": "ac95db668851879eda0aade71d4cadd47351ed753b923d0a1fac949a54ed3ab2",
-    "surrogate": "800bcdc172d36203a7267a6bdc8e30dbde48870de5c257282b2b7bfa078b3956"
+    "ranking": "a3de2d1518288173bb16446ef7542d6895098ee11dd227257922ab9b5fc070b7",
+    "surrogate": "961ed4838636cd9b1ae5a85e2c731b9d0dbb9539b27f6502e49c2ae1aec3e5b4"
   },
   "corpus_sha256": {
     "benchmarks/data/pfsp-50x10.txt": "129f70d9a289002366d52e3c45581182fe131b6cd661b928665667ac64c3ceee",
@@ -23,14 +23,17 @@
     "benchmarks/v2/data/final-1-uniform-300.txt": "0e5d99b2583b8806c6cfc02b070ef85604f7cc0f40cf4135e65b32c133b07e08"
   },
   "standalone_sha256": "3939c194ba156dbbf6d1bc1470df7cef1502606892c621c26846fb53dc621109",
-  "headers_digest": "421f346eb4675dc95e39eda7f1620fd06e69cee3a09a45ecaae86ae88bb8fa68",
+  "headers_digest": "776ec8b90e07408ac53be0deaf0c2fdf93d596bc2492d493e7fd4e2ee41973f9",
   "headers_sha256": {
     "include/ga/alloc_tracker.hpp": "36316a9b6e3027995f03db84c1927894d2e0f0d4cf4ef166c51c64f548ec36bb",
+    "include/ga/batch.hpp": "142bc44cbadb56e9333eae75f462ccd408bdde1da853506d2bc7ddde3ee8a5ff",
+    "include/ga/constrained.hpp": "f6a716ef352c38d34c6754b00b0de700a5ae3c4fb6b903813356423595c6a333",
     "include/ga/core.hpp": "fe762b0b136590838a2a188aea1711c4b3dfbf9570fedc5b49dd240914366db3",
     "include/ga/linkage.hpp": "2ae59f06d3d706da3d56431db68e0ba4e324a14c0cf164694b73a89b28070536",
     "include/ga/moqd.hpp": "9436910f22c494f483f0e33924e57b97123ce7c5576f1f7b6c7f424c370dfe4e",
     "include/ga/real.hpp": "e90a8775cc7178be109e533a1883bfc4feefe34b6be649316a87271e8d4f6fc5",
-    "include/ga/surrogate.hpp": "55051031d7110cc1d6b5f5a19774e3de9a4af15a25778c8ac5c2ed9920f2f11a",
+    "include/ga/surrogate.hpp": "985db2c47c57620453c11fc1dd2c32a13165749d8d012115988525f93199c2de",
+    "include/ga/surrogate_mo.hpp": "5cdf8ad06155ff2f58c78eeddcad2ef5fc2be1ac347ae35e6403f8e5102e7c91",
     "include/problems/assignment.hpp": "312a58e6b207b7c9ca10a910d3beed3709f18ea55eca737d211434e708ab7023",
     "include/problems/cvrp.hpp": "8f94335f0f613dca9ee3308c50f25de55074e099cc59c816c79f74d6481d2923",
     "include/problems/gcp.hpp": "76ee6940e4facff444ef144dfc71228fed6f1f52fcf5a6430f4a7983efb8561b",
@@ -42,9 +45,10 @@
     "include/problems/tsp.hpp": "74ab1865087ab7bb6507777f89b1307acf0ec83c7a4abc56164c513091e49cd4",
     "include/problems/vrptw.hpp": "ae2b6460ae861852ff640e1eaffeecc9b4b1c1a89df08a4b9e8af966b5efef05"
   },
-  "apps_digest": "cf89dbc5a1841f6ceb3f53b2562c903dd597352e579addd64c5f6028ad892963",
+  "apps_digest": "331f6c0d3f48cdf5cc6ca66e06b4d87f3d0be36f907b50718919b11772fdb8cd",
   "apps_sha256": {
     "apps/assignment.cpp": "d25bd6bddbde159ef581689151ab535af4abe70374f8485dd83051572445d458",
+    "apps/constrained.cpp": "d1b50c81178578cb8aad77a6a921cb1863eb303bec972588686913b9385c4d05",
     "apps/cvrp.cpp": "3cd3c85cdc887b2f44b287b29bc028a0a8567fd23acbcf949d72c0c0bf0a5b2a",
     "apps/gcp.cpp": "62d38e80011b4e3edad3fa90705a6f9459e59b146bbb4f9b62eefba6f8377913",
     "apps/maxsat.cpp": "451edb0861fbed4f577347c4dcaf1186976e20a859a4f38e44e4eafdffa47793",
@@ -55,20 +59,20 @@
     "apps/tsp.cpp": "cc85d08522692d3e9a0928fd23750e6edcf979cc9d6463ef293e033649665a3c",
     "apps/vrptw.cpp": "b05db986611e95a19bb2adca3e0cd01e0ce33e829cf8ddb2c01903542cf15b90"
   },
-  "scripts_digest": "b3baa04f862cb029f6852c650f45c4ac1ca4467e35b092d576a6f2212ca5788d",
+  "scripts_digest": "015a2de4b2d3ab65e54075abbf3899ff203b8b4617b8c3b667dcb320c2fc8957",
   "scripts_sha256": {
-    "CMakeLists.txt": "8a806e89d032c2c49d156b88de943bd09bb12d250b9d100c24bbf586dbff9179",
+    "CMakeLists.txt": "611aa9ff7830db3d206bd39c8a97ee6aa6587e9ffe7c61cf2f9d478b4b90609b",
     "benchmarks/v6/eval.py": "b433f36cb87247ae17bfd34ce172d4ab93fdfde3aaca51f87ad5176ca242744a",
     "benchmarks/v6/report.py": "34ab271d26828b24c691b7b7e0d3961346ff150edfc139926e94db31caa24a9a",
-    "tests/validate.py": "733f4a495ca625f9c1b61a5ac4c9ec38ea3da1d3cdf19dfcbe331483c95781b0",
+    "tests/validate.py": "98d4abe073d26d970c2db4a80037ad582a9905ba57ba04c6f0a30b961d1bc50f",
     "tools/export_codingame.py": "877099a703f0c84ca051f9d2752ec90483246018bcb4b98e503bbd7082e44a61"
   },
-  "tests_digest": "03938ca800abcafd7aa874ba5c3685f8b799543fc3d3581ae6c8c870c80ed45b",
+  "tests_digest": "cca2fd9af62d0ed32bf102408adb826afcceac1fde3a0a9300d6fe380c90a374",
   "tests_sha256": {
-    "tests/test.cpp": "c68d5f6264c4740373a60bf779e3b5003f63b430e8ee808623d9889b3ce5e9c3",
-    "tests/audit_test.cpp": "b6d50ed6196de92a6d23ca69f11a8052c5b8daa69b361f162454e3c3a978a88a",
-    "tests/multitu_a.cpp": "66ffcbfcefa982285fe88b0c2e4eb203a2eb510b6135ef3f8c0780ae086bee49",
-    "tests/multitu_b.cpp": "297fd03229ccbe765da232070673bdf325c1da29b633f8a8991bb6f5083e3be7"
+    "tests/test.cpp": "2caadcca2efaf542dcc4c3ea096aeddd23bfcfc49298e9bc371275bf65716cfe",
+    "tests/audit_test.cpp": "f970726a092b1d6769de20d69d32a6ab07bb6416a80bb052b0ce2ae2512a70b0",
+    "tests/multitu_a.cpp": "fee692cc4a660abcb59059276b9528f68e7638234f68717c2fb38d7f14b35911",
+    "tests/multitu_b.cpp": "adca5e7b7628a03a1f58299fda9b004f8e975971c3e842ba14993cf4eed2b3e0"
   },
-  "sources_digest": "354e3e86d3d61e04c203dcf03c5e263111610c6791603c7ebae67179aadefa8c"
+  "sources_digest": "788318c578a091500be44d8dfd82871d7fff97063e8b60d0d4c175bd7cf9ab0d"
 }
