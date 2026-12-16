@@ -70,6 +70,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Configure
         env:
@@ -109,9 +111,9 @@ jobs:
           python3 -O benchmarks/v6/report.py --check > /dev/null
           python3 -O benchmarks/v6_1/report.py --check > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v6_1/qual.cpp -o build/v6_1_qual
-          python3 -O benchmarks/v6_2/report.py --check > /dev/null
+          python3 -O benchmarks/v6_2/report.py --verify-git-ref --check > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV62_OPT benchmarks/v6_2/qual.cpp -o build/v6_2_qual -pthread
-          python3 benchmarks/v4/report.py --frozen --check > /dev/null
-          python3 -O benchmarks/v4/report.py --frozen --check > /dev/null
+          python3 benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
+          python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 tests/test_report_integrity.py
           python3 -O tests/test_report_integrity.py

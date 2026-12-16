@@ -6418,6 +6418,301 @@ static int audit_v6_2_hardening() {
     return 0;
 }
 
+static int audit_v6_2_r2() {
+    // 1. R2-A01: High-dimension (D = 500) candidate-preparation boundary & bit-exact chunk resume across all 5 engines
+    {
+        struct HighDimSphere {
+            std::size_t dim;
+            mutable std::vector<double> eval_hashes;
+            std::size_t size() const noexcept { return dim; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+            double evaluate(ga::View<const double> x) const {
+                double s = 0.0;
+                for (std::size_t i = 0; i < x.size; ++i) s += x[i] * x[i];
+                eval_hashes.push_back(s);
+                return s;
+            }
+        };
+        // LShade: 1-tick split vs single call at D=500 must evaluate exact same candidate sequence (init + evolution)
+        {
+            HighDimSphere p1{500, {}}, p2{500, {}};
+            ga::real::LShadeConfig cfg; cfg.init_pop = 6; cfg.lpsr_evaluations = 12;
+            ga::real::LShade<HighDimSphere> e1(p1, 901, cfg), e2(p2, 901, cfg);
+            ga::Budget b_full(12); e1.run(b_full);
+            for (int k = 0; k < 12; ++k) { ga::Budget b1(1); e2.run(b1); }
+            CHECK(e1.evaluations == 12 && e2.evaluations == 12);
+            CHECK(p1.eval_hashes == p2.eval_hashes);
+            CHECK(e1.best_score() == e2.best_score());
+        }
+        // SepCmaEs: 1-tick split vs single call at D=500 + expired timed budget 1-incumbent
+        {
+            HighDimSphere p1{500, {}}, p2{500, {}}, p3{500, {}};
+            ga::real::SepCmaConfig cfg; cfg.lambda = 6;
+            ga::real::SepCmaEs<HighDimSphere> e1(p1, 902, cfg), e2(p2, 902, cfg), e3(p3, 902, cfg);
+            ga::Budget b_full(12); e1.run(b_full);
+            for (int k = 0; k < 12; ++k) { ga::Budget b1(1); e2.run(b1); }
+            CHECK(e1.evaluations == 12 && e2.evaluations == 12);
+            CHECK(p1.eval_hashes == p2.eval_hashes);
+            ga::Budget b_exp(ga::Budget::Clock::now(), 0.0);
+            e3.run(b_exp);
+            CHECK(e3.evaluations == 1 && b_exp.work == 0 && e3.has_best());
+        }
+        // SurrogateLShade + SurrogateSepCmaEs + BayesOpt: 1-tick split vs single call at D=64
+        {
+            HighDimSphere p1{64, {}}, p2{64, {}};
+            ga::surrogate::SurrogateLShadeConfig cfg; cfg.base.init_pop = 6; cfg.base.lpsr_evaluations = 12; cfg.pre_candidates = 3;
+            ga::surrogate::SurrogateLShade<HighDimSphere> e1(p1, 903, cfg), e2(p2, 903, cfg);
+            ga::Budget b_full(12); e1.run(b_full);
+            for (int k = 0; k < 12; ++k) { ga::Budget b1(1); e2.run(b1); }
+            CHECK(e1.evaluations == 12 && e2.evaluations == 12 && p1.eval_hashes == p2.eval_hashes);
+        }
+        {
+            HighDimSphere p1{64, {}}, p2{64, {}};
+            ga::surrogate::SurrogateSepCmaConfig cfg; cfg.base.lambda = 6; cfg.oversample_factor = 2;
+            ga::surrogate::SurrogateSepCmaEs<HighDimSphere> e1(p1, 904, cfg), e2(p2, 904, cfg);
+            ga::Budget b_full(12); e1.run(b_full);
+            for (int k = 0; k < 12; ++k) { ga::Budget b1(1); e2.run(b1); }
+            CHECK(e1.evaluations == 12 && e2.evaluations == 12 && p1.eval_hashes == p2.eval_hashes);
+        }
+        {
+            HighDimSphere p1{32, {}}, p2{32, {}};
+            ga::surrogate::BayesOptConfig cfg; cfg.init_samples = 6; cfg.candidates_per_step = 16;
+            ga::surrogate::BayesOpt<HighDimSphere> e1(p1, 905, cfg), e2(p2, 905, cfg);
+            ga::Budget b_full(10); e1.run(b_full);
+            for (int k = 0; k < 10; ++k) { ga::Budget b1(1); e2.run(b1); }
+            CHECK(e1.evaluations == 10 && e2.evaluations == 10 && p1.eval_hashes == p2.eval_hashes);
+        }
+    }
+
+    // 2. R2-A02 + R2-B01 + R2-B03: Deterministic phase-by-phase GP cancellation, active_nugget_ contract & numerical recovery oracle
+    {
+        struct Sphere8 {
+            std::size_t size() const noexcept { return 8; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 0.0; for (double v : x) s += v * v; return s;
+            }
+        } sp8;
+
+        // 2a. FitStatus::numerical_failure vs FitStatus::cancelled (never misclassify m < 4 as cancelled even if expired!)
+        {
+            ga::surrogate::RankGpModel gp_small(8);
+            gp_small.reset(sp8);
+            CHECK(!gp_small.ready() && gp_small.active_nugget() == 0.0);
+            const double x0[8] = {0,0,0,0,0,0,0,0};
+            gp_small.add_sample({x0, 8}, 0.0);
+            ga::Budget b_exp(ga::Budget::Clock::now(), 0.0);
+            CHECK(gp_small.fit_status(&b_exp) == ga::surrogate::FitStatus::numerical_failure);
+            CHECK(gp_small.last_fit_status() == ga::surrogate::FitStatus::numerical_failure);
+            CHECK(!gp_small.ready() && gp_small.active_nugget() == 0.0);
+        }
+
+        // 2b. Sweep EVERY deterministic cancellation checkpoint on a previously fitted model with added samples
+        ga::surrogate::SurrogateConfig scfg; scfg.max_archive = 64;
+        ga::surrogate::RankGpModel gp_ref_full(8, scfg);
+        gp_ref_full.reset(sp8);
+        std::vector<std::array<double, 8>> pts(64);
+        std::vector<double> ys(64);
+        ga::Random r(12345);
+        for (std::size_t i = 0; i < 64; ++i) {
+            for (int d = 0; d < 8; ++d) pts[i][d] = -2.0 + 4.0 * r.unit();
+            ys[i] = sp8.evaluate({pts[i].data(), 8});
+            gp_ref_full.add_sample({pts[i].data(), 8}, ys[i]);
+        }
+        CHECK(gp_ref_full.fit() && gp_ref_full.ready());
+        const double probe[8] = {0.3, -0.4, 0.5, -0.6, 0.2, -0.1, 0.7, -0.2};
+        double ref64_mu = 0.0, ref64_sd = 0.0;
+        gp_ref_full.predict({probe, 8}, ref64_mu, ref64_sd);
+
+        // Count total checkpoints in a full M=64 fit
+        int total_chk = 0;
+        {
+            ga::surrogate::RankGpModel gp_cnt(8, scfg);
+            gp_cnt.reset(sp8);
+            for (std::size_t i = 0; i < 64; ++i) gp_cnt.add_sample({pts[i].data(), 8}, ys[i]);
+            CHECK(gp_cnt.fit_with_cancel([&]() noexcept { ++total_chk; return false; }) == ga::surrogate::FitStatus::success);
+        }
+        CHECK(total_chk >= 10); // entry, post-sort, post-transform, ARD, pre-inval, scaling, Cholesky, fwd, bwd, pre-commit
+
+        int pre_inval_hits = 0, post_inval_hits = 0;
+        for (int trig = 1; trig <= total_chk; ++trig) {
+            ga::surrogate::RankGpModel gp(8, scfg);
+            gp.reset(sp8);
+            for (std::size_t i = 0; i < 32; ++i) gp.add_sample({pts[i].data(), 8}, ys[i]);
+            CHECK(gp.fit() && gp.ready() && gp.fitted_size() == 32);
+            const double old_nug = gp.active_nugget();
+            CHECK(old_nug > 0.0);
+            double old_mu = 0.0, old_sd = 0.0;
+            gp.predict({probe, 8}, old_mu, old_sd);
+            const double old_ei = gp.expected_improvement({probe, 8});
+
+            // Add 32 more samples (archive grows 32 -> 64 while old 32-pt snapshot stays valid)
+            for (std::size_t i = 32; i < 64; ++i) gp.add_sample({pts[i].data(), 8}, ys[i]);
+            CHECK(gp.ready() && gp.fitted_size() == 32);
+
+            int seen = 0;
+            const auto st = gp.fit_with_cancel([&]() noexcept { return ++seen >= trig; });
+            CHECK(st == ga::surrogate::FitStatus::cancelled);
+            CHECK(gp.last_fit_status() == ga::surrogate::FitStatus::cancelled);
+            if (gp.ready()) {
+                // Pre-invalidation cancel: old 32-pt snapshot MUST be 100% bit-exact preserved (including EI & nugget!)
+                ++pre_inval_hits;
+                CHECK(gp.fitted_size() == 32 && gp.active_nugget() == old_nug);
+                double now_mu = 0.0, now_sd = 0.0;
+                gp.predict({probe, 8}, now_mu, now_sd);
+                CHECK(now_mu == old_mu && now_sd == old_sd && gp.expected_improvement({probe, 8}) == old_ei);
+            } else {
+                // Post-invalidation cancel: snapshot MUST be cleanly invalidated (never partial, active_nugget == 0.0)
+                ++post_inval_hits;
+                CHECK(gp.fitted_size() == 0 && gp.active_nugget() == 0.0);
+            }
+            // Full recovery must match independent reference gp_ref_full numerically!
+            CHECK(gp.fit() && gp.ready() && gp.fitted_size() == 64);
+            double rec_mu = 0.0, rec_sd = 0.0;
+            gp.predict({probe, 8}, rec_mu, rec_sd);
+            CHECK(std::abs(rec_mu - ref64_mu) <= 1e-12 && std::abs(rec_sd - ref64_sd) <= 1e-12);
+        }
+        CHECK(pre_inval_hits >= 4 && post_inval_hits >= 5);
+    }
+
+    // 3. R2-A03 + R2-B02 + R2-B03: Deterministic logical fallback granularity across all 3 engines (immune to scheduling)
+    {
+        struct Sphere4 {
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return -3.0; }
+            double upper(std::size_t) const noexcept { return 3.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 0.0; for (double v : x) s += v * v; return s;
+            }
+        } sp4;
+
+        // 3a. BayesOpt: evaluation-level fallback (1 evaluation bypasses GP after aborted slice, then GP resumes)
+        // Use M=512 (~8 ms Release / ~80 ms TSan fit) + 1 ms window with retry-if-preempted-before-entry so the
+        // test is immune to OS scheduling preemption before the outer loop check.
+        {
+            ga::surrogate::BayesOptConfig cfg;
+            cfg.init_samples = 512; cfg.max_archive = 512; cfg.candidates_per_step = 32; cfg.refit_interval = 1;
+            ga::surrogate::BayesOpt<Sphere4> bo(sp4, 1001, cfg);
+            ga::Budget bi(512); bo.run(bi);
+            CHECK(bo.evaluations == 512);
+            for (int tries = 0; tries < 5 && bo.abandoned_steps == 0; ++tries) {
+                ga::Budget b_tiny(ga::Budget::Clock::now(), 0.001);
+                bo.run(b_tiny);
+            }
+            CHECK(bo.abandoned_steps >= 1 && bo.gp_fit_aborts >= 1);
+            const auto ev_b = bo.evaluations;
+            ga::Budget b_ok(ga::Budget::Clock::now(), 5.0);
+            auto sl1 = b_ok.slice(1, 0.5);
+            bo.run(sl1);
+            CHECK(bo.evaluations == ev_b + 1 && bo.fallback_evals == 1);
+            CHECK(bo.gp_fit_attempts == bo.gp_fits + bo.gp_fit_failures() + bo.gp_fit_aborts);
+        }
+
+        // 3b. SurrogateLShade across K=0 (gen-level refit bypass), K=1, K=4
+        for (std::size_t K : {std::size_t(0), std::size_t(1), std::size_t(4)}) {
+            ga::surrogate::SurrogateLShadeConfig cfg;
+            cfg.base.init_pop = 512; cfg.base.lpsr_evaluations = 700; cfg.max_archive = 512;
+            cfg.pre_candidates = 4; cfg.refit_interval = K;
+            ga::surrogate::SurrogateLShade<Sphere4> sal(sp4, 1010 + K, cfg);
+            ga::Budget bi(512); sal.run(bi);
+            CHECK(sal.evaluations == 512);
+            for (int tries = 0; tries < 5 && sal.abandoned_steps == 0; ++tries) {
+                ga::Budget b_tiny(ga::Budget::Clock::now(), 0.001);
+                sal.run(b_tiny);
+            }
+            CHECK(sal.abandoned_steps >= 1 && sal.gp_fit_aborts >= 1);
+            ga::Budget b_ok(ga::Budget::Clock::now(), 5.0);
+            auto sl1 = b_ok.slice(1, 0.5);
+            const auto ev_b = sal.evaluations;
+            sal.run(sl1);
+            CHECK(sal.evaluations == ev_b + 1 && sal.fallback_evals >= 1);
+            if (K == 0) CHECK(sal.fallback_generations >= 1);
+            CHECK(sal.gp_fit_attempts == sal.gp_fits + sal.gp_fit_failures() + sal.gp_fit_aborts);
+        }
+
+        // 3c. SurrogateSepCmaEs: explicit generation-level fallback (entire gen runs unscreened, preserving eff_chi)
+        {
+            ga::surrogate::SurrogateSepCmaConfig cfg;
+            cfg.base.lambda = 512; cfg.oversample_factor = 2; cfg.max_archive = 512;
+            ga::surrogate::SurrogateSepCmaEs<Sphere4> cm(sp4, 1020, cfg);
+            ga::Budget b_gen0(512); cm.run(b_gen0); // Finish gen 0 -> 512 samples in GP archive
+            CHECK(cm.generations() == 1 && cm.evaluations == 512);
+            for (int tries = 0; tries < 5 && cm.abandoned_steps == 0; ++tries) {
+                ga::Budget b_tiny(ga::Budget::Clock::now(), 0.001);
+                cm.run(b_tiny);
+            }
+            CHECK(cm.abandoned_steps >= 1 && cm.gp_fit_aborts >= 1);
+            // Finish entire fallback gen 1 (512 evals) + 1 eval of gen 2 (which resumes surrogate fit!)
+            ga::Budget b_rest(513); cm.run(b_rest);
+            CHECK(cm.evaluations == 1025);
+            CHECK(cm.fallback_generations == 1 && cm.fallback_evals == 512);
+            CHECK(cm.gp_fits == 1); // Gen 2 resumed surrogate screening cleanly!
+            CHECK(cm.gp_fit_attempts == cm.gp_fits + cm.gp_fit_failures() + cm.gp_fit_aborts);
+        }
+    }
+
+    // 4. R2-C02: Grid squared-distance fast-path threshold parity near 4e-300 and 1e299
+    for (double scale : {2e-150, 1e-150, 3e-150, 1e149, 5e149}) {
+        std::vector<problems::Point> pts;
+        pts.reserve(2001);
+        ga::Random r(777);
+        for (int i = 0; i < 2001; ++i) pts.push_back({r.unit() * scale, r.unit() * scale});
+        problems::TspConfig cfg; cfg.neighbours = 8;
+        const problems::Tsp tsp(pts, false, cfg);
+        CHECK(tsp.is_sparse());
+        for (int u = 0; u < 2001; u += 100) {
+            for (int q = 0; q < 8; ++q) {
+                const int v = tsp.neighbour_city(u, q);
+                const double d_stored = tsp.neighbour_dist(u, q);
+                const double d_direct = tsp.distance_at(u, v);
+                CHECK(std::isfinite(d_stored) && d_stored == d_direct);
+            }
+        }
+    }
+
+    // 5. R2-D02 + R2-D03: Tsp copy/assign/move semantics + direct cross-instance on_polished() owner safety
+    {
+        std::vector<problems::Point> p1 = {{0,0},{1,0},{2,0},{2,1},{1,1},{0,1}};
+        std::vector<problems::Point> p2 = {{0,0},{10,0},{20,0},{20,10},{10,10},{0,10}};
+        problems::Tsp t1(p1), t2(p2);
+        // Copy construction preserves immutable content & instance_id_
+        problems::Tsp t1_copy(t1);
+        CHECK(t1_copy.instance_id() == t1.instance_id());
+        // Copy assignment from a different Tsp adopts the assigned instance's identity
+        t1_copy = t2;
+        CHECK(t1_copy.instance_id() == t2.instance_id());
+        // Move construction & move assignment preserve source identity
+        const auto id2 = t2.instance_id();
+        problems::Tsp t2_moved(std::move(t2));
+        CHECK(t2_moved.instance_id() == id2);
+        problems::Tsp t_target(p1);
+        t_target = std::move(t2_moved);
+        CHECK(t_target.instance_id() == id2);
+
+        // R2-D02: Direct cross-instance on_polished() MUST reset stale last_arm_valid & NOT corrupt bandit!
+        auto ws = t1.make_workspace();
+        int tour[6] = {0, 1, 2, 3, 4, 5};
+        ga::Random rng(55);
+        ga::Budget b(200);
+        double c1 = t1.evaluate({tour, 6});
+        t1.improve({tour, 6}, c1, ws, rng, b);
+        ws.last_arm_valid = true;
+        ws.last_arm = 0;
+        ws.last_arm_work = 42;
+        ws.bandit.update(0, 1.0);
+        CHECK(ws.bandit.arm_plays(0) > 0.0);
+        // Calling on_polished() on a DIFFERENT Tsp instance syncs owner_id and clears stale arm & bandit state!
+        t_target.on_polished(ws, 100.0, 50.0);
+        CHECK(ws.owner_id == t_target.instance_id());
+        CHECK(!ws.last_arm_valid);
+        CHECK(ws.bandit.arm_plays(0) == 0.0); // Bandit was reset cleanly for t_target (not incremented from t1's stale arm!)
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -6437,6 +6732,7 @@ int main() {
     if (audit_v6_1_hardening() != 0) return 1;
     if (audit_v6_2() != 0) return 1;
     if (audit_v6_2_hardening() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + Hardening).\n";
+    if (audit_v6_2_r2() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + Hardening + R2).\n";
     return 0;
 }

@@ -675,7 +675,52 @@ def main() -> None:
         p.write_text(json.dumps(d))
     expect_rejected(run_v6_2_check, 'v62_inconsistent_wall_vs_overshoot', mut_v62_wall_vs_ovsh)
 
-    # Positive integrity check (A05): authentic unfavorable validator overhead (1.15x consistent with raw reps) MUST BE ACCEPTED!
+    # 13. Violated temporal eval counter invariant (evals_before_deadline + started_after_deadline > evals_total) (R2-E02)
+    def mut_v62_eval_inv(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        run = d['surrogate_timed_ab'][0]['runs'][0]['opt']
+        run['evals_before_deadline'] = run['evals_total']
+        run['started_after_deadline'] = 1
+        d['surrogate_timed_ab'][0]['opt_total_started_after_deadline'] += 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_bad_eval_counter_invariant', mut_v62_eval_inv)
+
+    # 14. has_incumbent inconsistent with evals_before_deadline == 0 (R2-E02)
+    def mut_v62_inc_flag(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        run = d['surrogate_timed_ab'][0]['runs'][0]['opt']
+        run['evals_total'] = 1
+        run['evals_before_deadline'] = 0
+        run['started_after_deadline'] = 0
+        run['has_incumbent'] = True
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_incumbent_flag_mismatch', mut_v62_inc_flag)
+
+    # 15. obj_ms exceeds wall_ms (R2-E02)
+    def mut_v62_obj_gt_wall(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        run = d['surrogate_timed_ab'][0]['runs'][0]['opt']
+        run['obj_ms'] = run['wall_ms'] + 25.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_obj_exceeds_wall', mut_v62_obj_gt_wall)
+
+    # 16. Erased baseline late starts leaving >1 serial straddling evaluations unaccounted (Codex P2)
+    def mut_v62_erased_late(sb: Path):
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        for row in d['surrogate_timed_ab']:
+            if row['base_total_started_after_deadline'] >= 2:
+                for x in row['runs']:
+                    x['base']['started_after_deadline'] = 0
+                row['base_total_started_after_deadline'] = 0
+                break
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v6_2_check, 'v62_erased_late_starts_straddle', mut_v62_erased_late)
+
+    # Positive integrity check 1 (A05): authentic unfavorable validator overhead (1.15x consistent with raw reps) MUST BE ACCEPTED!
     with tempfile.TemporaryDirectory() as td_raw:
         sb = make_sandbox(Path(td_raw))
         p = sb / 'benchmarks/v6_2/results.json'
@@ -692,7 +737,28 @@ def main() -> None:
             raise SystemExit(f'Authentic unfavorable V6.2 validator overhead was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v62_authentic_unfavorable_validator_overhead: PASS (integrity != forced wins)')
 
-    print('All 75 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 12 V6.2 live) killed + 2 unfavorable-result tests passed under python3 -O.')
+    # Positive integrity check 2 (R2-E03): physically valid missing-incumbent run (1 straddling eval, 0 before deadline, score=null) MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v6_2/results.json'
+        d = json.loads(p.read_text())
+        row = d['surrogate_timed_ab'][0]
+        for x in row['runs']:
+            x['opt']['evals_total'] = 1
+            x['opt']['evals_before_deadline'] = 0
+            x['opt']['started_after_deadline'] = 0
+            x['opt']['has_incumbent'] = False
+            x['opt']['score'] = None
+        row['opt_mean_score'] = None
+        row['opt_total_started_after_deadline'] = 0
+        row['paired_score_diff_mean'] = None
+        p.write_text(json.dumps(d))
+        r_ok = run_v6_2_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic V6.2 missing-incumbent (score=null) result was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v62_authentic_missing_incumbent_null_score: PASS (R2-E03)')
+
+    print('All 79 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live) killed + 3 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':

@@ -111,6 +111,7 @@ public:
     static constexpr int DENSE_LIMIT = 2000;
     static constexpr int MAX_CITIES = 15000;
     enum class SparseBuilder : int { none = 0, coincident_fast = 1, uniform_grid = 2, kdtree = 3 };
+    // Diagnostic statistics populated once during sparse construction (zero hot-loop search overhead).
     struct SparseBuildStats {
         SparseBuilder builder = SparseBuilder::none;
         double aspect_ratio = 1.0;
@@ -2315,6 +2316,9 @@ public:
     }
 
     void on_polished(Workspace& ws, double parent_score, double child_score) const noexcept {
+#ifndef GA_CODINGAME
+        sync_ws_owner(ws);
+#endif
         if (!ws.last_arm_valid) return;
         ws.last_arm_valid = false;
         const std::size_t arm = ws.last_arm;

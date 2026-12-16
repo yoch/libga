@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import statistics
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -65,6 +66,10 @@ def is_hex40(s: Any) -> bool:
     return isinstance(s, str) and len(s) == 40 and all(c in '0123456789abcdef' for c in s)
 
 
+def nonneg_int(x: Any) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
 def finite_num(x: Any) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
 
@@ -106,7 +111,25 @@ def compute_v6_2_provenance_maps(repo: Path) -> Dict[str, Any]:
     }
 
 
-def _check_provenance(repo: Path, res: Dict[str, Any]) -> Dict[str, Any]:
+def _verify_baseline_git_ref(repo: Path, prov: Dict[str, Any]) -> None:
+    sha = V6_2_MANIFEST['baseline_git_sha']
+    lst = subprocess.run(
+        ['git', '-C', str(repo), 'ls-tree', '-r', '--name-only', sha, 'include'],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    hdr_paths = sorted(p for p in lst if p.endswith('.hpp'))
+    if not hdr_paths:
+        raise ValueError(f'git ref {sha} contains no include/*.hpp files')
+    git_hdrs = {}
+    for rel in hdr_paths:
+        blob = subprocess.run(['git', '-C', str(repo), 'show', f'{sha}:{rel}'], capture_output=True, check=True).stdout
+        git_hdrs[rel] = hashlib.sha256(blob).hexdigest()
+    git_dig = hashlib.sha256('\n'.join(f'{k}:{v}' for k, v in sorted(git_hdrs.items())).encode()).hexdigest()
+    if git_dig != V6_2_MANIFEST['baseline_headers_digest'] or git_hdrs != prov['baseline_headers_sha256']:
+        raise ValueError(f'V6.2 baseline_headers_digest mismatch vs git commit {sha} ({git_dig})')
+
+
+def _check_provenance(repo: Path, res: Dict[str, Any], verify_git_ref: bool = False) -> Dict[str, Any]:
     prov = res.get('provenance')
     if not isinstance(prov, dict):
         raise ValueError('missing V6.2 provenance')
@@ -118,6 +141,8 @@ def _check_provenance(repo: Path, res: Dict[str, Any]) -> Dict[str, Any]:
     recomp_base_dig = hashlib.sha256('\n'.join(f'{k}:{v}' for k, v in sorted(base_hdrs.items())).encode()).hexdigest()
     if prov.get('baseline_headers_digest') != V6_2_MANIFEST['baseline_headers_digest'] or recomp_base_dig != V6_2_MANIFEST['baseline_headers_digest']:
         raise ValueError('V6.2 baseline_headers_digest mismatch vs pinned V6.1 36c276e headers')
+    if verify_git_ref:
+        _verify_baseline_git_ref(repo, prov)
     cur = compute_v6_2_provenance_maps(repo)
     if prov['baseline_headers_digest'] == cur['headers_digest']:
         raise ValueError('V6.2 baseline_headers_digest identical to optimized headers_digest')
@@ -163,6 +188,8 @@ def _check_tsp_build(res: Dict[str, Any]) -> None:
             raise ValueError(f'tsp_build_ab IQR mismatch on {r["distribution"]}')
         if not near(r['speedup_median'], bm / om):
             raise ValueError(f'tsp_build_ab speedup mismatch on {r["distribution"]}')
+        if r.get('interleaving') != 'per_rep_ab_ba':
+            raise ValueError(f'tsp_build_ab missing per_rep_ab_ba interleaving on {r["distribution"]}')
         if r.get('base_builder') != 'v61_uniform_grid':
             raise ValueError(f'tsp_build_ab unexpected base_builder={r.get("base_builder")} on {r["distribution"]} (binary role swap?)')
         diag = r.get('opt_diagnostics')
@@ -187,11 +214,18 @@ def _check_tsp_fixed(res: Dict[str, Any]) -> None:
                 raise ValueError(f'tsp_fixed_work {side} nested run identity mismatch on {r["distribution"]}')
             if s.get('loop_allocations') != 0:
                 raise ValueError('tsp_fixed_work non-zero loop allocations')
-            if not (isinstance(s.get('children'), int) and s['children'] > 0):
+            for fp_k in ('tour_fp', 'step_fp', 'nb_fp'):
+                if not (nonneg_int(s.get(fp_k)) and s[fp_k] < (1 << 64)):
+                    raise ValueError(f'tsp_fixed_work {side} invalid uint64 {fp_k} on {r["distribution"]}')
+            for cnt_k in ('accepted', 'improvements', 'work_done'):
+                if not nonneg_int(s.get(cnt_k)):
+                    raise ValueError(f'tsp_fixed_work {side} invalid {cnt_k} on {r["distribution"]}')
+            if not (nonneg_int(s.get('children')) and s['children'] > 0):
                 raise ValueError(f'tsp_fixed_work {side} must exercise >0 evolutionary children on {r["distribution"]}')
         exact_traj = (
             b['best_length'] == o['best_length']
             and b['tour_fp'] == o['tour_fp']
+            and b['step_fp'] == o['step_fp']
             and b['nb_fp'] == o['nb_fp']
             and b['children'] == o['children']
             and b['accepted'] == o['accepted']
@@ -273,15 +307,40 @@ def _check_surrogate_timed(res: Dict[str, Any]) -> None:
                         or not near(s.get('budget_ms', -1), 150.0 * r['cost_us'] / 1000.0)
                         or s.get('seed') != x['seed']):
                     raise ValueError(f'surrogate_timed_ab {side} nested run identity mismatch on {r["benchmark"]}/{r["solver"]}')
-                if s.get('loop_allocations') != 0 or not s.get('has_incumbent'):
-                    raise ValueError(f'surrogate_timed_ab alloc/incumbent error on {r["benchmark"]}/{r["solver"]}')
-                if not (finite_num(s['score']) and finite_num(s['wall_ms']) and finite_num(s['overshoot_ms']) and s['overshoot_ms'] >= 0.0):
-                    raise ValueError('surrogate_timed_ab non-finite metrics')
+                if s.get('loop_allocations') != 0:
+                    raise ValueError(f'surrogate_timed_ab non-zero allocs on {r["benchmark"]}/{r["solver"]}')
+                # R2-E02: Temporal evaluation counter invariants & non-bool int checks
+                ev_tot = s.get('evals_total')
+                ev_bef = s.get('evals_before_deadline')
+                ev_aft = s.get('started_after_deadline')
+                if not (nonneg_int(ev_tot) and nonneg_int(ev_bef) and nonneg_int(ev_aft)):
+                    raise ValueError(f'surrogate_timed_ab invalid eval counters on {r["benchmark"]}/{r["solver"]}')
+                if not (ev_bef <= ev_tot and ev_aft <= ev_tot and ev_bef + ev_aft <= ev_tot):
+                    raise ValueError(f'surrogate_timed_ab eval counter invariant violated ({ev_bef}+{ev_aft}>{ev_tot})')
+                if ev_tot - (ev_bef + ev_aft) > 1:
+                    raise ValueError(f'surrogate_timed_ab serial straddling invariant violated ({ev_tot}-{ev_bef}-{ev_aft}>1)')
+                has_inc = s.get('has_incumbent')
+                if not isinstance(has_inc, bool) or has_inc != (ev_bef > 0):
+                    raise ValueError(f'surrogate_timed_ab has_incumbent inconsistent with evals_before_deadline')
+                # R2-E03: Represent missing incumbent cleanly as score=None (never disguised as 0.0)
+                if has_inc:
+                    if not finite_num(s.get('score')):
+                        raise ValueError('surrogate_timed_ab non-finite score with has_incumbent=True')
+                else:
+                    if s.get('score') is not None:
+                        raise ValueError('surrogate_timed_ab score must be null when has_incumbent=False')
+                if not (finite_num(s.get('wall_ms')) and finite_num(s.get('overshoot_ms')) and s['overshoot_ms'] >= 0.0
+                        and finite_num(s.get('obj_ms')) and s['obj_ms'] >= 0.0):
+                    raise ValueError('surrogate_timed_ab non-finite timing metrics')
+                if ev_tot > 0 and s['obj_ms'] <= 0.0:
+                    raise ValueError('surrogate_timed_ab non-positive obj_ms with evals_total > 0')
+                if s['obj_ms'] > s['wall_ms'] + 1.0:
+                    raise ValueError(f'surrogate_timed_ab obj_ms ({s["obj_ms"]}) exceeds wall_ms ({s["wall_ms"]})')
                 if not near(s['overshoot_ms'], max(0.0, s['wall_ms'] - s['budget_ms']), rtol=1e-5, atol=1e-6):
                     raise ValueError(f'surrogate_timed_ab {side} overshoot_ms inconsistent with wall_ms/budget_ms')
         for side in ('base', 'opt'):
             ovs = [x[side]['overshoot_ms'] for x in runs]
-            scs = [x[side]['score'] for x in runs]
+            scs = [x[side]['score'] for x in runs if x[side]['has_incumbent']]
             aft = [x[side]['started_after_deadline'] for x in runs]
             if not near(r[f'{side}_mean_overshoot_ms'], statistics.mean(ovs)):
                 raise ValueError(f'surrogate_timed_ab {side} mean overshoot mismatch')
@@ -289,12 +348,20 @@ def _check_surrogate_timed(res: Dict[str, Any]) -> None:
                 raise ValueError(f'surrogate_timed_ab {side} median overshoot mismatch')
             if not near(r[f'{side}_max_overshoot_ms'], max(ovs)):
                 raise ValueError(f'surrogate_timed_ab {side} max overshoot mismatch')
-            if not near(r[f'{side}_mean_score'], statistics.mean(scs)):
+            exp_mean_sc = float(statistics.mean(scs)) if scs else None
+            if exp_mean_sc is None:
+                if r[f'{side}_mean_score'] is not None:
+                    raise ValueError(f'surrogate_timed_ab {side} mean score must be null without incumbents')
+            elif not (finite_num(r[f'{side}_mean_score']) and near(r[f'{side}_mean_score'], exp_mean_sc)):
                 raise ValueError(f'surrogate_timed_ab {side} mean score mismatch')
             if r[f'{side}_total_started_after_deadline'] != sum(aft):
                 raise ValueError(f'surrogate_timed_ab {side} started_after_deadline mismatch')
-        pdiffs = [x['opt']['score'] - x['base']['score'] for x in runs]
-        if not near(r['paired_score_diff_mean'], statistics.mean(pdiffs)):
+        pdiffs = [x['opt']['score'] - x['base']['score'] for x in runs if x['opt']['has_incumbent'] and x['base']['has_incumbent']]
+        exp_pdiff = float(statistics.mean(pdiffs)) if pdiffs else None
+        if exp_pdiff is None:
+            if r['paired_score_diff_mean'] is not None:
+                raise ValueError('surrogate_timed_ab paired_score_diff_mean must be null without paired incumbents')
+        elif not (finite_num(r['paired_score_diff_mean']) and near(r['paired_score_diff_mean'], exp_pdiff)):
             raise ValueError('surrogate_timed_ab paired_score_diff_mean mismatch')
 
 
@@ -337,6 +404,8 @@ def _check_gp_abort(res: Dict[str, Any]) -> None:
             raise ValueError(f'gp_abort recovery/integrity failed at M={r.get("archive_size")}')
         if not (finite_num(r.get('full_fit_ms')) and finite_num(r.get('timed_1ms_fit_ms'))):
             raise ValueError('gp_abort non-finite timing')
+        if not (finite_num(r.get('recovery_max_abs_err')) and r['recovery_max_abs_err'] >= 0.0 and r['recovery_max_abs_err'] <= 1e-12):
+            raise ValueError(f'gp_abort numerical recovery error too large at M={r["archive_size"]}')
         stage = r.get('abort_stage')
         if stage not in ('none', 'entry_preserved', 'mid_cholesky_invalidated'):
             raise ValueError(f'gp_abort invalid abort_stage={stage} at M={r["archive_size"]}')
@@ -365,9 +434,9 @@ def _check_validator_overhead(res: Dict[str, Any]) -> None:
             raise ValueError(f'validator_overhead_ab aggregate mismatch on {r["kernel"]}')
 
 
-def verify_and_render(repo: Path, check_only: bool = False) -> Dict[str, Any]:
+def verify_and_render(repo: Path, check_only: bool = False, verify_git_ref: bool = False) -> Dict[str, Any]:
     res = json.loads((repo / 'benchmarks/v6_2/results.json').read_text())
-    prov = _check_provenance(repo, res)
+    prov = _check_provenance(repo, res, verify_git_ref=verify_git_ref)
     _check_tsp_build(res)
     _check_tsp_fixed(res)
     _check_tsp_timed(res)
@@ -382,17 +451,19 @@ def verify_and_render(repo: Path, check_only: bool = False) -> Dict[str, Any]:
     lines: List[str] = [
         '# libga V6.2: Adaptive Sparse TSP, Real-Time Deadline Control & Workspace Hardening Qualification', '',
         f'Direct A/B qualification comparing exact **V6.1 baseline** (`{prov["baseline_git_sha"][:12]}`) against **V6.2** (`sources_digest: {prov["sources_digest"][:12]}`) on `{prov["platform"]}` (`{prov["compiler"]}`, `{prov["compile_flags"]}`).',
-        'All A/B benchmarks execute in **alternating AB/BA paired order**, retain every individual per-rep and per-seed observation in `benchmarks/v6_2/results.json`, and verify **0 hot-loop allocations**.', '',
+        'All A/B benchmarks execute in **per-repetition / per-seed alternating AB/BA paired order**, retain every individual per-rep and per-seed observation in `benchmarks/v6_2/results.json`, and verify **0 hot-loop allocations**.', '',
         '## Equivalence & Contract Classification', '',
         '| Component | Contract Classification | Verified Property |',
         '|---|---|---|',
-        '| Fixed work `Budget(work)` | **Bit-exact preserved** | Zero clock reads (`AuditSimClock::now_calls == 0`); identical trajectories vs V6.1 on non-coincident TSP and continuous/surrogate engines |',
-        '| Sparse TSP KD-tree & contiguous grid | **Exact k-NN preserved** | Bit-identical neighbor IDs & distances under `pair_distance()` vs V6.1 (`nb_fp` and fixed-work `tour_fp` identical on `uniform`, `clustered`, `anisotropic`) |',
+        '| Fixed work `Budget(work)` | **Bit-exact preserved** | Zero clock reads (`AuditSimClock::now_calls == 0`); identical 5-slice checkpoints, final state, and counters vs V6.1 on non-coincident TSP and continuous/surrogate engines |',
+        '| Sparse TSP KD-tree & contiguous grid | **Exact k-NN preserved** | Bit-identical neighbor IDs & 64-bit IEEE-754 distances under `pair_distance()` vs V6.1 (`nb_fp` identical across all $N$ vertices) |',
         '| Sparse TSP `all_coincident_` fast-path | **Intentional trajectory change** | Identical globally optimal length `0.0` and exact `nb_fp`; replaces quadratic construction/NN init with $O(N \\cdot k)$ build, $O(N)$ init, and $O(1)$/`O(N)` `improve()` |',
-        '| Timed `Budget(start, seconds)` | **Intentional finer deadline stops** | `evaluation_tick()` polls unconditionally on black-box evaluations; `tick()` adapts between 1/1 and 1/1024 on fine combinatorial kernels; zero phantom ticks on aborted surrogate steps |',
-        '| Problem `Workspace` validators & `owner_id` | **Behavior unchanged on valid inputs** | Rejects mismatched `Workspace`/genome sizes with `std::invalid_argument`; auto-resets persistent `Tsp`/`Cvrp` scratch state on cross-instance reuse |',
+        '| Timed `Budget(start, seconds)` | **Cooperative deadline (not hard real-time)** | `evaluation_tick()` polls unconditionally immediately before `problem_.evaluate()` on all 5 continuous/surrogate engines (no hard real-time guarantee against OS preemption or uninterruptible user evaluators); `tick()` adapts 1/1..1/1024 on fine combinatorial kernels; zero phantom ticks on aborted surrogate steps |',
+        '| Surrogate anti-starvation fallback | **Explicit per-engine granularity** | Evaluation-level fallback (1 step) on `BayesOpt` and `SurrogateLShade` (`refit_interval >= 1`); generation-level refit bypass on `SurrogateLShade` (`refit_interval == 0`); generation-level unscreened fallback on `SurrogateSepCmaEs` (preserving `eff_chi`). Requires a slice long enough for minimal candidate preparation + 1 evaluation |',
+        '| Problem `Workspace` validators & `owner_id` | **Behavior unchanged on valid inputs** | Rejects mismatched `Workspace`/genome sizes with `std::invalid_argument`; auto-resets persistent `Tsp`/`Cvrp` scratch state (including `Tsp::on_polished()`) on cross-instance reuse |',
         '| Standalone CodinGame TSP export | **Byte-exact preserved** | **99,503 bytes** (`cmp -s` identical to V6.1 `codingame/travelling_salesman.cpp`) |', '',
-        '## 1. Adaptive Sparse TSP Build Times (7-Rep AB/BA Median ± IQR) & Builder Diagnostics', '',
+        '## 1. Adaptive Sparse TSP Build Times (7-Rep Per-Rep AB/BA Median ± IQR) & Builder Diagnostics', '',
+        'Note (`R2-C03`): `SparseBuildStats` counters are incremented only during one-time construction (zero hot-loop search overhead).', '',
         '| Distribution | $N$ | V6.1 Build Median (IQR) | **V6.2 Build Median (IQR)** | Speedup | V6.2 Builder | Max Cell / KD Depth | Exact Dist Evals | Sq-Rejected |',
         '|---|---:|---:|---:|---:|---|---:|---:|---:|',
     ]
@@ -410,14 +481,14 @@ def verify_and_render(repo: Path, check_only: bool = False) -> Dict[str, Any]:
     lines += [
         '',
         '## 2. Cross-Version Fixed-Work Equivalence & 15,000-City Search vs E2E Quality / Overshoot', '',
-        '### 2a. Fixed-Work Differential Check (`N = 2,005`, `work = 6M–40M`, seed `701`, V6.1 vs V6.2)', '',
-        '| Distribution | Work | V6.1 Length | V6.2 Length | Children / Accepted (V6.1 vs V6.2) | Full-$N$ k-NN + Dist Match | Full Trajectory Bit-Exact | Note |',
+        '### 2a. Fixed-Work Checkpoints, Final State & Counters Differential Check (`N = 2,005`, `work = 6M–40M`, 5 Slices, seed `701`, V6.1 vs V6.2)', '',
+        '| Distribution | Work | V6.1 Length | V6.2 Length | Children / Accepted (V6.1 vs V6.2) | Full-$N$ k-NN + Dist Match | 5-Slice Checkpoints & State Exact | Note |',
         '|---|---:|---:|---:|---:|:---:|:---:|---|',
     ]
     for r in res['tsp_fixed_work']:
         nb_ok = 'YES' if r['base']['nb_fp'] == r['opt']['nb_fp'] else 'NO'
         tj_ok = 'YES' if r['trajectory_bit_exact'] else 'NO (intentional)'
-        note = 'Exact same tour, children, accepted, improvements & work' if r['trajectory_bit_exact'] else 'Optimal 0.0 preserved; fast-path init/improve'
+        note = 'Exact 5-slice step_fp, final tour, children, accepted, improvements & work' if r['trajectory_bit_exact'] else 'Optimal 0.0 preserved; fast-path init/improve'
         lines.append(
             f'| `{r["distribution"]}` | {r["work"]:,} | {r["base"]["best_length"]:.2f} | {r["opt"]["best_length"]:.2f} | '
             f'{r["base"]["children"]}/{r["base"]["accepted"]} vs {r["opt"]["children"]}/{r["opt"]["accepted"]} | {nb_ok} | **{tj_ok}** | {note} |'
@@ -439,10 +510,13 @@ def verify_and_render(repo: Path, check_only: bool = False) -> Dict[str, Any]:
                 f'**{r["opt_mean_overshoot_ms"]:.2f} / {r["opt_max_overshoot_ms"]:.2f} ms** | `{",".join(phases)}` |'
             )
 
+    opt_total_post_dl = sum(r['opt_total_started_after_deadline'] for r in res['surrogate_timed_ab'])
+    base_total_post_dl = sum(r['base_total_started_after_deadline'] for r in res['surrogate_timed_ab'])
+    total_surr_runs = sum(len(r['runs']) for r in res['surrogate_timed_ab'])
     lines += [
         '',
         '## 3. Direct Timed Surrogate Overshoot & Quality A/B (V6.1 vs V6.2, `T = 150 × c`, 3 Seeds AB/BA)', '',
-        'Caveat (`G03`): synthetic calibrated busy-wait cost on 4 benchmarks × 3 seeds (engine construction excluded; quality measured strictly on incumbents completed before `T`). Table 3a summarizes across all 4 benchmarks for all 3 cost levels (`100 µs`, `1 ms`, `5 ms`); Table 3b breaks out per-benchmark results at `1 ms` and `5 ms`. Paired score difference `V6.2 − V6.1` is negative when V6.2 achieves a lower (better) minimization score.', '',
+        f'Scope caveat (`G03`, `R2-E06`): results apply specifically to the 4 tested benchmarks, dimensions (`6–10D`), calibrated synthetic busy-wait costs, 3 seeds, and measurement hardware (`engine construction excluded`; quality measured strictly on incumbents completed before `T`). Observed **{opt_total_post_dl}/{total_surr_runs}** post-deadline evaluation starts in V6.2 (vs **{base_total_post_dl}** in V6.1) is an empirical result for this campaign, not a hard real-time guarantee against OS preemption. Table 3a summarizes across all 4 benchmarks for all 3 cost levels (`100 µs`, `1 ms`, `5 ms`); Table 3b breaks out per-benchmark results at `1 ms` and `5 ms`. Paired score difference `V6.2 − V6.1` is negative when V6.2 achieves a lower (better) minimization score.', '',
         '### 3a. Summary Across 4 Benchmarks (12 Runs per Cost × Solver)', '',
         '| Cost $c$ (`T`) | Solver | V6.1 Overshoot Mean / Max (Post-DL Evals) | **V6.2 Overshoot Mean / Max (Post-DL Evals)** |',
         '|---|---|---:|---:|',
@@ -468,11 +542,12 @@ def verify_and_render(repo: Path, check_only: bool = False) -> Dict[str, Any]:
     for r in res['surrogate_timed_ab']:
         if r['cost_us'] in (1000, 5000):
             clbl = '1 ms' if r['cost_us'] == 1000 else '5 ms'
+            pd_str = 'n/a' if r['paired_score_diff_mean'] is None else f'{r["paired_score_diff_mean"]:+.4g}'
             lines.append(
                 f'| `{r["benchmark"]}` | {clbl} | `{r["solver"]}` | '
                 f'{r["base_mean_overshoot_ms"]:.2f} / {r["base_max_overshoot_ms"]:.2f} ms ({r["base_total_started_after_deadline"]}) | '
                 f'**{r["opt_mean_overshoot_ms"]:.2f} / {r["opt_max_overshoot_ms"]:.2f} ms** ({r["opt_total_started_after_deadline"]}) | '
-                f'{r["paired_score_diff_mean"]:+.4g} |'
+                f'{pd_str} |'
             )
 
     lines += [
@@ -490,15 +565,15 @@ def verify_and_render(repo: Path, check_only: bool = False) -> Dict[str, Any]:
 
     lines += [
         '',
-        '## 5. Interruptible Rank-GP Cholesky Factorization (`A02a`, `1 ms` Deadline Across $M = 96..2048$)', '',
-        '| Archive Size $M$ | Full `fit()` (ms) | Timed `1 ms` `fit(&budget)` (ms) | Aborted | `ready()` After Abort | Clean Recovery |',
-        '|---:|---:|---:|:---:|:---:|:---:|',
+        '## 5. Interruptible Rank-GP Fit Across All Costly Phases (`A02a`, `R2-A02`, `R2-E05`, `1 ms` Deadline Across $M = 96..2048$)', '',
+        '| Archive Size $M$ | Full `fit()` (ms) | Timed `1 ms` `fit(&budget)` (ms) | Aborted | `ready()` After Abort | Recovery Oracle Max Err | Clean Recovery |',
+        '|---:|---:|---:|:---:|:---:|---:|:---:|',
     ]
     for r in res['gp_abort']:
         lines.append(
             f'| {r["archive_size"]} | {r["full_fit_ms"]:.2f} | **{r["timed_1ms_fit_ms"]:.2f}** | '
             f'{"YES" if r["aborted"] else "NO"} | {"`false`" if not r["ready_after_abort"] else "`true`"} | '
-            f'{"PASS" if r["recovered_ok"] else "FAIL"} |'
+            f'{r["recovery_max_abs_err"]:.2e} | {"PASS" if r["recovered_ok"] else "FAIL"} |'
         )
 
     lines += [
@@ -517,7 +592,7 @@ def verify_and_render(repo: Path, check_only: bool = False) -> Dict[str, Any]:
         '## Reproduce V6.2 Qualification', '',
         '```sh',
         f'python3 benchmarks/v6_2/eval.py --base-include /path/to/v61/include --base-sha {prov["baseline_git_sha"]} --work-dir /tmp/v62-qual',
-        'python3 -O benchmarks/v6_2/report.py --check',
+        'python3 -O benchmarks/v6_2/report.py --verify-git-ref --check',
         '```', '',
     ]
     (repo / 'docs/REPORT-V6-2.md').write_text('\n'.join(lines))
@@ -528,8 +603,9 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument('--repo', type=Path, default=REPO)
     p.add_argument('--check', action='store_true')
+    p.add_argument('--verify-git-ref', action='store_true')
     args = p.parse_args()
-    print(json.dumps(verify_and_render(args.repo.resolve(), check_only=args.check), indent=2))
+    print(json.dumps(verify_and_render(args.repo.resolve(), check_only=args.check, verify_git_ref=args.verify_git_ref), indent=2))
 
 
 if __name__ == '__main__':

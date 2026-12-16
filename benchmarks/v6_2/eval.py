@@ -64,30 +64,36 @@ def main() -> None:
         **prov_maps,
     }
 
-    # 1. TSP build multi-rep AB/BA + diagnostics
-    print('Running 1/7: TSP build multi-rep AB/BA...')
+    # 1. TSP build multi-rep truly per-rep AB/BA interleaved + diagnostics (R2-E01)
+    print('Running 1/7: TSP build multi-rep per-rep AB/BA...')
     tsp_build_ab = []
-    for idx, (dist, n, reps) in enumerate(V6_2_MANIFEST['tsp_build_cases']):
-        if idx % 2 == 0:
-            rb = run_json([str(base_bin), 'tsp_build', dist, str(n), str(reps)])
-            ro = run_json([str(opt_bin), 'tsp_build', dist, str(n), str(reps)])
-        else:
-            ro = run_json([str(opt_bin), 'tsp_build', dist, str(n), str(reps)])
-            rb = run_json([str(base_bin), 'tsp_build', dist, str(n), str(reps)])
-        bm = float(statistics.median(rb['reps_ms']))
-        om = float(statistics.median(ro['reps_ms']))
-        diag = {k: v for k, v in ro.items() if k not in ('distribution', 'n', 'reps_ms')}
+    for dist, n, reps in V6_2_MANIFEST['tsp_build_cases']:
+        base_reps_ms, opt_reps_ms = [], []
+        last_rb, last_ro = None, None
+        for rep in range(reps):
+            if rep % 2 == 0:
+                last_rb = run_json([str(base_bin), 'tsp_build', dist, str(n), '1'])
+                last_ro = run_json([str(opt_bin), 'tsp_build', dist, str(n), '1'])
+            else:
+                last_ro = run_json([str(opt_bin), 'tsp_build', dist, str(n), '1'])
+                last_rb = run_json([str(base_bin), 'tsp_build', dist, str(n), '1'])
+            base_reps_ms.extend(last_rb['reps_ms'])
+            opt_reps_ms.extend(last_ro['reps_ms'])
+        bm = float(statistics.median(base_reps_ms))
+        om = float(statistics.median(opt_reps_ms))
+        diag = {k: v for k, v in last_ro.items() if k not in ('distribution', 'n', 'reps_ms')}
         tsp_build_ab.append({
             'distribution': dist,
             'n': n,
             'reps': reps,
-            'base_builder': rb['builder'],
-            'base_reps_ms': rb['reps_ms'],
-            'opt_reps_ms': ro['reps_ms'],
+            'interleaving': 'per_rep_ab_ba',
+            'base_builder': last_rb['builder'],
+            'base_reps_ms': base_reps_ms,
+            'opt_reps_ms': opt_reps_ms,
             'base_median_ms': bm,
             'opt_median_ms': om,
-            'base_iqr_ms': iqr(rb['reps_ms']),
-            'opt_iqr_ms': iqr(ro['reps_ms']),
+            'base_iqr_ms': iqr(base_reps_ms),
+            'opt_iqr_ms': iqr(opt_reps_ms),
             'speedup_median': bm / om,
             'opt_diagnostics': diag,
         })
@@ -101,6 +107,7 @@ def main() -> None:
         exact = (
             rb['best_length'] == ro['best_length']
             and rb['tour_fp'] == ro['tour_fp']
+            and rb['step_fp'] == ro['step_fp']
             and rb['nb_fp'] == ro['nb_fp']
             and rb['children'] == ro['children']
             and rb['accepted'] == ro['accepted']
@@ -167,14 +174,15 @@ def main() -> None:
                 row = {'benchmark': bench, 'cost_us': cost_us, 'solver': solver, 'runs': runs}
                 for side in ('base', 'opt'):
                     ovs = [x[side]['overshoot_ms'] for x in runs]
-                    scs = [x[side]['score'] for x in runs]
+                    scs = [x[side]['score'] for x in runs if x[side]['has_incumbent']]
                     aft = [x[side]['started_after_deadline'] for x in runs]
                     row[f'{side}_mean_overshoot_ms'] = float(statistics.mean(ovs))
                     row[f'{side}_median_overshoot_ms'] = float(statistics.median(ovs))
                     row[f'{side}_max_overshoot_ms'] = float(max(ovs))
-                    row[f'{side}_mean_score'] = float(statistics.mean(scs))
+                    row[f'{side}_mean_score'] = float(statistics.mean(scs)) if scs else None
                     row[f'{side}_total_started_after_deadline'] = int(sum(aft))
-                row['paired_score_diff_mean'] = float(statistics.mean(x['opt']['score'] - x['base']['score'] for x in runs))
+                pdiffs = [x['opt']['score'] - x['base']['score'] for x in runs if x['opt']['has_incumbent'] and x['base']['has_incumbent']]
+                row['paired_score_diff_mean'] = float(statistics.mean(pdiffs)) if pdiffs else None
                 surrogate_timed_ab.append(row)
 
     # 5. Bimodal intra-loop fast-to-slow A/B (A01)

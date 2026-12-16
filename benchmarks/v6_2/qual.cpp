@@ -149,8 +149,23 @@ int cmd_tsp_fixed(int argc, char** argv) {
     gcfg.renewal = true;
     ga::Engine<const problems::Tsp> eng(tsp, seed, gcfg);
     const auto a0 = ga::alloc::current();
-    ga::Budget b(work);
-    eng.run(b);
+    // Run 5 deterministic fixed-work slices to record an ordered evolutionary checkpoint fingerprint (R2-C04).
+    std::uint64_t step_fp = UINT64_C(0x517cc1b727220a95);
+    std::uint64_t work_done = 0;
+    const std::uint64_t slice_w = work / 5;
+    for (int s = 0; s < 5; ++s) {
+        const std::uint64_t w = (s == 4) ? (work - work_done) : slice_w;
+        ga::Budget bs(w);
+        eng.run(bs);
+        work_done += bs.work;
+        const double sc = eng.best_score();
+        std::uint64_t sbits = 0;
+        std::memcpy(&sbits, &sc, sizeof(sbits));
+        step_fp = ga::mix64(step_fp ^ sbits);
+        step_fp = ga::mix64(step_fp ^ tour_fingerprint(eng.best()));
+        step_fp = ga::mix64(step_fp ^ (eng.stats.children * UINT64_C(0x9e3779b97f4a7c15))
+                            ^ (eng.stats.accepted << 17) ^ (eng.stats.improvements << 33));
+    }
     const auto allocs = ga::alloc::current() - a0;
 
     // Fingerprint ALL N vertices' exact neighbor city IDs AND bit-exact neighbor distances
@@ -173,11 +188,12 @@ int cmd_tsp_fixed(int argc, char** argv) {
               << ",\"seed\":" << seed
               << ",\"best_length\":" << eng.best_score()
               << ",\"tour_fp\":" << tour_fingerprint(eng.best())
+              << ",\"step_fp\":" << step_fp
               << ",\"nb_fp\":" << nb_fp
               << ",\"children\":" << eng.stats.children
               << ",\"accepted\":" << eng.stats.accepted
               << ",\"improvements\":" << eng.stats.improvements
-              << ",\"work_done\":" << b.work
+              << ",\"work_done\":" << work_done
               << ",\"loop_allocations\":" << allocs << "}\n";
     return 0;
 }
@@ -432,8 +448,10 @@ int run_surrogate_timed_one(const std::string& bench, const std::string& solver,
               << ",\"cost_us\":" << cost_us << ",\"budget_ms\":" << (T * 1000.0)
               << ",\"seed\":" << seed
               << ",\"has_incumbent\":" << (dp.has_inc_before ? "true" : "false")
-              << ",\"score\":" << (dp.has_inc_before ? dp.best_before_deadline : 0.0)
-              << ",\"evals_before_deadline\":" << dp.evals_before_deadline
+              << ",\"score\":";
+    if (dp.has_inc_before) std::cout << dp.best_before_deadline;
+    else std::cout << "null";
+    std::cout << ",\"evals_before_deadline\":" << dp.evals_before_deadline
               << ",\"evals_total\":" << dp.evals_total
               << ",\"started_after_deadline\":" << dp.started_after_deadline
               << ",\"wall_ms\":" << wall_ms
@@ -562,6 +580,7 @@ int cmd_gp_abort() {
         double abort_ms = full_ms;
         bool aborted = false, ready_after = gp.ready(), recovered = full_ok;
         bool snapshot_integrity_ok = full_ok && ready_after && (gp.fitted_size() == M);
+        double recovery_max_abs_err = 0.0;
         const char* abort_stage = "none";
 #ifdef V62_OPT
         const auto ta0 = Clock::now();
@@ -573,7 +592,7 @@ int cmd_gp_abort() {
         if (aborted) {
             if (!ready_after) {
                 abort_stage = "mid_cholesky_invalidated";
-                snapshot_integrity_ok = (gp.fitted_size() == 0);
+                snapshot_integrity_ok = (gp.fitted_size() == 0) && (gp.active_nugget() == 0.0);
             } else {
                 // Deadline expired before mutating in-place buffers: prior snapshot must remain bit-exact intact
                 abort_stage = "entry_preserved";
@@ -583,6 +602,22 @@ int cmd_gp_abort() {
                                         && (mu_now == mu_ref) && (sd_now == sd_ref);
             }
             recovered = gp.fit() && gp.ready() && (gp.fitted_size() == M);
+            if (recovered) {
+                // Numerical recovery oracle (R2-E05): compare recovered posterior vs a fresh independent RankGpModel
+                ga::surrogate::RankGpModel gp_ref(6, scfg);
+                gp_ref.reset(sp);
+                ga::Random r2(1000 + M);
+                for (std::size_t i = 0; i < M; ++i) {
+                    for (int d = 0; d < 6; ++d) x[d] = -3.0 + 6.0 * r2.unit();
+                    gp_ref.add_sample({x, 6}, sp.evaluate({x, 6}));
+                }
+                recovered = gp_ref.fit() && gp_ref.ready();
+                double mu_rec = 0.0, sd_rec = 0.0, mu_ind = 0.0, sd_ind = 0.0;
+                gp.predict({probe, 6}, mu_rec, sd_rec);
+                gp_ref.predict({probe, 6}, mu_ind, sd_ind);
+                recovery_max_abs_err = std::max(std::abs(mu_rec - mu_ind), std::abs(sd_rec - sd_ind));
+                recovered = recovered && std::isfinite(recovery_max_abs_err) && (recovery_max_abs_err <= 1e-12);
+            }
         }
 #endif
         if (!first) std::cout << ",";
@@ -594,6 +629,7 @@ int cmd_gp_abort() {
                   << ",\"abort_stage\":\"" << abort_stage << "\""
                   << ",\"ready_after_abort\":" << (ready_after ? "true" : "false")
                   << ",\"snapshot_integrity_ok\":" << (snapshot_integrity_ok ? "true" : "false")
+                  << ",\"recovery_max_abs_err\":" << recovery_max_abs_err
                   << ",\"recovered_ok\":" << (recovered ? "true" : "false") << "}";
     }
     std::cout << "]\n";
