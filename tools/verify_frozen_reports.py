@@ -7,9 +7,10 @@ All checks raise ValueError explicitly (safe under `python3 -O`).
 """
 import argparse
 import hashlib
-import shutil
+import io
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from typing import List
@@ -31,7 +32,18 @@ FROZEN_DOCS = (
     'docs/REPORT-V7.md',
     'docs/REPORT-V8-0a.md',
 )
-COMMIT_EXTRACTED_PATHS = ('include', 'apps', 'tests', 'CMakeLists.txt')
+COMMIT_EXTRACTED_PATHS = (
+    'include',
+    'apps',
+    'tests',
+    'CMakeLists.txt',
+    'tools',
+    'codingame',
+    'benchmarks/data',
+    'benchmarks/v4',
+    'benchmarks/v3',
+    'benchmarks/v2',
+)
 
 
 def require(cond: bool, msg: str) -> None:
@@ -53,10 +65,11 @@ def git_show_bytes(repo: Path, sha: str, rel: str) -> bytes:
 
 def materialize_frozen_snapshot(repo: Path, dst: Path, sha: str = FROZEN_V8_0A_COMMIT,
                                 verify_disk_match: bool = True) -> Path:
-    """Materializes a verification sandbox combining:
-    - Live working-tree frozen artifacts (`benchmarks/{v6..v8_0a}`, `docs/REPORT-*`, `codingame/`, `tools/`, `benchmarks/data`, `benchmarks/v2..v4`)
-    - Exact historical source tree (`include/`, `apps/`, `tests/`, `CMakeLists.txt`) extracted from Git commit `sha`.
-    When `verify_disk_match` is True, verifies every frozen artifact on disk is byte-identical to `sha`.
+    """Materializes a 100% autonomous historical verification sandbox extracted ENTIRELY from Git commit `sha`
+    (zero files copied from the current working tree, H02).
+    When `verify_disk_match` is True, first authenticates that every frozen artifact present on disk
+    (`benchmarks/{v6..v8_0a}` and `docs/REPORT-{V5-V6..V8-0a}.md`) has exact inventory, no symlinks,
+    and byte-identical SHA-256 against `sha`.
     """
     if verify_disk_match:
         expected_frozen = git_ls_files(repo, sha, list(FROZEN_DIRS) + list(FROZEN_DOCS))
@@ -87,13 +100,27 @@ def materialize_frozen_snapshot(repo: Path, dst: Path, sha: str = FROZEN_V8_0A_C
             if hashlib.sha256(disk_p.read_bytes()).digest() != hashlib.sha256(ref_bytes).digest():
                 raise ValueError(f'frozen historical artifact modified vs {sha[:12]}: {rel}')
 
-    for rel in ('tools', 'codingame', 'benchmarks/data', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2'):
-        shutil.copytree(repo / rel, dst / rel)
-    # Materialize authenticated frozen files directly from pinned commit `sha`
-    for rel in git_ls_files(repo, sha, list(FROZEN_DIRS) + list(FROZEN_DOCS) + list(COMMIT_EXTRACTED_PATHS)):
-        out_p = dst / rel
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_bytes(git_show_bytes(repo, sha, rel))
+    # Materialize 100% of historical artifacts, tools, data, codingame exports, and sources directly from `sha`
+    # via `git archive` (zero reliance on the current working tree, H02).
+    extract_paths = list(FROZEN_DIRS) + list(FROZEN_DOCS) + list(COMMIT_EXTRACTED_PATHS)
+    dst.mkdir(parents=True, exist_ok=True)
+    archive_bytes = subprocess.check_output(
+        ['git', '-C', str(repo), 'archive', '--format=tar', sha, '--'] + extract_paths
+    )
+    import io, tarfile
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode='r:') as tf:
+        for member in tf.getmembers():
+            require(not member.islnk() and not member.issym(), f'unexpected link in git archive: {member.name}')
+            out_p = (dst / member.name).resolve()
+            require(str(out_p).startswith(str(dst.resolve()) + '/') or out_p == dst.resolve(),
+                    f'unsafe archive member path: {member.name}')
+            if member.isdir():
+                out_p.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                fobj = tf.extractfile(member)
+                require(fobj is not None, f'failed to extract archive member: {member.name}')
+                out_p.write_bytes(fobj.read())
 
     git_dir = repo / '.git'
     if git_dir.exists():
