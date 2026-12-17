@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .DS_Store
 travelling-salesman
+.pytest_cache/
+dist/
+*.egg-info/

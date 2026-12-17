@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unified mutation test suite verifying frozen historical reports (V4, V5/V6, V6.1, V6.2, V7, V8.0a)
-and live V8.0b report catch tampering/staleness even under `python3 -O`."""
+and live V8.0b + V8.1 reports catch tampering/staleness even under `python3 -O`."""
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -45,6 +45,22 @@ def make_live_sandbox(td: Path) -> Path:
     for rel in ('include', 'benchmarks/v8_0b', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
     return sb
+
+
+def make_v8_1_sandbox(td: Path) -> Path:
+    """Live working-tree sandbox for V8.1 Python bindings integrity mutations."""
+    sb = td / 'repo'
+    for rel in ('include', 'python', 'benchmarks/v8_1', 'benchmarks/data', 'docs'):
+        shutil.copytree(REPO / rel, sb / rel)
+    shutil.copy2(REPO / 'pyproject.toml', sb / 'pyproject.toml')
+    return sb
+
+
+def run_v8_1_check(sb: Path, optimize: bool = True, check_md: bool = False) -> subprocess.CompletedProcess:
+    cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v8_1/report.py'), '--repo', str(sb), '--check']
+    if check_md:
+        cmd.append('--check-md')
+    return subprocess.run(cmd, capture_output=True, text=True)
 
 
 def run_v8_0b_check(sb: Path, optimize: bool = True, check_md: bool = False, strict_qual: bool = False) -> subprocess.CompletedProcess:
@@ -2490,7 +2506,287 @@ def main() -> None:
             raise SystemExit('R2-D01 strict qualification gate failed to flag missed target_phase factor_cancel!')
         print('[ACCEPTED] v8b_authentic_missed_target_phase_r2d01_g05_separation: PASS (auth=ACCEPT, strict_qual=FLAG)')
 
-    print('All 209 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b live + 2 frozen-tree guards) killed + 15 positive acceptance tests passed under python3 -O.')
+    # === PART 8: 26 V8.1 PYTHON BINDINGS BENCHMARK MUTATIONS + 2 POSITIVE ACCEPTANCE TESTS ===
+    import importlib.util as _ilu
+    _v81_spec = _ilu.spec_from_file_location('_libga_v81_report', REPO / 'benchmarks/v8_1/report.py')
+    if _v81_spec is None or _v81_spec.loader is None:
+        raise RuntimeError('failed to load benchmarks/v8_1/report.py')
+    _v81r = _ilu.module_from_spec(_v81_spec)
+    _v81_spec.loader.exec_module(_v81r)
+
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_v8_1_sandbox(Path(td_raw))
+        for opt in (False, True):
+            r_v81 = run_v8_1_check(sb, optimize=opt, check_md=True)
+            if r_v81.returncode != 0:
+                raise SystemExit(f'Clean V8.1 baseline failed (optimize={opt}):\n{r_v81.stderr}')
+
+    def expect_v81_rejected(name: str, mutate_fn, expected_substr: str, check_md: bool = False) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            sb = make_v8_1_sandbox(Path(td_raw))
+            mutate_fn(sb)
+            r = run_v8_1_check(sb, optimize=True, check_md=check_md)
+            if r.returncode == 0:
+                raise SystemExit(f'V8.1 mutation escaped detection under -O: {name}')
+            if 'ValueError' not in r.stderr or expected_substr not in r.stderr:
+                raise SystemExit(
+                    f'V8.1 mutation ({name}) failed with unexpected diagnostic (expected ValueError containing {expected_substr!r}):\n{r.stderr}'
+                )
+            last = (r.stderr.strip().splitlines() or [''])[-1]
+            print(f'[KILLED] {name}: {last}')
+
+    # 1. Header tamper
+    def mut_v81_hdr(sb: Path):
+        p = sb / 'include/ga/core.hpp'
+        p.write_text(p.read_text() + '\n// v8.1 tampered\n')
+    expect_v81_rejected('v81_header_tamper', mut_v81_hdr, 'headers_digest mismatch')
+
+    # 2. Python binding source tamper
+    def mut_v81_pybind(sb: Path):
+        p = sb / 'python/src/bind_continuous.cpp'
+        p.write_text(p.read_text() + '\n// tampered\n')
+    expect_v81_rejected('v81_python_binding_tamper', mut_v81_pybind, 'python_bindings_digest mismatch')
+
+    # 3. pyproject.toml build/packaging tamper
+    def mut_v81_pyproject(sb: Path):
+        p = sb / 'pyproject.toml'
+        p.write_text(p.read_text() + '\n# tampered\n')
+    expect_v81_rejected('v81_pyproject_tamper', mut_v81_pyproject, 'python_bindings_digest mismatch')
+
+    # 4. Benchmark script tamper
+    def mut_v81_script(sb: Path):
+        p = sb / 'benchmarks/v8_1/report.py'
+        p.write_text(p.read_text() + '\n# tampered\n')
+    expect_v81_rejected('v81_script_tamper', mut_v81_script, 'script_sha256 mismatch')
+
+    # 5. Routing dataset tamper
+    def mut_v81_dataset(sb: Path):
+        p = sb / 'benchmarks/data/kroA100.txt'
+        p.write_text(p.read_text() + '\n')
+    expect_v81_rejected('v81_dataset_tamper', mut_v81_dataset, 'dataset SHA-256 mismatch')
+
+    # 6. Suite 1 witness score tamper
+    def mut_v81_s1_score(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite1_expensive_100'][0]['best_score'] -= 0.05
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite1_witness_score_tamper', mut_v81_s1_score, 'suite1 witness score mismatch')
+
+    # 7. Suite 1 out-of-bounds witness
+    def mut_v81_s1_oob(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite1_expensive_100'][0]['best_x'][0] = 1.5
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite1_oob_witness', mut_v81_s1_oob, 'suite1 best_x out of bounds')
+
+    # 8. Suite 1 evaluation cap exceeded
+    def mut_v81_s1_evals(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite1_expensive_100'][0]['wrapper_evals'] = 101
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite1_extra_evals', mut_v81_s1_evals, 'suite1 invalid wrapper_evals')
+
+    # 9. Suite 2 witness score tamper
+    def mut_v81_s2_score(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite2_dfree_2000'][0]['best_score'] -= 0.01
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite2_witness_tamper', mut_v81_s2_score, 'suite2 witness score mismatch')
+
+    # 10. Suite 2 boolean wrapper_evals rejected strictly
+    def mut_v81_s2_bool(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite2_dfree_2000'][0]['wrapper_evals'] = True
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite2_bool_evals', mut_v81_s2_bool, 'suite2 invalid wrapper_evals')
+
+    # 11. Suite 3 false feasible flag on infeasible point
+    def mut_v81_s3_false_feas(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        x_inf = [1.5, 0.3, 2.0]
+        obj_i, g_i = _v81r.eval_spring(x_inf)
+        r0 = d['suite3_constrained_150'][0]
+        r0['best_x'] = x_inf
+        r0['best_score'] = obj_i
+        r0['best_g'] = g_i
+        r0['best_violation'] = 0.0
+        r0['feasible'] = True
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite3_false_feasible', mut_v81_s3_false_feas, 'suite3 feasibility flag mismatch')
+
+    # 12. Suite 3 tampered constraint value
+    def mut_v81_s3_cons(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite3_constrained_150'][0]['best_g'][0] -= 0.5
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite3_tampered_constraint', mut_v81_s3_cons, 'suite3 witness constraint mismatch')
+
+    # 13. Suite 3 fractional wrapper_evals rejected strictly
+    def mut_v81_s3_float(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite3_constrained_150'][0]['wrapper_evals'] = 100.5
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite3_float_evals', mut_v81_s3_float, 'suite3 invalid wrapper_evals')
+
+    # 14. Suite 4 inflated Hypervolume
+    def mut_v81_s4_hv(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite4_multiobj_150'][0]['all_eval_hv'] += 0.05
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite4_tampered_hv', mut_v81_s4_hv, 'suite4 HV mismatch')
+
+    # 15. Suite 4 dominated point injected into pareto_f
+    def mut_v81_s4_dom(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['suite4_multiobj_150'][0]  # zdt1_6d
+        x_dom = [0.99, 0.99, 0.99, 0.99, 0.99, 0.99]
+        r0['pareto_x'].append(x_dom)
+        r0['pareto_f'].append(_v81r.eval_zdt1_6d(x_dom))
+        r0['pareto_count'] = len(r0['pareto_x'])
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite4_dominated_pareto', mut_v81_s4_dom, 'suite4 dominated point')
+
+    # 16. Suite 4 duplicate point injected into pareto_f
+    def mut_v81_s4_dup(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['suite4_multiobj_150'][0]
+        r0['pareto_x'].append(list(r0['pareto_x'][0]))
+        r0['pareto_f'].append(list(r0['pareto_f'][0]))
+        r0['pareto_count'] = len(r0['pareto_x'])
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite4_duplicate_pareto', mut_v81_s4_dup, 'suite4 duplicate pareto_f')
+
+    # 17. Suite 5 TSP duplicate city in tour
+    def mut_v81_s5_tsp_dup(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite5_tsp'][0]['tour'][1] = d['suite5_tsp'][0]['tour'][0]
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite5_tsp_bad_tour', mut_v81_s5_tsp_dup, 'invalid TSP city')
+
+    # 18. Suite 5 TSP tampered tour_length
+    def mut_v81_s5_tsp_len(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite5_tsp'][0]['tour_length'] -= 50.0
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite5_tsp_length_tamper', mut_v81_s5_tsp_len, 'suite5_tsp tour_length mismatch')
+
+    # 19. Suite 5 TSP forged seed rejected against canonical key set
+    def mut_v81_s5_tsp_seed(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite5_tsp'][0]['seed'] = -42
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite5_tsp_forged_seed', mut_v81_s5_tsp_seed, 'suite5_tsp unexpected/dup key')
+
+    # 20. Suite 5 VRPTW tampered distance
+    def mut_v81_s5_vrp_dist(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite5_vrptw'][0]['distance'] -= 10.0
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite5_vrptw_dist_tamper', mut_v81_s5_vrp_dist, 'suite5_vrptw distance mismatch')
+
+    # 21. Suite 5 VRPTW dropped customer
+    def mut_v81_s5_vrp_drop(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite5_vrptw'][0]['routes'][0].pop()
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite5_vrptw_dropped_customer', mut_v81_s5_vrp_drop, 'VRPTW routes did not visit every customer')
+
+    # 22. Suite 5 VRPTW negative elapsed_ms
+    def mut_v81_s5_vrp_neg_ms(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite5_vrptw'][0]['elapsed_ms'] = -1.0
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite5_vrptw_neg_elapsed', mut_v81_s5_vrp_neg_ms, 'suite5_vrptw invalid elapsed_ms')
+
+    # 23. Suite 6 C++ vs Python parity drift
+    def mut_v81_s6_parity(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        ent = d['suite6_binding_runtime']['cpp_vs_py_parity']['bayesopt_hartmann6_100']
+        ent['cpp_score'] += 1e-6
+        ent['abs_diff'] = abs(ent['cpp_score'] - ent['py_score'])
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite6_parity_drift', mut_v81_s6_parity, 'C++ vs Python score drift')
+
+    # 24. Suite 6 forged delta_us_per_eval formula
+    def mut_v81_s6_delta(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite6_binding_runtime']['cpp_vs_py_parity']['lshade_ackley10_2000']['delta_us_per_eval'] += 1.0
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite6_delta_formula', mut_v81_s6_delta, 'delta_us_per_eval formula mismatch')
+
+    # 25. Suite 6 forged async done_le_T inconsistent with per-job event traces
+    def mut_v81_s6_async_done(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite6_binding_runtime']['py_async_bimodal'][0]['done_le_T'] += 5
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_suite6_forged_async_done', mut_v81_s6_async_done, 'done_le_T mismatch')
+
+    # 26. Report Markdown out of sync
+    def mut_v81_md(sb: Path):
+        p = sb / 'docs/REPORT-V8-1.md'
+        p.write_text(p.read_text() + '\n<!-- tampered -->\n')
+    expect_v81_rejected('v81_report_md_out_of_sync', mut_v81_md, 'out of sync with', check_md=True)
+
+    # Positive acceptance test 16 (V8.1): authentic 0/10 feasible constrained libga_cbo row MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_v8_1_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        x_inf = [1.5, 0.3, 2.0]
+        obj_i, g_i = _v81r.eval_spring(x_inf)
+        viol_i = sum(v for v in g_i if v > 0.0)
+        for r in d['suite3_constrained_150']:
+            if r['problem'] == 'spring' and r['solver'] == 'libga_cbo':
+                r['best_x'] = x_inf
+                r['best_score'] = obj_i
+                r['best_g'] = g_i
+                r['best_violation'] = viol_i
+                r['feasible'] = False
+        p.write_text(json.dumps(d))
+        r_ok = run_v8_1_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic unfavorable V8.1 infeasible row wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v81_authentic_unfavorable_infeasible_constrained: PASS (integrity != forced wins)')
+
+    # Positive acceptance test 17 (V8.1): authentic suboptimal libga TSP tour (worse than OR-Tools) MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_v8_1_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        pts = _v81r.load_tsp_file(sb / 'benchmarks/data/kroA100.txt')
+        bad_tour = list(range(len(pts)))
+        bad_len = _v81r.verify_tsp_tour(pts, bad_tour, True)
+        for r in d['suite5_tsp']:
+            if r['instance'] == 'kroA100' and r['solver'] == 'libga_tsp':
+                r['tour'] = bad_tour
+                r['tour_length'] = bad_len
+        p.write_text(json.dumps(d))
+        r_ok = run_v8_1_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic suboptimal V8.1 TSP row wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v81_authentic_suboptimal_libga_tsp: PASS (integrity != forced wins)')
+
+    print('All 235 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b live + 2 frozen-tree guards + 26 V8.1 live) killed + 17 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':
