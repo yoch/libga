@@ -10534,6 +10534,993 @@ static int audit_v8_0a_r2() {
     return 0;
 }
 
+static int audit_v8_0b() {
+    std::cout << "Running V8.0b tests (Async ProposalToken Ask/Tell, Busy-Point Schur Conditioning Oracle, Persistent BatchWorkerPool & TSan)...\n";
+
+    struct UnitBox {
+        std::size_t d;
+        std::size_t size() const noexcept { return d; }
+        double lower(std::size_t) const noexcept { return 0.0; }
+        double upper(std::size_t) const noexcept { return 1.0; }
+        double evaluate(ga::View<const double> x) const noexcept {
+            double s = 0.0;
+            for (std::size_t i = 0; i < d; ++i) s += (x[i] - 0.37) * (x[i] - 0.37);
+            return s;
+        }
+    };
+
+    auto matern52_dense = [](const double* a, const double* b, std::vector<double> const& ell, std::size_t d) {
+        double r2 = 0.0;
+        for (std::size_t j = 0; j < d; ++j) {
+            const double df = (a[j] - b[j]) / ell[j];
+            r2 += df * df;
+        }
+        const double r = std::sqrt(r2);
+        const double sr5 = std::sqrt(5.0) * r;
+        return (1.0 + sr5 + (5.0 / 3.0) * r2) * std::exp(-sr5);
+    };
+
+    auto dense_gp_predict = [&](std::vector<double> const& ax, std::vector<double> const& ay,
+                                std::vector<double> const& ell, double nug, std::size_t d,
+                                const double* xq, double& mu_out, double& var_out) {
+        const std::size_t m = ay.size();
+        std::vector<double> L(m * m, 0.0);
+        for (std::size_t i = 0; i < m; ++i) {
+            for (std::size_t j = 0; j <= i; ++j) {
+                double s = matern52_dense(ax.data() + i * d, ax.data() + j * d, ell, d);
+                if (i == j) s += nug;
+                for (std::size_t k = 0; k < j; ++k) s -= L[i * m + k] * L[j * m + k];
+                if (i == j) L[i * m + i] = std::sqrt(std::max(1e-30, s));
+                else L[i * m + j] = s / L[j * m + j];
+            }
+        }
+        std::vector<double> v(m, 0.0), alpha(m, 0.0), kx(m, 0.0);
+        for (std::size_t i = 0; i < m; ++i) {
+            double s = ay[i];
+            for (std::size_t k = 0; k < i; ++k) s -= L[i * m + k] * v[k];
+            v[i] = s / L[i * m + i];
+        }
+        for (std::size_t ii = m; ii-- > 0;) {
+            double s = v[ii];
+            for (std::size_t k = ii + 1; k < m; ++k) s -= L[k * m + ii] * alpha[k];
+            alpha[ii] = s / L[ii * m + ii];
+        }
+        double mu = 0.0;
+        for (std::size_t i = 0; i < m; ++i) {
+            kx[i] = matern52_dense(xq, ax.data() + i * d, ell, d);
+            mu += kx[i] * alpha[i];
+        }
+        std::vector<double> w(m, 0.0);
+        double w2 = 0.0;
+        for (std::size_t i = 0; i < m; ++i) {
+            double s = kx[i];
+            for (std::size_t k = 0; k < i; ++k) s -= L[i * m + k] * w[k];
+            w[i] = s / L[i * m + i];
+            w2 += w[i] * w[i];
+        }
+        mu_out = mu;
+        var_out = std::max(0.0, 1.0 - w2);
+    };
+
+    // =========================================================================
+    // 1. Independent dense (M + B + k) Cholesky Kriging-Believer oracle directly
+    //    testing production detail::select_batch_from_pool() with busy points U,
+    //    duplicate/near-duplicate busy points, negative mutations, and atomic busy fallback.
+    // =========================================================================
+    {
+        const std::size_t d = 4, M = 18;
+        UnitBox box{d};
+        ga::Random rng(8301);
+        std::vector<double> X(M * d), Y(M);
+        for (auto& v : X) v = rng.unit();
+        for (std::size_t j = 0; j < d; ++j) X[1 * d + j] = X[0 * d + j]; // exact archive duplicate
+        for (std::size_t i = 0; i < M; ++i) Y[i] = box.evaluate({X.data() + i * d, d});
+
+        ga::surrogate::SurrogateConfig scfg;
+        scfg.max_archive = 64;
+        scfg.ard_refit_interval = 1;
+        ga::surrogate::RankGpModel gp(d, scfg);
+        gp.reset(box);
+        for (std::size_t i = 0; i < M; ++i) gp.add_sample({X.data() + i * d, d}, Y[i]);
+        CHECK(gp.fit());
+        auto ell_v = ga::surrogate::detail::GpTestAccessor::ell_fit(gp);
+        std::vector<double> ell(ell_v.data, ell_v.data + d);
+        auto yw_v = ga::surrogate::detail::GpTestAccessor::y_warped(gp);
+        std::vector<double> y_std(yw_v.data, yw_v.data + M);
+        const double nug = gp.active_nugget();
+        const std::size_t gp_cap = gp.capacity();
+        auto bs = gp.make_block_scratch();
+
+        auto verify_busy_schur_vs_oracle = [&](std::vector<double> const& busy_pts, std::vector<double> const& pool,
+                                               std::size_t k_req, bool use_ei, bool lcb_tie,
+                                               double y_min_w, double kappa, int mutate_mode) -> bool {
+            const std::size_t B = busy_pts.size() / d;
+            const std::size_t C = pool.size() / d;
+            const std::size_t q_stride = B + k_req;
+            std::vector<double> c_mu(C, 0.0), c_var(C, 1.0), c_v(C * gp_cap, 0.0);
+            std::vector<double> b_mu(B, 0.0), b_var(B, 1.0), b_v(B * gp_cap, 0.0);
+            std::vector<double> c_wb(C * q_stride, 0.0), L_B(q_stride * q_stride, 0.0);
+            std::vector<double> c_acq(C, 0.0), c_pen(C, 1.0), batch_out(k_req * d, 0.0);
+            std::vector<std::uint8_t> picked(C, 0);
+
+            for (std::size_t c0 = 0; c0 < C; c0 += ga::surrogate::RankGpModel::block_width) {
+                const std::size_t cnt = std::min(ga::surrogate::RankGpModel::block_width, C - c0);
+                gp.predict_block_with_v({pool.data() + c0 * d, cnt * d}, cnt,
+                                        {c_mu.data() + c0, cnt}, {c_var.data() + c0, cnt},
+                                        {c_v.data() + c0 * gp_cap, cnt * gp_cap}, gp_cap, bs);
+            }
+            if (B > 0) {
+                gp.predict_block_with_v({busy_pts.data(), B * d}, B,
+                                        {b_mu.data(), B}, {b_var.data(), B},
+                                        {b_v.data(), B * gp_cap}, gp_cap, bs);
+            }
+
+            std::vector<std::size_t> tr_idx(k_req, C);
+            std::vector<double> tr_mu(k_req, 0.0), tr_var(k_req, 0.0), tr_sc(k_req, 0.0);
+            std::vector<std::uint8_t> tr_lcb(k_req, 0);
+            std::vector<double> tr_busy_snap(C, -1.0), tr_slot_snap(k_req * C, -1.0);
+
+            ga::surrogate::detail::BatchSelectBuffers sbuf{
+                pool.data(), c_mu.data(), c_var.data(), c_v.data(), c_wb.data(),
+                L_B.data(), c_acq.data(), c_pen.data(), picked.data(),
+                busy_pts.data(), b_var.data(), b_v.data(), B
+            };
+            ga::surrogate::detail::BatchSelectTrace trace;
+            trace.picked_idx = tr_idx.data();
+            trace.picked_mu = tr_mu.data();
+            trace.picked_var = tr_var.data();
+            trace.picked_score = tr_sc.data();
+            trace.picked_used_lcb = tr_lcb.data();
+            trace.post_slot_var_snap = tr_slot_snap.data();
+            trace.post_busy_var_snap = tr_busy_snap.data();
+            trace.mutate_mode = mutate_mode;
+
+            const auto res = ga::surrogate::detail::select_batch_from_pool<true>(
+                gp, ga::surrogate::BatchDiversityMode::posterior_schur, use_ei, lcb_tie, y_min_w, kappa,
+                d, q_stride, C, k_req, 0.0, 0.0, sbuf, batch_out.data(), nullptr, &trace);
+            if (res.aborted || res.schur_numerical_fallbacks != 0 || res.selected != k_req) return false;
+            if (B > 0 && (res.busy_schur_updates_started != 1 || res.busy_schur_updates_completed != 1)) return false;
+
+            // Independent dense (M + B + s) Kriging-Believer oracle: augment archive with busy points first!
+            std::vector<double> aug_X = X, aug_y = y_std;
+            std::vector<std::uint8_t> or_picked(C, 0);
+            for (std::size_t r = 0; r < B; ++r) {
+                double bmu = 0.0, bva = 0.0;
+                dense_gp_predict(aug_X, aug_y, ell, nug, d, busy_pts.data() + r * d, bmu, bva);
+                for (std::size_t j = 0; j < d; ++j) aug_X.push_back(busy_pts[r * d + j]);
+                aug_y.push_back(bmu); // Kriging Believer hallucination at posterior mean!
+            }
+            for (std::size_t c = 0; c < C; ++c) {
+                for (std::size_t r = 0; r < B; ++r) {
+                    if (ga::surrogate::detail::batch_coords_equal(pool.data() + c * d, busy_pts.data() + r * d, d)) {
+                        or_picked[c] = 1;
+                        break;
+                    }
+                }
+            }
+            // Verify post-busy variance snapshot matches dense (M + B) oracle to < 1e-11 for every active candidate!
+            for (std::size_t c = 0; c < C; ++c) {
+                if (or_picked[c]) continue;
+                double omu = 0.0, ova = 0.0;
+                dense_gp_predict(aug_X, aug_y, ell, nug, d, pool.data() + c * d, omu, ova);
+                if (std::abs(tr_busy_snap[c] - ova) > 1e-11) return false;
+                if (std::abs(c_mu[c] - omu) > 1e-11) return false; // posterior mean invariance check!
+            }
+
+            // Now step through k_req selected slots comparing production vs dense (M + B + s) oracle!
+            for (std::size_t s = 0; s < k_req; ++s) {
+                std::size_t best_c = C;
+                bool best_pos_ei = false;
+                double best_val = -std::numeric_limits<double>::infinity();
+                double best_tie = -std::numeric_limits<double>::infinity();
+                double best_mu = 0.0, best_var = 0.0;
+                for (std::size_t c = 0; c < C; ++c) {
+                    if (or_picked[c]) continue;
+                    double omu = 0.0, ova = 0.0;
+                    dense_gp_predict(aug_X, aug_y, ell, nug, d, pool.data() + c * d, omu, ova);
+                    const double osd = std::sqrt(ova);
+                    if (use_ei) {
+                        const double ei = ga::surrogate::RankGpModel::ei_from_moments(omu, osd, y_min_w);
+                        if (lcb_tie) {
+                            const double nlcb = -ga::surrogate::RankGpModel::lcb_from_moments(omu, osd, kappa);
+                            const bool pos = ei > 0.0;
+                            bool take = (best_c == C) ||
+                                (pos ? (!best_pos_ei || ei > best_val || (ei == best_val && nlcb > best_tie))
+                                     : (!best_pos_ei && nlcb > best_tie));
+                            if (take) {
+                                best_c = c; best_pos_ei = pos; best_val = pos ? ei : 0.0; best_tie = nlcb;
+                                best_mu = omu; best_var = ova;
+                            }
+                        } else if (best_c == C || ei > best_val) {
+                            best_c = c; best_val = ei; best_mu = omu; best_var = ova;
+                        }
+                    } else {
+                        const double nlcb = -ga::surrogate::RankGpModel::lcb_from_moments(omu, osd, kappa);
+                        if (best_c == C || nlcb > best_val) {
+                            best_c = c; best_val = nlcb; best_mu = omu; best_var = ova;
+                        }
+                    }
+                }
+                if (best_c != tr_idx[s]) return false;
+                if (std::abs(tr_mu[s] - best_mu) > 1e-11 || std::abs(tr_var[s] - best_var) > 1e-11) return false;
+                if (!ga::surrogate::detail::batch_coords_equal(batch_out.data() + s * d, pool.data() + best_c * d, d)) return false;
+
+                or_picked[best_c] = 1;
+                for (std::size_t c = 0; c < C; ++c) {
+                    if (!or_picked[c] && ga::surrogate::detail::batch_coords_equal(pool.data() + c * d, pool.data() + best_c * d, d)) {
+                        or_picked[c] = 1;
+                    }
+                }
+                if (s + 1 < k_req) {
+                    for (std::size_t j = 0; j < d; ++j) aug_X.push_back(pool[best_c * d + j]);
+                    aug_y.push_back(best_mu);
+                    for (std::size_t c = 0; c < C; ++c) {
+                        if (or_picked[c]) continue;
+                        double omu = 0.0, ova = 0.0;
+                        dense_gp_predict(aug_X, aug_y, ell, nug, d, pool.data() + c * d, omu, ova);
+                        if (std::abs(tr_slot_snap[s * C + c] - ova) > 1e-11) return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        // Construct candidate pool + busy set including exact pool-vs-busy duplicates AND duplicate busy points!
+        const std::size_t C = 28;
+        std::vector<double> pool(C * d);
+        for (auto& v : pool) v = rng.unit();
+        std::vector<double> busy5(5 * d);
+        for (auto& v : busy5) v = rng.unit();
+        // Busy point 2 is an exact duplicate of busy point 0 (tests PD stability via nug!)
+        for (std::size_t j = 0; j < d; ++j) busy5[2 * d + j] = busy5[0 * d + j];
+        // Busy point 3 is near-identical to busy point 1
+        for (std::size_t j = 0; j < d; ++j) busy5[3 * d + j] = std::min(1.0, busy5[1 * d + j] + 1e-9);
+        // Pool candidate 5 matches busy point 0 exactly (must be excluded!)
+        for (std::size_t j = 0; j < d; ++j) pool[5 * d + j] = busy5[0 * d + j];
+
+        std::vector<double> busy1(busy5.begin(), busy5.begin() + 1 * d);
+        std::vector<double> busy3(busy5.begin(), busy5.begin() + 3 * d);
+
+        // Exact agreement across B={1,3,5}, k_req={1,3}, EI+LCB-tiebreak, LCB-only
+        CHECK(verify_busy_schur_vs_oracle(busy1, pool, 1, true, true, gp.y_min_warped(), 1.1, 0));
+        CHECK(verify_busy_schur_vs_oracle(busy3, pool, 1, true, true, gp.y_min_warped(), 1.1, 0));
+        CHECK(verify_busy_schur_vs_oracle(busy5, pool, 1, true, true, gp.y_min_warped(), 1.1, 0));
+        CHECK(verify_busy_schur_vs_oracle(busy5, pool, 3, true, true, gp.y_min_warped(), 1.1, 0));
+        CHECK(verify_busy_schur_vs_oracle(busy3, pool, 3, false, false, gp.y_min_warped(), 1.4, 0));
+
+        // Negative mutation verification: broken Schur formulas during busy conditioning MUST be caught!
+        CHECK(!verify_busy_schur_vs_oracle(busy3, pool, 3, true, true, gp.y_min_warped(), 1.1, 1));
+        CHECK(!verify_busy_schur_vs_oracle(busy3, pool, 3, true, true, gp.y_min_warped(), 1.1, 2));
+        CHECK(!verify_busy_schur_vs_oracle(busy3, pool, 3, true, true, gp.y_min_warped(), 1.1, 3));
+
+        // Busy-phase anomaly atomic rollback test + premature Pass-1 mutation detection (mutate_mode=4)
+        {
+            const std::size_t B = 3, k_req = 3, q_stride = B + k_req;
+            std::vector<double> init_mu(C), init_var(C), init_v(C * gp_cap), b_mu(B), b_var(B), b_v(B * gp_cap);
+            for (std::size_t c0 = 0; c0 < C; c0 += ga::surrogate::RankGpModel::block_width) {
+                const std::size_t cnt = std::min(ga::surrogate::RankGpModel::block_width, C - c0);
+                gp.predict_block_with_v({pool.data() + c0 * d, cnt * d}, cnt,
+                                        {init_mu.data() + c0, cnt}, {init_var.data() + c0, cnt},
+                                        {init_v.data() + c0 * gp_cap, cnt * gp_cap}, gp_cap, bs);
+            }
+            gp.predict_block_with_v({busy3.data(), B * d}, B, {b_mu.data(), B}, {b_var.data(), B}, {b_v.data(), B * gp_cap}, gp_cap, bs);
+
+            // Corrupt candidate C-1's whitened vector so Pass 1 hits raw_var < -1e-9 AFTER processing c = 0..C-2
+            std::vector<double> bad_v = init_v;
+            for (std::size_t j = 0; j < M; ++j) bad_v[(C - 1) * gp_cap + j] = 1e6;
+
+            std::vector<double> p_mu = init_mu, p_var = init_var, p_wb(C * q_stride, 0.0), p_LB(q_stride * q_stride, 0.0);
+            std::vector<double> p_acq(C, 0.0), p_pen(C, 1.0), p_out(k_req * d, 0.0);
+            std::vector<std::uint8_t> p_pick(C, 0);
+            std::vector<std::size_t> p_idx(k_req, C);
+            ga::surrogate::detail::BatchSelectBuffers pbuf{
+                pool.data(), p_mu.data(), p_var.data(), bad_v.data(), p_wb.data(),
+                p_LB.data(), p_acq.data(), p_pen.data(), p_pick.data(),
+                busy3.data(), b_var.data(), b_v.data(), B
+            };
+            ga::surrogate::detail::BatchSelectTrace ptr;
+            ptr.picked_idx = p_idx.data();
+            const auto pres = ga::surrogate::detail::select_batch_from_pool<true>(
+                gp, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, gp.y_min_warped(), 1.2,
+                d, q_stride, C, k_req, 0.0, 0.0, pbuf, p_out.data(), nullptr, &ptr);
+            CHECK(!pres.aborted && pres.selected == k_req && pres.schur_numerical_fallbacks == 1);
+            CHECK(pres.busy_schur_updates_started == 1 && pres.busy_schur_updates_completed == 0);
+            for (std::size_t s = 0; s < k_req; ++s) CHECK(p_idx[s] != 5); // busy dup excluded even on fallback
+
+            // Premature Pass-1 cand_var mutation (mutate_mode = 4) MUST visibly corrupt pre-fallback cand_acq!
+            std::vector<double> m_mu = init_mu, m_var = init_var, m_wb(C * q_stride, 0.0), m_LB(q_stride * q_stride, 0.0);
+            std::vector<double> m_acq(C, 0.0), m_pen(C, 1.0), m_out(k_req * d, 0.0);
+            std::vector<std::uint8_t> m_pick(C, 0);
+            ga::surrogate::detail::BatchSelectBuffers mbuf{
+                pool.data(), m_mu.data(), m_var.data(), bad_v.data(), m_wb.data(),
+                m_LB.data(), m_acq.data(), m_pen.data(), m_pick.data(),
+                busy3.data(), b_var.data(), b_v.data(), B
+            };
+            ga::surrogate::detail::BatchSelectTrace mtr;
+            mtr.mutate_mode = 4;
+            const auto mres = ga::surrogate::detail::select_batch_from_pool<true>(
+                gp, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, gp.y_min_warped(), 1.2,
+                d, q_stride, C, k_req, 0.0, 0.0, mbuf, m_out.data(), nullptr, &mtr);
+            CHECK(!mres.aborted && mres.schur_numerical_fallbacks == 1);
+            double drift = 0.0;
+            for (std::size_t c = 0; c + 1 < C; ++c) if (c != 5) drift = std::max(drift, std::abs(m_acq[c] - p_acq[c]));
+            CHECK(drift > 1e-6);
+
+            // Clean busy conditioning followed by injected slot-0 anomaly -> hybrid fallback retains busy Schur!
+            std::vector<double> h_mu = init_mu, h_var = init_var, h_wb(C * q_stride, 0.0), h_LB(q_stride * q_stride, 0.0);
+            std::vector<double> h_acq(C, 0.0), h_pen(C, 1.0), h_out(k_req * d, 0.0);
+            std::vector<std::uint8_t> h_pick(C, 0);
+            ga::surrogate::detail::BatchSelectBuffers hbuf{
+                pool.data(), h_mu.data(), h_var.data(), init_v.data(), h_wb.data(),
+                h_LB.data(), h_acq.data(), h_pen.data(), h_pick.data(),
+                busy3.data(), b_var.data(), b_v.data(), B
+            };
+            ga::surrogate::detail::BatchSelectTrace htr;
+            htr.inject_schur_anomaly_slot = 0;
+            const auto hres = ga::surrogate::detail::select_batch_from_pool<true>(
+                gp, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, gp.y_min_warped(), 1.2,
+                d, q_stride, C, k_req, 0.0, 0.0, hbuf, h_out.data(), nullptr, &htr);
+            CHECK(!hres.aborted && hres.selected == k_req && hres.schur_numerical_fallbacks == 1);
+            CHECK(hres.busy_schur_updates_completed == 1 && hres.schur_updates_started == 1 && hres.schur_updates_completed == 0);
+
+            // Independent oracle verification for prior_kernel and none busy-point conditioning
+            for (auto dm : {ga::surrogate::BatchDiversityMode::prior_kernel, ga::surrogate::BatchDiversityMode::none}) {
+                std::vector<double> d_acq(C, 0.0), d_pen(C, 1.0), d_out(k_req * d, 0.0);
+                std::vector<std::uint8_t> d_pick(C, 0);
+                std::vector<std::size_t> d_idx(k_req, C);
+                double min_raw = std::numeric_limits<double>::infinity();
+                for (std::size_t c = 0; c < C; ++c) {
+                    const double sd = std::sqrt(std::max(0.0, init_var[c]));
+                    d_acq[c] = ga::surrogate::RankGpModel::ei_from_moments(init_mu[c], sd, gp.y_min_warped());
+                    min_raw = std::min(min_raw, d_acq[c]);
+                }
+                const double shift = (min_raw <= 0.0) ? (-min_raw + 1e-9) : 0.0;
+                std::vector<double> or_acq(C), or_pen(C, 1.0);
+                std::vector<std::uint8_t> or_pick(C, 0);
+                for (std::size_t c = 0; c < C; ++c) {
+                    or_acq[c] = std::max(1e-12, d_acq[c] + shift);
+                    for (std::size_t r = 0; r < B; ++r) {
+                        if (ga::surrogate::detail::batch_coords_equal(pool.data() + c * d, busy3.data() + r * d, d)) {
+                            or_pick[c] = 1;
+                            break;
+                        }
+                        if (dm == ga::surrogate::BatchDiversityMode::prior_kernel) {
+                            const double kv = gp.kernel_corr({pool.data() + c * d, d}, {busy3.data() + r * d, d});
+                            or_pen[c] *= std::sqrt(std::max(0.0, 1.0 - kv * kv));
+                        }
+                    }
+                }
+                ga::surrogate::detail::BatchSelectBuffers dbuf{
+                    pool.data(), nullptr, nullptr, nullptr, nullptr,
+                    nullptr, d_acq.data(), d_pen.data(), d_pick.data(),
+                    busy3.data(), nullptr, nullptr, B
+                };
+                ga::surrogate::detail::BatchSelectTrace dtr;
+                dtr.picked_idx = d_idx.data();
+                const auto dres = ga::surrogate::detail::select_batch_from_pool<true>(
+                    gp, dm, true, false, gp.y_min_warped(), 1.2,
+                    d, q_stride, C, k_req, min_raw, 0.0, dbuf, d_out.data(), nullptr, &dtr);
+                CHECK(!dres.aborted && dres.selected == k_req);
+                for (std::size_t s = 0; s < k_req; ++s) {
+                    std::size_t bc = C;
+                    double bv = -std::numeric_limits<double>::infinity();
+                    for (std::size_t c = 0; c < C; ++c) {
+                        if (or_pick[c]) continue;
+                        const double v = or_acq[c] * or_pen[c];
+                        if (v > bv) { bv = v; bc = c; }
+                    }
+                    CHECK(bc == d_idx[s]);
+                    or_pick[bc] = 1;
+                    for (std::size_t c = 0; c < C; ++c) {
+                        if (or_pick[c]) continue;
+                        if (ga::surrogate::detail::batch_coords_equal(pool.data() + c * d, pool.data() + bc * d, d)) {
+                            or_pick[c] = 1; continue;
+                        }
+                        if (dm == ga::surrogate::BatchDiversityMode::prior_kernel) {
+                            const double kv = gp.kernel_corr({pool.data() + c * d, d}, {pool.data() + bc * d, d});
+                            or_pen[c] *= std::sqrt(std::max(0.0, 1.0 - kv * kv));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 2. Monotonic ProposalToken lifecycle, identical-coordinate late-reply
+    //    isolation, cross-instance & forgery rejection, and >1024 ring wraparound.
+    // =========================================================================
+    {
+        UnitBox box{3};
+        ga::surrogate::BatchBayesOptConfig cfg;
+        cfg.batch_size = 4;
+        cfg.max_in_flight = 4;
+        cfg.init_samples = 6;
+        cfg.candidates_per_step = 24;
+        ga::surrogate::BatchBayesOpt<const UnitBox> opt1(box, 8302, cfg);
+        ga::surrogate::BatchBayesOpt<const UnitBox> opt2(box, 8302, cfg);
+        CHECK(opt1.instance_id() != 0 && opt2.instance_id() != 0 && opt1.instance_id() != opt2.instance_id());
+
+        double x1[3] = {}, x2[3] = {};
+        const auto t1 = opt1.ask_async({x1, 3});
+        const auto t2 = opt2.ask_async({x2, 3});
+        CHECK(t1.valid() && t2.valid() && t1 != t2);
+        CHECK(opt1.is_token_active(t1) && !opt2.is_token_active(t1));
+        CHECK(opt2.token_state(t1) == ga::surrogate::AsyncTokenState::invalid);
+
+        // Cross-instance token rejection (strong exception safety: zero mutation!)
+        bool threw = false;
+        try { opt2.tell(t1, 0.5); } catch (std::invalid_argument const&) { threw = true; }
+        CHECK(threw && opt2.evaluations == 0 && opt2.async_in_flight() == 1);
+        threw = false;
+        try { (void)opt2.try_tell(t1, 0.5); } catch (std::invalid_argument const&) { threw = true; }
+        CHECK(threw && opt2.async_stale_ignored == 0);
+        threw = false;
+        try { (void)opt2.cancel(t1); } catch (std::invalid_argument const&) { threw = true; }
+        CHECK(threw && opt2.async_cancellations == 0 && opt2.async_in_flight() == 1);
+
+        // Identical-coordinate late-reply isolation: cancel t1 (LHS idx 0) and re-issue -> exact same coords, new token!
+        CHECK(opt1.cancel(t1));
+        CHECK(!opt1.cancel(t1)); // idempotent second cancel
+        CHECK(opt1.token_state(t1) == ga::surrogate::AsyncTokenState::cancelled);
+        double x1_re[3] = {};
+        const auto t1_re = opt1.ask_async({x1_re, 3});
+        CHECK(t1_re.valid() && t1_re != t1 && t1_re.slot == t1.slot && t1_re.generation > t1.generation && t1_re.batch_id > t1.batch_id);
+        CHECK(ga::surrogate::detail::batch_coords_equal(x1, x1_re, 3)); // bit-identical coordinates!
+
+        // Late reply for t1 MUST be rejected without disturbing t1_re!
+        threw = false;
+        try { opt1.tell(t1, 999.0); } catch (std::invalid_argument const&) { threw = true; }
+        CHECK(threw && opt1.evaluations == 0 && opt1.is_token_active(t1_re) && opt1.async_stale_ignored == 0);
+        CHECK(opt1.try_tell(t1, 999.0) == ga::surrogate::AsyncTellStatus::cancelled);
+        CHECK(opt1.evaluations == 0 && opt1.async_stale_ignored == 1 && opt1.is_token_active(t1_re));
+
+        // Forged fields (mutated slot or batch_id on active & retired tokens) and non-finite scores
+        auto forged_slot = t1_re; forged_slot.slot = (t1_re.slot + 1) % 4;
+        auto forged_bid = t1_re; forged_bid.batch_id = t1_re.batch_id - 1;
+        auto future_gen = t1_re; future_gen.generation = t1_re.generation + 1;
+        CHECK(opt1.token_state(forged_slot) == ga::surrogate::AsyncTokenState::invalid);
+        CHECK(opt1.token_state(forged_bid) == ga::surrogate::AsyncTokenState::invalid);
+        CHECK(opt1.token_state(future_gen) == ga::surrogate::AsyncTokenState::invalid);
+        CHECK(opt1.token_state(ga::surrogate::ProposalToken{}) == ga::surrogate::AsyncTokenState::invalid);
+        threw = false;
+        try { (void)opt1.try_tell(forged_slot, 1.0); } catch (std::invalid_argument const&) { threw = true; }
+        CHECK(threw);
+        threw = false;
+        try { opt1.tell(t1_re, std::numeric_limits<double>::quiet_NaN()); } catch (std::domain_error const&) { threw = true; }
+        CHECK(threw && opt1.is_token_active(t1_re) && opt1.evaluations == 0);
+
+        // Complete t1_re, then test double-tell rejection & forged retired token detection
+        opt1.tell(t1_re, box.evaluate({x1_re, 3}));
+        CHECK(opt1.evaluations == 1 && opt1.async_completions == 1 && opt1.async_in_flight() == 0);
+        CHECK(opt1.token_state(t1_re) == ga::surrogate::AsyncTokenState::completed);
+        CHECK(opt1.try_tell(t1_re, 0.0) == ga::surrogate::AsyncTellStatus::already_completed);
+        CHECK(opt1.evaluations == 1 && opt1.async_stale_ignored == 2);
+        threw = false;
+        try { opt1.tell(t1_re, 0.0); } catch (std::invalid_argument const&) { threw = true; }
+        CHECK(threw && opt1.evaluations == 1);
+        auto forged_retired = t1_re; forged_retired.slot = (t1_re.slot + 2) % 4;
+        CHECK(opt1.token_state(forged_retired) == ga::surrogate::AsyncTokenState::invalid);
+
+        // Ring-buffer FIFO wraparound (> 1024 retirements) with an ultra-slow surviving worker (Codex #3 & #11):
+        // Keep gen=1 active while completing gen=2..1025 (colliding modulo 1024!). Completing gen=1 MUST NOT
+        // evict recent gen=1025, and forged/impossible fields on both colliding & evicted tokens MUST be rejected!
+        ga::surrogate::BatchBayesOptConfig wcfg;
+        wcfg.batch_size = 4; wcfg.max_in_flight = 4; wcfg.init_samples = 4;
+        wcfg.candidates_per_step = 12; wcfg.max_archive = 16; wcfg.refit_interval = 1000000; wcfg.refit_on_improvement = false;
+        ga::surrogate::BatchBayesOpt<const UnitBox> wrap(box, 8303, wcfg);
+        double xs[3] = {}, xf[3] = {};
+        const auto t_slow = wrap.ask_async({xs, 3});  // gen=1
+        const auto t_early = wrap.ask_async({xf, 3}); // gen=2
+        wrap.tell(t_early, box.evaluate({xf, 3}));
+        ga::surrogate::ProposalToken t_gen1025{};
+        for (int i = 0; i < 1023; ++i) {
+            const auto tk = wrap.ask_async({xf, 3});
+            CHECK(tk.valid() && tk.slot != t_slow.slot);
+            wrap.tell(tk, box.evaluate({xf, 3}));
+            if (tk.generation == 1025) t_gen1025 = tk;
+        }
+        CHECK(t_gen1025.valid() && t_gen1025.generation == 1025);
+        // Right now: 1024 retirements (gen 2..1025). t_slow (gen=1) is STILL active!
+        CHECK(wrap.is_token_active(t_slow));
+        auto forged_slow = t_slow; forged_slow.slot = (t_slow.slot + 1) % 4;
+        CHECK(wrap.token_state(forged_slow) == ga::surrogate::AsyncTokenState::invalid);
+        // Complete t_slow (1025th retirement): evicts oldest-retired t_early (gen=2), preserves recent t_gen1025 (gen=1025)!
+        wrap.tell(t_slow, box.evaluate({xs, 3}));
+        CHECK(wrap.async_in_flight() == 0 && wrap.evaluations == 1025);
+        CHECK(wrap.token_state(t_slow) == ga::surrogate::AsyncTokenState::completed);
+        CHECK(wrap.token_state(t_gen1025) == ga::surrogate::AsyncTokenState::completed);
+        auto forged_1025 = t_gen1025; forged_1025.slot = (t_gen1025.slot + 1) % 4;
+        CHECK(wrap.token_state(forged_1025) == ga::surrogate::AsyncTokenState::invalid);
+        // t_early (gen=2, evicted oldest retirement) is retired and safely ignored by try_tell / rejected by tell
+        CHECK(wrap.token_state(t_early) == ga::surrogate::AsyncTokenState::retired);
+        CHECK(wrap.try_tell(t_early, 0.0) == ga::surrogate::AsyncTellStatus::retired);
+        threw = false;
+        try { wrap.tell(t_early, 0.0); } catch (std::invalid_argument const&) { threw = true; }
+        CHECK(threw);
+        // Structurally impossible forged identity on an evicted generation (batch_id > generation, Codex #11)
+        ga::surrogate::ProposalToken impossible_tok{1025, 0, 2, wrap.instance_id()};
+        CHECK(wrap.token_state(impossible_tok) == ga::surrogate::AsyncTokenState::invalid);
+        threw = false;
+        try { (void)wrap.try_tell(impossible_tok, 0.0); } catch (std::invalid_argument const&) { threw = true; }
+        CHECK(threw);
+
+        // Degenerate 2-point box pool exhaustion (Codex #2): must NEVER silently reissue an active busy coordinate!
+        struct TwoPointBox1 {
+            double lo = 1.0, hi = std::nextafter(1.0, 2.0);
+            std::size_t size() const noexcept { return 1; }
+            double lower(std::size_t) const noexcept { return lo; }
+            double upper(std::size_t) const noexcept { return hi; }
+            double evaluate(ga::View<const double> x) const noexcept { return x[0] - lo; }
+        } tp1;
+        ga::surrogate::BatchBayesOptConfig dcfg;
+        dcfg.batch_size = 3; dcfg.max_in_flight = 3; dcfg.init_samples = 2; dcfg.candidates_per_step = 16;
+        ga::surrogate::BatchBayesOpt<const TwoPointBox1> dopt(tp1, 8312, dcfg);
+        double dx1 = 0.0, dx2 = 0.0, dx3 = 0.0;
+        const auto dt1 = dopt.ask_async({&dx1, 1});
+        const auto dt2 = dopt.ask_async({&dx2, 1});
+        CHECK(dt1.valid() && dt2.valid() && dx1 != dx2 && dopt.async_in_flight() == 2);
+        // Both representable points in [lo, hi] are now in-flight -> 3rd ask_async MUST return invalid token (0), not duplicate!
+        const auto dt3 = dopt.ask_async({&dx3, 1});
+        CHECK(!dt3.valid() && dopt.async_in_flight() == 2);
+        // Completing dt1 frees dx1 so ask_async can now propose dx1 again without duplicating active dt2!
+        dopt.tell(dt1, tp1.evaluate({&dx1, 1}));
+        const auto dt4 = dopt.ask_async({&dx3, 1});
+        CHECK(dt4.valid() && dx3 != dx2);
+        CHECK(dopt.cancel_all_async() == 2);
+    }
+
+    // =========================================================================
+    // 3. Out-of-order LHS cancellation, sync/async mode handoff & strict 3-way
+    //    mode isolation, plus max_in_flight != batch_size (including q=1, max_in_flight=4).
+    // =========================================================================
+    {
+        struct NarrowBox2 {
+            double lo = 1.0, hi = std::nextafter(std::nextafter(1.0, 2.0), 2.0); // 3 representable doubles per coord
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return lo; }
+            double upper(std::size_t) const noexcept { return hi; }
+            double evaluate(ga::View<const double> x) const noexcept { return (x[0] - lo) + (x[1] - lo); }
+        } nb;
+        ga::surrogate::BatchBayesOptConfig lcfg;
+        lcfg.batch_size = 4; lcfg.max_in_flight = 4; lcfg.init_samples = 12; lcfg.candidates_per_step = 16;
+        ga::surrogate::BatchBayesOpt<const NarrowBox2> lopt(nb, 8304, lcfg);
+        std::vector<double> lx(4 * 2, 0.0);
+        std::vector<ga::surrogate::ProposalToken> lt(4);
+        const std::size_t got = lopt.ask_async_batch({lx.data(), lx.size()}, {lt.data(), lt.size()}, 4);
+        CHECK(got >= 3);
+        // Cancel out-of-order: cancel slot 2, then slot 0; complete remaining active slots
+        double saved0[2] = {lx[0], lx[1]};
+        double saved2[2] = {lx[4], lx[5]};
+        CHECK(lopt.cancel(lt[2]));
+        CHECK(lopt.cancel(lt[0]));
+        for (std::size_t i = 0; i < got; ++i) {
+            if (i != 0 && i != 2) lopt.tell(lt[i], nb.evaluate({lx.data() + i * 2, 2}));
+        }
+        CHECK(lopt.async_in_flight() == 0); // now idle with retry queue = [raw_idx(0), raw_idx(2)]!
+
+        // Switch to legacy sync ask(): must deterministically re-emit saved0 then saved2 first!
+        std::vector<double> sx(3 * 2, 0.0);
+        const std::size_t sgot = lopt.ask({sx.data(), sx.size()}, 3);
+        CHECK(sgot >= 2);
+        CHECK(ga::surrogate::detail::batch_coords_equal(sx.data(), saved0, 2));
+        CHECK(ga::surrogate::detail::batch_coords_equal(sx.data() + 2, saved2, 2));
+        // Accept slot 0 only, then cancel_ask() -> saved2 must return to retry queue & cursor restored!
+        lopt.tell({sx.data(), 2}, nb.evaluate({sx.data(), 2}));
+        lopt.cancel_ask();
+        double next_x[2] = {};
+        const auto nt = lopt.ask_async({next_x, 2});
+        CHECK(nt.valid() && ga::surrogate::detail::batch_coords_equal(next_x, saved2, 2));
+        lopt.cancel_all_async();
+        CHECK(lopt.async_in_flight() == 0);
+
+        // Strict 3-way mode isolation checks + zero-alloc async run with max_in_flight != batch_size
+        UnitBox box{4};
+        ga::surrogate::BatchBayesOptConfig mcfg;
+        mcfg.batch_size = 1;
+        mcfg.max_in_flight = 4; // max_in_flight > batch_size with q == 1 and posterior_schur!
+        mcfg.init_samples = 6;
+        mcfg.candidates_per_step = 32;
+        mcfg.diversity_mode = ga::surrogate::BatchDiversityMode::posterior_schur;
+        ga::surrogate::BatchBayesOpt<const UnitBox> mopt(box, 8305, mcfg);
+        double bx[4 * 4] = {};
+        ga::surrogate::ProposalToken bt[4] = {};
+        CHECK(mopt.ask_async_batch({bx, 16}, {bt, 4}, 4) == 4);
+        CHECK(mopt.async_available_slots() == 0);
+
+        // Full capacity & mode-conflict throws
+        bool threw = false;
+        try { (void)mopt.ask_async({bx, 4}); } catch (std::logic_error const&) { threw = true; }
+        CHECK(threw);
+        threw = false;
+        try { ga::Budget b(2); mopt.run(b); } catch (std::logic_error const&) { threw = true; }
+        CHECK(threw);
+        threw = false;
+        try { ga::Budget b(2); mopt.run_parallel(b, 2); } catch (std::logic_error const&) { threw = true; }
+        CHECK(threw);
+        threw = false;
+        try { (void)mopt.ask({bx, 4}, 1); } catch (std::logic_error const&) { threw = true; }
+        CHECK(threw);
+        threw = false;
+        try { mopt.tell({bx, 4}, 1.0); } catch (std::logic_error const&) { threw = true; }
+        CHECK(threw);
+
+        // Run 24 async completions out-of-order and verify busy Schur conditioning + zero allocs + TR updates!
+        const auto a0 = ga::alloc::current();
+        for (int step = 0; step < 24; ++step) {
+            const std::size_t idx = std::size_t((step * 3) % 4);
+            auto coords = mopt.active_token_coords(bt[idx]);
+            mopt.tell(bt[idx], box.evaluate(coords));
+            bt[idx] = mopt.ask_async({bx + idx * 4, 4});
+            CHECK(bt[idx].valid());
+        }
+        CHECK(mopt.cancel_all_async() == 4 && mopt.async_in_flight() == 0);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(mopt.async_busy_conditionings >= 15 && mopt.busy_schur_updates_completed >= 15);
+
+        // Sync ask active -> async methods throw std::logic_error
+        CHECK(mopt.ask({bx, 4}, 1) == 1);
+        threw = false;
+        try { (void)mopt.ask_async({bx, 4}); } catch (std::logic_error const&) { threw = true; }
+        CHECK(threw);
+        threw = false;
+        try { (void)mopt.cancel_all_async(); } catch (std::logic_error const&) { threw = true; }
+        CHECK(threw);
+        mopt.cancel_ask();
+        CHECK(!mopt.has_active_external());
+    }
+
+    // =========================================================================
+    // 4. Async TuRBO TR epoch window (LHS & cancels don't shrink TR; q non-LHS
+    //    worsening completions advance batches_completed & shrink TR cleanly).
+    // =========================================================================
+    {
+        UnitBox box{4};
+        ga::surrogate::BatchBayesOptConfig tcfg;
+        tcfg.batch_size = 4; tcfg.max_in_flight = 4; tcfg.init_samples = 4; tcfg.candidates_per_step = 32;
+        ga::surrogate::BatchBayesOpt<const UnitBox> topt(box, 8306, tcfg);
+        double x[4] = {};
+        // Complete all 4 LHS points -> batches_completed stays 0, TR unchanged
+        for (int i = 0; i < 4; ++i) {
+            auto tok = topt.ask_async({x, 4});
+            topt.tell(tok, 0.0); // incumbent = 0.0
+        }
+        CHECK(topt.batches_completed == 0 && topt.trust_radius() == tcfg.init_trust_radius);
+        // Cancel 8 non-LHS proposals -> batches_completed still 0, TR unchanged
+        for (int i = 0; i < 8; ++i) {
+            auto tok = topt.ask_async({x, 4});
+            CHECK(topt.cancel(tok));
+        }
+        CHECK(topt.batches_completed == 0 && topt.trust_radius() == tcfg.init_trust_radius);
+        // Feed non-improving scores: batches_completed increments strictly every q=4 completions, eventually shrinking TR
+        for (int i = 1; i <= 12; ++i) {
+            auto tok = topt.ask_async({x, 4});
+            topt.tell(tok, 10.0);
+            CHECK(topt.batches_completed == std::uint64_t(i / 4));
+        }
+        CHECK(topt.trust_radius() < tcfg.init_trust_radius);
+    }
+
+    // =========================================================================
+    // 5. Timed cooperative cancellation inside async busy-point conditioning +
+    //    slot-isolated anti-starvation fallback accounting.
+    // =========================================================================
+    {
+        UnitBox box{6};
+        ga::surrogate::BatchBayesOptConfig ccfg;
+        ccfg.batch_size = 4; ccfg.max_in_flight = 8; ccfg.init_samples = 64;
+        ccfg.max_archive = 128; ccfg.candidates_per_step = 128;
+        ccfg.diversity_mode = ga::surrogate::BatchDiversityMode::posterior_schur;
+        ccfg.refit_interval = 1000000; ccfg.refit_on_improvement = false;
+        ga::surrogate::BatchBayesOpt<const UnitBox> copt(box, 8307, ccfg);
+        ga::Budget bw(68);
+        copt.run(bw);
+        CHECK(copt.gp_ready() && copt.gp_fitted_size() == 64);
+
+        // Put 4 normal proposals in-flight
+        double bx[4 * 6] = {};
+        ga::surrogate::ProposalToken busy_toks[4] = {};
+        CHECK(copt.ask_async_batch({bx, 24}, {busy_toks, 4}, 4) == 4);
+
+        // Call ask_async TWICE with an already-expired budget (Codex #4): BOTH calls MUST return invalid token,
+        // preserving fallback_next_step_ without advancing token counters or slots!
+        const std::uint64_t issued0 = copt.async_proposals_issued;
+        const auto past = ga::Budget::Clock::now() - std::chrono::milliseconds(5);
+        ga::Budget b_exp(past, 0.001);
+        double fx[6] = {};
+        const auto aborted_tok1 = copt.ask_async({fx, 6}, &b_exp);
+        const auto aborted_tok2 = copt.ask_async({fx, 6}, &b_exp);
+        CHECK(!aborted_tok1.valid() && !aborted_tok2.valid());
+        CHECK(copt.async_proposals_issued == issued0 && copt.async_in_flight() == 4 && copt.abandoned_steps >= 2);
+
+        // Next call (usable/untimed budget) emits the pending slot-tagged anti-starvation fallback proposal
+        const auto fb_tok = copt.ask_async({fx, 6});
+        CHECK(fb_tok.valid() && copt.async_in_flight() == 5);
+        // Completing a NORMAL busy token FIRST must NOT increment fallback_evals!
+        const std::uint64_t fb0 = copt.fallback_evals;
+        copt.tell(busy_toks[0], box.evaluate(copt.active_token_coords(busy_toks[0])));
+        CHECK(copt.fallback_evals == fb0);
+        // Completing the fallback token itself MUST increment fallback_evals by 1!
+        copt.tell(fb_tok, box.evaluate(copt.active_token_coords(fb_tok)));
+        CHECK(copt.fallback_evals == fb0 + 1);
+
+        // Deterministic mid-busy-Schur cancellation proof (Codex #14):
+        // (a) Direct deterministic check on select_batch_from_pool() with past-deadline budget:
+        //     busy_schur_updates_started == 1, busy_schur_updates_completed == 0, schur_conditioning_cancellations == 1!
+        {
+            ga::surrogate::RankGpModel gp_c(6, ga::surrogate::SurrogateConfig{64, ga::surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, 1});
+            gp_c.reset(box);
+            ga::Random r_c(8313);
+            for (int i = 0; i < 24; ++i) {
+                double pt[6]; for (int j = 0; j < 6; ++j) pt[j] = r_c.unit();
+                gp_c.add_sample({pt, 6}, box.evaluate({pt, 6}));
+            }
+            CHECK(gp_c.fit());
+            const std::size_t C = 32, B = 8, q_str = 12, gp_cap = gp_c.capacity();
+            auto bs_c = gp_c.make_block_scratch();
+            std::vector<double> cp(C * 6), cm(C), cv(C), cvw(C * gp_cap), cwb(C * q_str), cLB(q_str * q_str), ca(C), cpen(C, 1.0);
+            std::vector<double> bxp(B * 6), bm(B), bv(B), bvw(B * gp_cap), out6(6, 0.0);
+            std::vector<std::uint8_t> cpk(C, 0);
+            for (auto& v : cp) v = r_c.unit();
+            for (auto& v : bxp) v = r_c.unit();
+            for (std::size_t c0 = 0; c0 < C; c0 += ga::surrogate::RankGpModel::block_width) {
+                const std::size_t cnt = std::min(ga::surrogate::RankGpModel::block_width, C - c0);
+                gp_c.predict_block_with_v({cp.data() + c0 * 6, cnt * 6}, cnt,
+                                          {cm.data() + c0, cnt}, {cv.data() + c0, cnt},
+                                          {cvw.data() + c0 * gp_cap, cnt * gp_cap}, gp_cap, bs_c);
+            }
+            gp_c.predict_block_with_v({bxp.data(), B * 6}, B, {bm.data(), B}, {bv.data(), B}, {bvw.data(), B * gp_cap}, gp_cap, bs_c);
+            ga::surrogate::detail::BatchSelectBuffers sbuf{
+                cp.data(), cm.data(), cv.data(), cvw.data(), cwb.data(), cLB.data(), ca.data(), cpen.data(), cpk.data(),
+                bxp.data(), bv.data(), bvw.data(), B
+            };
+            ga::Budget b_past(ga::Budget::Clock::now() - std::chrono::milliseconds(5), 0.001);
+            const auto sres = ga::surrogate::detail::select_batch_from_pool<false>(
+                gp_c, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, gp_c.y_min_warped(), 1.0,
+                6, q_str, C, 1, 0.0, 0.0, sbuf, out6.data(), &b_past, nullptr);
+            CHECK(sres.aborted && sres.selected == 0);
+            CHECK(sres.busy_schur_updates_started == 1 && sres.busy_schur_updates_completed == 0);
+            CHECK(sres.schur_conditioning_cancellations == 1);
+        }
+        // (b) Live end-to-end ask_async() mid-busy-Schur cancellation at M=64, B=128 (strictly requires busy-Schur abort!)
+        {
+            ga::surrogate::BatchBayesOptConfig bcc;
+            bcc.batch_size = 4; bcc.max_in_flight = 132; bcc.init_samples = 64;
+            bcc.max_archive = 128; bcc.candidates_per_step = 256;
+            bcc.diversity_mode = ga::surrogate::BatchDiversityMode::posterior_schur;
+            bcc.refit_interval = 1000000; bcc.refit_on_improvement = false;
+            ga::surrogate::BatchBayesOpt<const UnitBox> bcopt(box, 8311, bcc);
+            { ga::Budget bw(68); bcopt.run(bw); }
+            CHECK(bcopt.gp_ready() && bcopt.gp_fitted_size() == 64);
+            std::vector<double> b128x(128 * 6, 0.0);
+            std::vector<ga::surrogate::ProposalToken> b128t(128);
+            CHECK(bcopt.ask_async_batch({b128x.data(), b128x.size()}, {b128t.data(), b128t.size()}, 128) == 128);
+            const double ladder[7] = {200e-6, 350e-6, 600e-6, 1.5e-3, 4e-3, 12e-3, 35e-3};
+            const std::uint64_t sc0 = bcopt.schur_conditioning_cancellations;
+            const std::uint64_t bsu0 = bcopt.busy_schur_updates_started;
+            double out6[6] = {};
+            for (int t = 0; t < 28 && bcopt.schur_conditioning_cancellations == sc0; ++t) {
+                const auto now = ga::Budget::Clock::now();
+                ga::Budget bt(now, ladder[t % 7]);
+                const auto tk = bcopt.ask_async({out6, 6}, &bt);
+                if (tk.valid()) {
+                    CHECK(bcopt.cancel(tk));
+                } else if (bcopt.schur_conditioning_cancellations == sc0) {
+                    const auto fbt = bcopt.ask_async({out6, 6});
+                    CHECK(fbt.valid() && bcopt.cancel(fbt));
+                }
+            }
+            CHECK(bcopt.busy_schur_updates_started > bsu0 && bcopt.schur_conditioning_cancellations > sc0);
+            CHECK(bcopt.async_in_flight() == 128);
+            CHECK(bcopt.cancel_all_async() == 128 && bcopt.async_in_flight() == 0);
+        }
+    }
+
+    // =========================================================================
+    // 6. Persistent BatchWorkerPool lifecycle (zero-alloc reuse, resize, shutdown,
+    //    exception & NaN recovery, ephemeral A/B parity) + TSan real multi-threaded
+    //    async worker harness with bimodal latencies & late replies.
+    // =========================================================================
+    {
+        UnitBox box{5};
+        ga::surrogate::BatchBayesOptConfig pcfg;
+        pcfg.batch_size = 4; pcfg.init_samples = 8; pcfg.candidates_per_step = 32;
+        pcfg.persistent_worker_pool = true;
+        ga::surrogate::BatchBayesOpt<const UnitBox> ref(box, 8308, pcfg);
+        ga::surrogate::BatchBayesOpt<const UnitBox> pers(box, 8308, pcfg);
+        auto ecfg = pcfg; ecfg.persistent_worker_pool = false;
+        ga::surrogate::BatchBayesOpt<const UnitBox> ephem(box, 8308, ecfg);
+
+        { ga::Budget b(48); ref.run(b); }
+        CHECK(!ref.has_active_pool() && ref.pool_spawns == 0);
+
+        // Stopped budget before first run_parallel should not spawn threads once evaluations > 0
+        { ga::Budget b1(4); pers.run(b1); CHECK(!pers.has_active_pool()); }
+        { ga::Budget b0(0); pers.run_parallel(b0, 4); CHECK(!pers.has_active_pool() && pers.pool_spawns == 0); }
+
+        // First real parallel slice spawns pool once; subsequent slices reuse with ZERO heap allocations!
+        { ga::Budget bs(4); pers.run_parallel(bs, 4); }
+        CHECK(pers.has_active_pool() && pers.pool_worker_count() == 3 && pers.pool_spawns == 1 && pers.pool_reuses == 0);
+        const auto a_pers = ga::alloc::current();
+        for (int i = 0; i < 6; ++i) {
+            ga::Budget bs(4);
+            pers.run_parallel(bs, 4);
+        }
+        CHECK(ga::alloc::current() == a_pers);
+        CHECK(pers.pool_spawns == 1 && pers.pool_reuses == 6);
+
+        // Resize 4 -> 2 -> 4, then explicit shutdown_pool(), then respawn cleanly
+        { ga::Budget bs(4); pers.run_parallel(bs, 2); }
+        CHECK(pers.pool_worker_count() == 1 && pers.pool_spawns == 2);
+        pers.shutdown_pool();
+        pers.shutdown_pool(); // idempotent
+        CHECK(!pers.has_active_pool() && pers.pool_worker_count() == 0);
+        { ga::Budget bs(12); pers.run_parallel(bs, 4); }
+        CHECK(pers.has_active_pool() && pers.pool_worker_count() == 3 && pers.pool_spawns == 3);
+        CHECK(pers.evaluations == 48 && pers.best_score() == ref.best_score());
+        for (std::size_t j = 0; j < 5; ++j) CHECK(pers.best()[j] == ref.best()[j]);
+
+        // Ephemeral pool parity
+        for (int i = 0; i < 6; ++i) {
+            ga::Budget bs(8);
+            ephem.run_parallel(bs, 4);
+            CHECK(!ephem.has_active_pool());
+        }
+        CHECK(ephem.pool_spawns == 6 && ephem.pool_reuses == 0 && ephem.evaluations == 48);
+        CHECK(ephem.best_score() == ref.best_score());
+
+        // Exception & NaN recovery on persistent pool (pool stays alive & reusable; valid slots preserved!)
+        struct FlakyPersistProb {
+            mutable std::atomic<int> mode{0};
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate(ga::View<const double> x) const {
+                const int m = mode.load(std::memory_order_relaxed);
+                if (m == 1 && x[0] > 0.5) throw std::runtime_error("transient worker failure");
+                if (m == 2 && x[0] <= 0.5) return std::numeric_limits<double>::quiet_NaN();
+                return (x[0] - 0.3) * (x[0] - 0.3) + (x[1] - 0.6) * (x[1] - 0.6) + (x[2] - 0.4) * (x[2] - 0.4);
+            }
+        } fp_ref, fp_flt;
+        ga::surrogate::BatchBayesOptConfig fcfg;
+        fcfg.batch_size = 4; fcfg.init_samples = 8; fcfg.candidates_per_step = 24; fcfg.persistent_worker_pool = true;
+        ga::surrogate::BatchBayesOpt<const FlakyPersistProb> fo_ref(fp_ref, 8309, fcfg);
+        ga::surrogate::BatchBayesOpt<const FlakyPersistProb> fo_flt(fp_flt, 8309, fcfg);
+        { ga::Budget br(24); fo_ref.run(br); }
+        { ga::Budget b1(8); fo_flt.run_parallel(b1, 4); }
+        CHECK(fo_flt.pool_spawns == 1);
+        fp_flt.mode.store(1, std::memory_order_relaxed);
+        bool caught_exc = false;
+        try { ga::Budget b2(8); fo_flt.run_parallel(b2, 4); } catch (std::runtime_error const&) { caught_exc = true; }
+        CHECK(caught_exc && fo_flt.has_active_pool() && fo_flt.pool_spawns == 1);
+        fp_flt.mode.store(2, std::memory_order_relaxed);
+        bool caught_nan = false;
+        try { ga::Budget b3(8); fo_flt.run_parallel(b3, 4); } catch (std::domain_error const&) { caught_nan = true; }
+        CHECK(caught_nan && fo_flt.has_active_pool() && fo_flt.pool_spawns == 1);
+        fp_flt.mode.store(0, std::memory_order_relaxed);
+        { ga::Budget b4(24 - fo_flt.evaluations); fo_flt.run_parallel(b4, 4); }
+        CHECK(fo_flt.pool_spawns == 1 && fo_flt.pool_reuses >= 3);
+        CHECK(fo_flt.evaluations == 24 && fo_flt.best_score() == fo_ref.best_score());
+        for (std::size_t j = 0; j < 3; ++j) CHECK(fo_flt.best()[j] == fo_ref.best()[j]);
+
+        // TSan real multi-threaded asynchronous worker harness with bimodal latencies & late replies after cancellation
+        ga::surrogate::BatchBayesOptConfig ts_cfg;
+        ts_cfg.batch_size = 4; ts_cfg.max_in_flight = 4; ts_cfg.init_samples = 8;
+        ts_cfg.candidates_per_step = 32;
+        ts_cfg.diversity_mode = ga::surrogate::BatchDiversityMode::posterior_schur;
+        ga::surrogate::BatchBayesOpt<const UnitBox> ts_opt(box, 8310, ts_cfg);
+
+        struct WorkItem { ga::surrogate::ProposalToken tok; double x[5]; bool gated_slow; };
+        struct DoneItem { ga::surrogate::ProposalToken tok; double score; };
+        std::mutex q_mtx;
+        std::condition_variable q_work_cv, q_done_cv, q_gate_cv;
+        std::vector<WorkItem> work_q;
+        std::vector<DoneItem> done_q;
+        bool stop_workers = false;
+        bool slow_entered = false;
+        bool release_slow = false;
+
+        std::vector<std::thread> workers;
+        for (int w = 0; w < 4; ++w) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    WorkItem wi{};
+                    {
+                        std::unique_lock<std::mutex> lk(q_mtx);
+                        q_work_cv.wait(lk, [&]() { return stop_workers || !work_q.empty(); });
+                        if (stop_workers && work_q.empty()) return;
+                        wi = work_q.back();
+                        work_q.pop_back();
+                    }
+                    if (wi.gated_slow) {
+                        // Deterministic coordinator-controlled barrier (Codex #13): guarantees mid-execution cancel + late reply!
+                        std::unique_lock<std::mutex> lk(q_mtx);
+                        slow_entered = true;
+                        q_gate_cv.notify_all();
+                        q_gate_cv.wait(lk, [&]() { return release_slow || stop_workers; });
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    }
+                    const double sc = box.evaluate({wi.x, 5});
+                    {
+                        std::lock_guard<std::mutex> lk(q_mtx);
+                        done_q.push_back(DoneItem{wi.tok, sc});
+                    }
+                    q_done_cv.notify_one();
+                }
+            });
+        }
+
+        auto submit_one = [&](bool gated_slow) -> ga::surrogate::ProposalToken {
+            WorkItem wi{};
+            wi.gated_slow = gated_slow;
+            wi.tok = ts_opt.ask_async({wi.x, 5});
+            if (!wi.tok.valid()) return {};
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                work_q.push_back(wi);
+            }
+            q_work_cv.notify_one();
+            return wi.tok;
+        };
+
+        const auto gated_tok = submit_one(true);
+        CHECK(gated_tok.valid());
+        for (int i = 1; i < 4; ++i) CHECK(submit_one(false).valid());
+        // Wait deterministically until a worker is actively inside the gated slow job, then cancel it while running!
+        {
+            std::unique_lock<std::mutex> lk(q_mtx);
+            q_gate_cv.wait(lk, [&]() { return slow_entered; });
+        }
+        bool cancelled_gated = false;
+        const std::size_t target_evals = 28;
+        while (ts_opt.evaluations < target_evals) {
+            if (!cancelled_gated && ts_opt.evaluations >= 6) {
+                CHECK(ts_opt.cancel(gated_tok));
+                cancelled_gated = true;
+                {
+                    std::lock_guard<std::mutex> lk(q_mtx);
+                    release_slow = true;
+                }
+                q_gate_cv.notify_all();
+            }
+            while (ts_opt.async_available_slots() > 0 && ts_opt.evaluations + ts_opt.async_in_flight() < target_evals) {
+                const auto tk = submit_one(false);
+                CHECK(tk.valid());
+            }
+            DoneItem di{};
+            {
+                std::unique_lock<std::mutex> lk(q_mtx);
+                q_done_cv.wait(lk, [&]() { return !done_q.empty(); });
+                di = done_q.back();
+                done_q.pop_back();
+            }
+            const auto st = ts_opt.try_tell(di.tok, di.score);
+            CHECK(st == ga::surrogate::AsyncTellStatus::accepted || st == ga::surrogate::AsyncTellStatus::cancelled);
+        }
+        // Drain any remaining late/in-flight completions cleanly before joining workers
+        ts_opt.cancel_all_async();
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            release_slow = true;
+            stop_workers = true;
+        }
+        q_gate_cv.notify_all();
+        q_work_cv.notify_all();
+        for (auto& t : workers) t.join();
+        // Feed all lingering replies through try_tell to prove late replies never corrupt archive!
+        for (auto const& di : done_q) {
+            const auto st = ts_opt.try_tell(di.tok, di.score);
+            CHECK(st == ga::surrogate::AsyncTellStatus::cancelled || st == ga::surrogate::AsyncTellStatus::already_completed);
+        }
+        CHECK(cancelled_gated && ts_opt.async_cancellations >= 1 && ts_opt.async_stale_ignored >= 1);
+        CHECK(ts_opt.async_in_flight() == 0 && ts_opt.evaluations == target_evals);
+        CHECK(ts_opt.async_completions == target_evals && ts_opt.async_busy_conditionings > 0);
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -10560,6 +11547,7 @@ int main() {
     if (audit_v8_0a() != 0) return 1;
     if (audit_v8_0a_r1() != 0) return 1;
     if (audit_v8_0a_r2() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + V7 + V7-R1 + V7-R2 + V8.0a + V8.0a-R1 + V8.0a-R2).\n";
+    if (audit_v8_0b() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + V7 + V7-R1 + V7-R2 + V8.0a + V8.0a-R1 + V8.0a-R2 + V8.0b).\n";
     return 0;
 }

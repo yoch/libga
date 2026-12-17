@@ -1,12 +1,14 @@
 #pragma once
 #include "ga/surrogate.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -20,6 +22,40 @@ enum class BatchDiversityMode : std::uint8_t {
     posterior_schur = 0, // Exact conditioned posterior Schur-complement variance update (Kriging Believer)
     prior_kernel = 1,    // V7 legacy approximate prior-kernel local penalization sqrt(max(0, 1 - k(x, x_r)^2))
     none = 2             // No inter-slot diversity penalization (ablation; distinct coordinates still enforced)
+};
+
+// Monotonic identity token for asynchronous Ask/Tell proposals (V8.0b).
+// Eliminates ambiguity between consecutive proposals sharing identical coordinates and enables
+// out-of-order completion, targeted cancellation, and strict late-reply / cross-instance isolation.
+struct ProposalToken {
+    std::uint64_t batch_id = 0;   // Monotonically increasing call ID (> 0 for valid issued proposals)
+    std::uint32_t slot = 0;       // Active slot index in [0, max_in_flight)
+    std::uint64_t generation = 0; // Globally monotonic sequence ID (> 0; unique for optimizer lifetime)
+    std::uint64_t owner_id = 0;   // Unique optimizer instance ID (rejects tokens from other instances)
+
+    constexpr bool valid() const noexcept {
+        return owner_id != 0 && batch_id != 0 && generation != 0;
+    }
+    constexpr bool operator==(ProposalToken const& o) const noexcept {
+        return owner_id == o.owner_id && batch_id == o.batch_id &&
+               slot == o.slot && generation == o.generation;
+    }
+    constexpr bool operator!=(ProposalToken const& o) const noexcept { return !(*this == o); }
+};
+
+enum class AsyncTokenState : std::uint8_t {
+    invalid = 0,   // Null, foreign owner_id, out-of-range slot, forged fields, or never issued
+    active = 1,    // Currently in-flight in the async slot table
+    completed = 2, // Retired via tell(token, score) / try_tell(token, score) (in recent history ring)
+    cancelled = 3, // Retired via cancel(token) / cancel_all_async() (in recent history ring)
+    retired = 4    // Valid past token evicted from the bounded retirement history ring (stale)
+};
+
+enum class AsyncTellStatus : std::uint8_t {
+    accepted = 0,          // Active token matched and observation committed
+    already_completed = 1, // Late/duplicate reply for an already-completed token
+    cancelled = 2,         // Late reply for a previously cancelled token
+    retired = 3            // Late reply for an older retired token evicted from the history ring
 };
 
 struct BatchBayesOptConfig {
@@ -36,9 +72,16 @@ struct BatchBayesOptConfig {
     bool exclude_history_duplicates = false;// Best-effort active-archive duplicate avoidance (subject to max_archive eviction; not applied in LHS; falls back if pool exhausted)
     BatchDiversityMode diversity_mode = BatchDiversityMode::prior_kernel; // Default preserved from V7 (A01); select posterior_schur explicitly for exact Kriging-Believer Schur conditioning
     std::size_t ard_refit_interval = 16;    // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
+    std::size_t max_in_flight = 0;          // 0 => defaults to batch_size (maximum concurrent async proposals, 1..256)
+    bool persistent_worker_pool = true;     // Retain BatchWorkerPool across run_parallel() calls (lazy init; shutdown_pool() releases early)
 };
 
 namespace detail {
+
+inline std::uint64_t next_batch_optimizer_id() noexcept {
+    static std::atomic<std::uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
 
 inline bool batch_coords_equal(const double* a, const double* b, std::size_t n) noexcept {
     for (std::size_t d = 0; d < n; ++d) {
@@ -52,11 +95,16 @@ struct BatchSelectBuffers {
     double* cand_mu = nullptr;           // [n_cand] (posterior_schur means, or shifted -LCB tie-break buffer for prior_kernel/none)
     double* cand_var = nullptr;          // [n_cand] (posterior_schur conditioned variances, updated in place)
     const double* cand_v = nullptr;      // [n_cand * gp_cap] (whitened vectors L_D^{-1} k(x_c, X_D))
-    double* cand_wb = nullptr;           // [n_cand * q] (batch Cholesky projection weights)
-    double* batch_L = nullptr;           // [q * q] (incremental lower-triangular batch Cholesky factor L_B)
+    double* cand_wb = nullptr;           // [n_cand * q] (batch Cholesky projection weights, stride q >= n_busy + k_req)
+    double* batch_L = nullptr;           // [q * q] (incremental lower-triangular Cholesky factor L_{U U S}, stride q)
     double* cand_acq = nullptr;          // [n_cand] (raw/shifted acquisition for prior_kernel / none / Schur fallback)
     double* cand_pen = nullptr;          // [n_cand] (local penalization multipliers, initialized to 1.0)
     std::uint8_t* cand_picked = nullptr; // [n_cand] (1 = excluded/already picked)
+    // Optional V8.0b busy in-flight conditioning inputs (n_busy == 0 reproduces V8.0a bit-identically):
+    const double* busy_x = nullptr;      // [n_busy * n] coordinates of currently in-flight proposals U
+    const double* busy_var = nullptr;    // [n_busy] GP latent variance at each busy point (posterior_schur)
+    const double* busy_v = nullptr;      // [n_busy * gp_cap] whitened vectors L_D^{-1} k(u_r, X_D) (posterior_schur)
+    std::size_t n_busy = 0;              // Number of busy points to condition on before picking slots 0..k_req-1
 };
 
 struct BatchSelectResult {
@@ -68,6 +116,8 @@ struct BatchSelectResult {
     std::uint64_t schur_updates_started = 0;
     std::uint64_t schur_updates_completed = 0;
     std::uint64_t schur_conditioning_cancellations = 0;
+    std::uint64_t busy_schur_updates_started = 0;
+    std::uint64_t busy_schur_updates_completed = 0;
 };
 
 struct BatchSelectTrace {
@@ -79,6 +129,8 @@ struct BatchSelectTrace {
     double* post_slot_var_snap = nullptr;     // [k_req * n_cand]
     int inject_schur_anomaly_slot = -1;       // >= 0 triggers deterministic C04 Schur fallback at slot
     int mutate_mode = 0;                      // 1..3 Schur formula bugs (A02); 4 premature Pass-1 cand_var mutation (R2-C02)
+    double* post_busy_var_snap = nullptr;     // [n_cand] snapshot of cand_var after busy-point Schur conditioning (V8.0b)
+    int inject_busy_anomaly_slot = -1;        // >= 0 triggers deterministic Schur fallback during busy point r (V8.0b)
 };
 
 // Shared production batch selection & conditioning kernel used directly by both BatchBayesOpt::ask_internal()
@@ -156,6 +208,216 @@ inline BatchSelectResult select_batch_from_pool(
     const double nug = std::max(1e-9, gp.active_nugget());
     const std::size_t schur_mask = (m_fit >= 256 || n >= 16) ? 7 : 31;
     const std::size_t defl_mask = (n >= 16) ? 15 : 63;
+    std::size_t schur_col_offset = 0;
+
+    // V8.0b Busy-Point Hallucination: condition candidate pool on all currently in-flight proposals U
+    // before selecting new slots 0..k_req-1. For posterior_schur, factors L_U of (Sigma_D(U,U) + nug*I)
+    // in the leading n_busy x n_busy block of batch_L and atomically updates cand_var to v_{D U U}(x_c)
+    // (preserving exact equivalence to a joint (M + n_busy + k_req) Cholesky Kriging-Believer posterior).
+    if (buf.n_busy > 0 && buf.busy_x != nullptr) {
+        const std::size_t n_busy = buf.n_busy;
+        if (schur_active) {
+            ++res.busy_schur_updates_started;
+            bool busy_anomaly = (buf.busy_var == nullptr || buf.busy_v == nullptr ||
+                                 buf.cand_v == nullptr || buf.cand_wb == nullptr || buf.batch_L == nullptr ||
+                                 n_busy + k_req > q);
+            if (!busy_anomaly) {
+                // Step 1: Cholesky factorization L_U of Sigma_D(U, U) + nug * I into batch_L[0..n_busy-1]
+                for (std::size_t r = 0; r < n_busy; ++r) {
+                    if (timed && (r & 3) == 3 && budget->deadline_expired()) {
+                        ++res.schur_conditioning_cancellations;
+                        res.aborted = true;
+                        return res;
+                    }
+                    if constexpr (WithTrace) {
+                        if (trace && trace->inject_busy_anomaly_slot == static_cast<int>(r)) {
+                            busy_anomaly = true;
+                            break;
+                        }
+                    }
+                    const double* ur = buf.busy_x + r * n;
+                    const double* vr = buf.busy_v + r * gp_cap;
+                    double* Lr = buf.batch_L + r * q;
+                    double row_sq = 0.0;
+                    for (std::size_t j = 0; j < r; ++j) {
+                        const double* uj = buf.busy_x + j * n;
+                        const double* vj = buf.busy_v + j * gp_cap;
+                        const double* Lj = buf.batch_L + j * q;
+                        const double cov_rj = gp.posterior_cov_from_v({ur, n}, {vr, m_fit}, {uj, n}, {vj, m_fit});
+                        double s_acc = cov_rj;
+                        for (std::size_t t = 0; t < j; ++t) s_acc -= Lr[t] * Lj[t];
+                        const double val = s_acc / Lj[j];
+                        if (!std::isfinite(cov_rj) || !std::isfinite(val)) {
+                            busy_anomaly = true;
+                            break;
+                        }
+                        Lr[j] = val;
+                        row_sq += val * val;
+                    }
+                    if (busy_anomaly) break;
+                    const double diag_sq = (buf.busy_var[r] + nug) - row_sq;
+                    if (!std::isfinite(diag_sq) || !(diag_sq > 1e-13)) {
+                        busy_anomaly = true;
+                        break;
+                    }
+                    Lr[r] = std::sqrt(diag_sq);
+                }
+            }
+            if (!busy_anomaly) {
+                // Step 2 (Pass 1, read-only on cand_var): forward-solve w_U(x_c) = L_U^{-1} Sigma_D(U, x_c)
+                const std::size_t busy_schur_mask = (n_busy >= 32 || m_fit >= 256 || n >= 16) ? 3
+                                                  : ((n_busy >= 8) ? 7 : 31);
+                for (std::size_t c = 0; c < n_cand; ++c) {
+                    if (timed && (c & busy_schur_mask) == busy_schur_mask && budget->deadline_expired()) {
+                        ++res.schur_conditioning_cancellations;
+                        res.aborted = true;
+                        return res;
+                    }
+                    if (buf.cand_picked[c]) continue;
+                    const double* xc = buf.cand_pool + c * n;
+                    bool dup_busy = false;
+                    for (std::size_t r = 0; r < n_busy; ++r) {
+                        if (batch_coords_equal(xc, buf.busy_x + r * n, n)) {
+                            dup_busy = true;
+                            break;
+                        }
+                    }
+                    if (dup_busy) {
+                        buf.cand_picked[c] = 1;
+                        continue;
+                    }
+                    const double* vc = buf.cand_v + c * gp_cap;
+                    double* wb_c = buf.cand_wb + c * q;
+                    double acc_sq = 0.0;
+                    for (std::size_t r = 0; r < n_busy; ++r) {
+                        const double* ur = buf.busy_x + r * n;
+                        const double* vr = buf.busy_v + r * gp_cap;
+                        const double* Lr = buf.batch_L + r * q;
+                        const double cov_d = gp.posterior_cov_from_v({xc, n}, {vc, m_fit}, {ur, n}, {vr, m_fit});
+                        double num = cov_d;
+                        if constexpr (WithTrace) {
+                            if (trace && trace->mutate_mode == 1) {
+                                for (std::size_t t = 0; t < r; ++t) num -= wb_c[(t + 1) % q] * Lr[t];
+                            } else if (!(trace && trace->mutate_mode == 2)) {
+                                for (std::size_t t = 0; t < r; ++t) num -= wb_c[t] * Lr[t];
+                            }
+                        } else {
+                            for (std::size_t t = 0; t < r; ++t) num -= wb_c[t] * Lr[t];
+                        }
+                        const double w_r = num / Lr[r];
+                        if (!std::isfinite(cov_d) || !std::isfinite(w_r)) {
+                            busy_anomaly = true;
+                            break;
+                        }
+                        wb_c[r] = w_r;
+                        acc_sq += w_r * w_r;
+                    }
+                    if (busy_anomaly) break;
+                    const double raw_var = buf.cand_var[c] - acc_sq;
+                    if (!std::isfinite(raw_var) || raw_var < -1e-9) {
+                        busy_anomaly = true;
+                        break;
+                    }
+                    if constexpr (WithTrace) {
+                        if (trace && trace->mutate_mode == 4) buf.cand_var[c] = std::max(0.0, raw_var);
+                    }
+                }
+            }
+            if (!busy_anomaly) {
+                // Step 3 (Pass 2, atomic commit on cand_var only when entire busy Pass 1 succeeded)
+                for (std::size_t c = 0; c < n_cand; ++c) {
+                    if (buf.cand_picked[c]) continue;
+                    if constexpr (WithTrace) {
+                        if (trace && trace->mutate_mode == 3) continue;
+                    }
+                    const double* wb_c = buf.cand_wb + c * q;
+                    double acc_sq = 0.0;
+                    for (std::size_t r = 0; r < n_busy; ++r) acc_sq += wb_c[r] * wb_c[r];
+                    buf.cand_var[c] = std::max(0.0, buf.cand_var[c] - acc_sq);
+                }
+                schur_col_offset = n_busy;
+                ++res.busy_schur_updates_completed;
+                if constexpr (WithTrace) {
+                    if (trace && trace->post_busy_var_snap) {
+                        std::copy(buf.cand_var, buf.cand_var + n_cand, trace->post_busy_var_snap);
+                    }
+                }
+            } else {
+                // Deterministic hybrid fallback on busy-phase numerical anomaly: build base acquisition from
+                // untouched pre-busy (cand_mu, cand_var) and deflate via prior_kernel against all busy points.
+                ++res.schur_numerical_fallbacks;
+                schur_active = false;
+                apply_prior_pen = true;
+                min_raw_acq = std::numeric_limits<double>::infinity();
+                min_raw_nlcb = std::numeric_limits<double>::infinity();
+                for (std::size_t c = 0; c < n_cand; ++c) {
+                    if (timed && (c & defl_mask) == defl_mask && budget->deadline_expired()) {
+                        ++res.schur_conditioning_cancellations;
+                        res.aborted = true;
+                        return res;
+                    }
+                    if (buf.cand_picked[c]) continue;
+                    const double* xc = buf.cand_pool + c * n;
+                    bool dup_busy = false;
+                    double pen = 1.0;
+                    for (std::size_t r = 0; r < n_busy; ++r) {
+                        const double* ur = buf.busy_x + r * n;
+                        if (batch_coords_equal(xc, ur, n)) {
+                            dup_busy = true;
+                            break;
+                        }
+                        const double k_val = gp.kernel_corr({xc, n}, {ur, n});
+                        pen *= std::sqrt(std::max(0.0, 1.0 - k_val * k_val));
+                    }
+                    if (dup_busy) {
+                        buf.cand_picked[c] = 1;
+                        continue;
+                    }
+                    const double mu = buf.cand_mu[c];
+                    const double sd = std::sqrt(std::max(0.0, buf.cand_var[c]));
+                    const double nlcb = -RankGpModel::lcb_from_moments(mu, sd, kappa);
+                    const double acq = use_ei ? RankGpModel::ei_from_moments(mu, sd, y_min_w) : nlcb;
+                    buf.cand_acq[c] = std::isfinite(acq) ? acq : -1e30;
+                    if (buf.cand_acq[c] < min_raw_acq) min_raw_acq = buf.cand_acq[c];
+                    if (use_ei && lexicographic_lcb_tiebreak) {
+                        const double fnl = std::isfinite(nlcb) ? nlcb : -1e30;
+                        buf.cand_var[c] = fnl;
+                        if (fnl < min_raw_nlcb) min_raw_nlcb = fnl;
+                    }
+                    buf.cand_pen[c] = pen;
+                }
+                if (!std::isfinite(min_raw_acq)) min_raw_acq = 0.0;
+                if (!std::isfinite(min_raw_nlcb)) min_raw_nlcb = 0.0;
+                tie_nlcb_buf = buf.cand_var;
+                if (!init_prior_buffers_from_raw()) {
+                    ++res.schur_conditioning_cancellations;
+                    res.aborted = true;
+                    return res;
+                }
+            }
+        } else {
+            // prior_kernel / none busy-point exclusion + local penalization
+            for (std::size_t c = 0; c < n_cand; ++c) {
+                if (timed && (c & defl_mask) == defl_mask && budget->deadline_expired()) {
+                    res.aborted = true;
+                    return res;
+                }
+                if (buf.cand_picked[c]) continue;
+                const double* xc = buf.cand_pool + c * n;
+                for (std::size_t r = 0; r < n_busy; ++r) {
+                    const double* ur = buf.busy_x + r * n;
+                    if (batch_coords_equal(xc, ur, n)) {
+                        buf.cand_picked[c] = 1;
+                        break;
+                    }
+                    if (apply_prior_pen) {
+                        const double k_val = gp.kernel_corr({xc, n}, {ur, n});
+                        buf.cand_pen[c] *= std::sqrt(std::max(0.0, 1.0 - k_val * k_val));
+                    }
+                }
+            }
+        }
+    }
 
     for (std::size_t slot = 0; slot < k_req; ++slot) {
         if (slot > 0 && timed && budget->deadline_expired()) {
@@ -239,15 +501,16 @@ inline BatchSelectResult select_batch_from_pool(
                     if (trace && trace->inject_schur_anomaly_slot == static_cast<int>(s)) slot_anomaly = true;
                 }
                 if (!slot_anomaly) {
+                    const std::size_t col = schur_col_offset + s;
                     const double* v_win = buf.cand_v + best_c * gp_cap;
                     const double* wb_win = buf.cand_wb + best_c * q;
-                    double* Ls = buf.batch_L + s * q;
-                    for (std::size_t r = 0; r < s; ++r) Ls[r] = wb_win[r];
+                    double* Ls = buf.batch_L + col * q;
+                    for (std::size_t r = 0; r < col; ++r) Ls[r] = wb_win[r];
                     const double diag = std::sqrt(diag_sq);
-                    Ls[s] = diag;
+                    Ls[col] = diag;
                     const double inv_diag = 1.0 / diag;
 
-                    // Pass 1 (read-only on cand_var): compute projection weights w_s and verify numerical coherence (C04).
+                    // Pass 1 (read-only on cand_var): compute projection weights w_col and verify numerical coherence (C04).
                     for (std::size_t c = 0; c < n_cand; ++c) {
                         if (timed && (c & schur_mask) == schur_mask && budget->deadline_expired()) {
                             ++res.schur_conditioning_cancellations;
@@ -267,12 +530,12 @@ inline BatchSelectResult select_batch_from_pool(
                         double num = cov_d;
                         if constexpr (WithTrace) {
                             if (trace && trace->mutate_mode == 1) {
-                                for (std::size_t r = 0; r < s; ++r) num -= wb_c[(r + 1) % q] * Ls[r];
+                                for (std::size_t r = 0; r < col; ++r) num -= wb_c[(r + 1) % q] * Ls[r];
                             } else if (!(trace && trace->mutate_mode == 2)) {
-                                for (std::size_t r = 0; r < s; ++r) num -= wb_c[r] * Ls[r];
+                                for (std::size_t r = 0; r < col; ++r) num -= wb_c[r] * Ls[r];
                             }
                         } else {
-                            for (std::size_t r = 0; r < s; ++r) num -= wb_c[r] * Ls[r];
+                            for (std::size_t r = 0; r < col; ++r) num -= wb_c[r] * Ls[r];
                         }
                         const double w_s = num * inv_diag;
                         const double raw_var = buf.cand_var[c] - w_s * w_s;
@@ -280,7 +543,7 @@ inline BatchSelectResult select_batch_from_pool(
                             slot_anomaly = true;
                             break;
                         }
-                        wb_c[s] = w_s;
+                        wb_c[col] = w_s;
                         if constexpr (WithTrace) {
                             // Deliberate negative-test mutation (R2-C02): prematurely mutates cand_var during Pass 1
                             if (trace && trace->mutate_mode == 4) buf.cand_var[c] = std::max(0.0, raw_var);
@@ -293,7 +556,7 @@ inline BatchSelectResult select_batch_from_pool(
                             if constexpr (WithTrace) {
                                 if (trace && trace->mutate_mode == 3) continue;
                             }
-                            const double w_s = buf.cand_wb[c * q + s];
+                            const double w_s = buf.cand_wb[c * q + col];
                             buf.cand_var[c] = std::max(0.0, buf.cand_var[c] - w_s * w_s);
                         }
                         ++res.schur_updates_completed;
@@ -426,76 +689,108 @@ struct BatchTestAccessor;
 
 } // namespace detail
 
-// Parallel q-Batch Trust-Region Bayesian Optimizer (TuRBO-q) with Exact Conditioned Posterior Schur-Complement Batch Acquisition:
-// - Exposes two strictly isolated execution protocols:
+// Parallel q-Batch Trust-Region Bayesian Optimizer (TuRBO-q) with Exact Conditioned Posterior Schur-Complement
+// Batch Acquisition, Monotonic Token Asynchronous Ask/Tell, and Persistent Worker Pool (V8.0b):
+// - Exposes three strictly isolated execution protocols (idle state allows free warm-start tell()/tell_batch()
+//   and switching cleanly between any protocol):
 //     1) Built-in internal execution: run(budget) and run_parallel(budget, num_threads).
-//     2) Strict ordered synchronous External Ask/Tell protocol:
+//        * Persistent BatchWorkerPool (V8.0b, enabled by default via cfg.persistent_worker_pool): lazily allocated
+//          on first multi-threaded run_parallel() call and reused with zero thread spawns and zero heap allocations
+//          across subsequent run_parallel() slices of the same worker count; release early via shutdown_pool().
+//        * run() remains strictly zero-thread and zero-allocation.
+//     2) Legacy strict ordered synchronous External Ask/Tell protocol:
 //        ask() -> tell_batch() (or k ordered tell() calls matching slots 0..k-1 bit-for-bit) -> optional cancel_ask().
-//        * Mixing internal and external modes while a batch is active throws std::logic_error.
-//        * Out-of-order, repeated, foreign, or stale observations during an active external batch throw
-//          std::invalid_argument before any mutation (even if the caller mutated its ask() output buffer).
-//        * Free warm-start observations via tell() or tell_batch() are permitted when idle (pure archive ingestion:
-//          updates GP archive & incumbent without modifying trust-region radius or batches_completed).
-//        * Partial cancel_ask() or partial tell_batch(k < ext_k) preserves the accepted prefix, rolls back the LHS
-//          cursor to the exact raw index of the first unreceived distinct LHS slot (leaving raw duplicates skipped
-//          between already-accepted slots consumed), and closes the partial batch cleanly.
-// - Diversity selection modes (V8.0a):
+//        * Out-of-order, repeated, foreign, or stale observations throw std::invalid_argument before any mutation.
+//     3) Asynchronous Token External Ask/Tell protocol (V8.0b):
+//        ask_async() / ask_async_batch() -> out-of-order tell(token, score) / try_tell(token, score) / cancel(token) / cancel_all_async().
+//        * Every issued proposal receives a monotonic ProposalToken { batch_id, slot, generation, owner_id }
+//          uniquely identifying the proposal even when consecutive proposals share identical coordinates.
+//        * Busy-point hallucination: while B > 0 proposals are in-flight, new GP-backed proposals condition on
+//          ALL in-flight busy points U (exact joint (M+B+k) Kriging-Believer Schur conditioning under posterior_schur,
+//          prior-kernel local penalization under prior_kernel, and coordinate deduplication under none).
+//        * Strict late-reply & cross-instance isolation: tell(token, score) throws std::invalid_argument without
+//          mutation on any non-active/foreign/forged token; try_tell(token, score) safely ignores cancelled,
+//          already-completed, or retired tokens (returning AsyncTellStatus) while still throwing on invalid/forged
+//          tokens, non-finite scores, or mode conflicts.
+//        * Out-of-order LHS cancellations are deterministically re-queued (bounded zero-allocation retry queue)
+//          so no LHS design point is skipped or duplicated, even when switching back to sync modes.
+//        * Async TuRBO trust-region updates trigger once per batch-equivalent window of q non-LHS completions
+//          (cancelled proposals never shrink the trust region).
+//     * Mixing active internal, synchronous external, and asynchronous token modes throws std::logic_error.
+// - Diversity selection modes (V8.0a/V8.0b):
 //     * prior_kernel (default, V7 compatibility; A01): approximate local penalization prod_{r < j} sqrt(max(0, 1 - k(x_c, x_r)^2));
-//       avoids allocating Schur buffers cand_v_, cand_wb_, batch_L_.
+//       avoids allocating Schur buffers cand_v_, cand_wb_, batch_L_, busy_v_.
 //     * posterior_schur (opt-in): exact greedy Kriging-Believer conditioned posterior variance update (NOT joint Monte-Carlo q-EI, D01).
-//       Caches v_D(x_c) = L_D^{-1} k(x_c, X_D) once during slot 0 and incrementally updates v_{D U S}(x_c) = max(0, v_D(x_c) - ||w_B(x_c)||^2)
-//       via a q x q block Cholesky factor L_B of (Sigma_D(S, S) + sigma_n^2 I), directly recomputing exact Kriging-Believer EI
-//       (with lexicographic -LCB tie-breaking on exact EI ties, both zero and strictly positive, R2-C03) or -LCB in O(q * C * (M + d + q))
-//       with zero hot-loop allocations.
-//       Memory cost (C05): preallocates O(C * M + C * q + q^2) doubles (e.g., ~72.5 MiB for C=4096, M=2048, q=256).
-//       On numerical anomaly (raw_var < -1e-9 or non-finite projection), executes a deterministic hybrid fallback (C04/R2-C02):
-//       retains Schur conditioning from already-committed slots < s and switches to prior_kernel penalization for slots >= s,
-//       incrementing schur_numerical_fallbacks.
+//       Caches v_D(x_c) = L_D^{-1} k(x_c, X_D) once during screening and incrementally updates v_{D U U U S}(x_c)
+//       via a schur_q x schur_q block Cholesky factor L_{U U S} of (Sigma_D(U U S, U U S) + sigma_n^2 I).
+//       On numerical anomaly (raw_var < -1e-9 or non-finite projection), executes an atomic two-pass deterministic
+//       hybrid fallback to prior_kernel penalization, incrementing schur_numerical_fallbacks.
 //     * none: ablation without inter-slot penalization (exact pairwise coordinate distinctness still enforced).
 // - Preserves pending internal batches across split Budget(work) calls and across exceptions/nonfinite failures:
 //   * Fixed-work runs produce BIT-FOR-BIT IDENTICAL ordered commit trajectories across any chunking and num_threads >= 1
 //     for deterministic thread-safe objectives under the same compilation (D03).
-//   * Overload preference migration note (D03): when ContinuousProblem exposes BOTH const and non-const evaluate() overloads,
-//     run() dispatches through the shared non-inlined const entry point invoke_eval_const() (matching run_parallel()).
 //   * Timed run_parallel() enforces a cooperative wave-level deadline contract (R2-A04): at most one parallel wave of
 //     min(remaining_slots, effective_threads) slots is reserved per deadline check; no new wave is reserved after
-//     expiration is observed, while already-reserved slots in the active wave (bounded by effective_threads) may start
-//     or finish after the deadline under OS scheduling preemption.
-//   * If a parallel wave encounters an exception or NaN/Inf in any slot, valid results from other slots in that
-//     wave are preserved in memory and NOT re-evaluated upon resume (followed by strict 0..k-1 ordered commit).
-//     Draining already-evaluated valid prefix slots consumes zero new evaluation ticks (even under Budget(0)).
+//     expiration is observed.
 // - Thread-safety contract (D03): run_parallel() requires a thread-safe reentrant const Problem::evaluate()
 //   with no unsynchronized mutable/global state; BatchBayesOpt itself is not concurrently reentrant across calls.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class BatchBayesOpt {
     friend struct detail::BatchTestAccessor;
+    struct AsyncSlot {
+        ProposalToken token{};
+        std::size_t lhs_raw_idx = 0;
+        bool active = false;
+        bool from_lhs = false;
+        bool is_fallback = false;
+    };
+    struct RetiredTokenEntry {
+        ProposalToken token{};
+        AsyncTokenState state = AsyncTokenState::invalid;
+    };
+    static constexpr std::size_t kRetiredRingCap = 1024; // Power-of-two O(1) bounded history ring (zero hot-loop allocs)
+
     ContinuousProblem& problem_;
     BatchBayesOptConfig cfg_;
     Random rng_;
-    std::size_t n_, q_, init_n_, init_asked_ = 0;
+    std::uint64_t instance_id_ = 0;
+    std::size_t n_, q_, max_in_flight_, schur_q_, init_n_, init_asked_ = 0;
     RankGpModel gp_;
     RankGpModel::QueryScratch q_scratch_;
     RankGpModel::BlockScratch block_q_;
     std::vector<double> cand_pool_, cand_acq_, cand_pen_, best_;
     std::vector<double> cand_mu_, cand_var_, cand_v_, cand_wb_, batch_L_, tile_mu_, tile_var_;
+    std::vector<double> busy_x_, busy_mu_, busy_var_, busy_v_;
     std::vector<double> batch_x_, batch_scores_;
     std::vector<std::uint8_t> cand_picked_, batch_valid_, lhs_is_dup_;
-    std::vector<std::size_t> lhs_perm_, wave_slots_;
+    std::vector<std::size_t> lhs_perm_, lhs_retry_, wave_slots_, busy_order_;
     std::vector<double> lhs_grid_;
     double best_score_;
     double tr_radius_ = 0.35;
     std::size_t succ_streak_ = 0, fail_streak_ = 0, fallback_pending_ = 0;
 
-    // Internal run()/run_parallel() pending batch state (never mixed with external Ask/Tell)
+    // Internal run()/run_parallel() pending batch state (never mixed with external sync or async Ask/Tell)
     std::size_t pending_k_ = 0, pending_done_ = 0;
     double pending_prev_best_ = 0.0;
     bool pending_had_best_ = false, pending_from_lhs_ = false;
 
-    // External Ask/Tell active batch state (at most one active external batch at a time; stores exact proposed coordinates)
+    // Legacy synchronous External Ask/Tell active batch state (at most one active external batch at a time)
     std::vector<double> ext_batch_x_;
     std::vector<std::size_t> ext_lhs_slot_start_;
     bool ext_active_ = false, ext_from_lhs_ = false, ext_had_best_ = false;
-    std::size_t ext_k_ = 0, ext_received_ = 0, ext_prev_init_asked_ = 0;
+    std::size_t ext_k_ = 0, ext_received_ = 0, ext_prev_init_asked_ = 0, ext_lhs_from_retry_cnt_ = 0;
     double ext_prev_best_ = 0.0;
+
+    // Asynchronous Token External Ask/Tell state (V8.0b, zero hot-loop allocations)
+    std::vector<AsyncSlot> async_slots_;
+    std::vector<double> async_slot_x_;
+    std::vector<std::size_t> async_tmp_lhs_idx_;
+    std::vector<RetiredTokenEntry> async_retired_;
+    std::size_t async_in_flight_ = 0;
+    std::uint64_t async_next_batch_id_ = 0;
+    std::uint64_t async_next_gen_ = 0;
+    std::uint64_t async_retire_seq_ = 0; // Monotonic FIFO retirement count (prevents slow completions from evicting recent retirements)
+    std::size_t async_tr_window_count_ = 0;
+    bool async_tr_window_improved_ = false;
 
     bool lhs_built_ = false, has_best_ = false, improved_since_fit_ = false, fallback_next_step_ = false;
     int lcb_tiebreak_override_ = -1; // -1 => auto (true for posterior_schur, false for prior_kernel/none); 0/1 => D02/R2-C03 ablation
@@ -598,10 +893,20 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         }
     }
 
-    void finish_batch(bool had_best_before, double prev_best, bool from_lhs) noexcept {
+    void push_lhs_retry(std::size_t raw_idx) noexcept {
+        auto it = std::lower_bound(lhs_retry_.begin(), lhs_retry_.end(), raw_idx);
+        if ((it == lhs_retry_.end() || *it != raw_idx) && lhs_retry_.size() < lhs_retry_.capacity()) {
+            lhs_retry_.insert(it, raw_idx);
+        }
+    }
+
+    void record_retired_token(ProposalToken tok, AsyncTokenState state) noexcept {
+        async_retired_[async_retire_seq_++ & (kRetiredRingCap - 1)] = RetiredTokenEntry{tok, state};
+    }
+
+    void finish_batch_improved(bool improved, bool from_lhs) noexcept {
         ++batches_completed;
         if (from_lhs) return;
-        const bool improved = !had_best_before || better(best_score_, prev_best);
         const std::size_t succ_tol = (q_ == 1) ? 3 : 2;
         const std::size_t base_fail = std::max<std::size_t>(4, n_ / 2 + 1);
         const std::size_t fail_tol = std::max<std::size_t>(2, (base_fail + q_ - 1) / q_);
@@ -623,6 +928,11 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         }
     }
 
+    void finish_batch(bool had_best_before, double prev_best, bool from_lhs) noexcept {
+        const bool improved = !had_best_before || better(best_score_, prev_best);
+        finish_batch_improved(improved, from_lhs);
+    }
+
     void drain_valid_internal_prefix() {
         if (pending_k_ == 0) return;
         while (pending_done_ < pending_k_ && batch_valid_[pending_done_]) {
@@ -642,15 +952,31 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     }
 
     std::size_t ask_internal(View<double> batch_x_out, std::size_t k_req, Budget* budget,
-                             bool& from_lhs, std::size_t* lhs_slot_start_out = nullptr) {
+                             bool& from_lhs, std::size_t* lhs_slot_start_out = nullptr,
+                             std::size_t* lhs_from_retry_cnt_out = nullptr,
+                             const double* busy_x_ptr = nullptr, std::size_t n_busy = 0,
+                             bool is_async_call = false, bool* out_is_fallback = nullptr) {
         from_lhs = false;
+        if (lhs_from_retry_cnt_out) *lhs_from_retry_cnt_out = 0;
+        if (out_is_fallback) *out_is_fallback = false;
         ensure_lhs();
 
-        // Phase 1: Initial LHS design points (checks expiration before advancing LHS cursor; uses precomputed
-        // exact bit-for-bit prior LHS deduplication; falls through cleanly to Phase 2 if only duplicates remain).
-        if (init_asked_ < init_n_) {
+        // Phase 1: Initial LHS design points (drains deterministic out-of-order async retry queue first,
+        // then advances raw LHS cursor; uses precomputed exact bit-for-bit prior LHS deduplication;
+        // falls through cleanly to Phase 2 if only duplicates remain).
+        if (!lhs_retry_.empty() || init_asked_ < init_n_) {
             if (budget && budget->deadline_expired()) return 0;
             std::size_t selected = 0;
+            std::size_t retry_taken = 0;
+            while (!lhs_retry_.empty() && selected < k_req) {
+                const std::size_t raw_idx = lhs_retry_.front();
+                lhs_retry_.erase(lhs_retry_.begin());
+                if (lhs_slot_start_out) lhs_slot_start_out[selected] = raw_idx;
+                copy(View<const double>{lhs_grid_.data() + raw_idx * n_, n_},
+                     View<double>{batch_x_out.data + selected * n_, n_});
+                ++selected;
+                ++retry_taken;
+            }
             while (init_asked_ < init_n_ && selected < k_req) {
                 const std::size_t raw_idx = init_asked_;
                 ++init_asked_;
@@ -660,13 +986,21 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                      View<double>{batch_x_out.data + selected * n_, n_});
                 ++selected;
             }
+            if (lhs_from_retry_cnt_out) *lhs_from_retry_cnt_out = retry_taken;
             if (selected > 0) {
                 from_lhs = true;
                 return selected;
             }
         }
 
-        // Phase 2: Interruptible GP refit + correlation-penalized distinct q-batch selection
+        // Phase 2: Interruptible GP refit + correlation-penalized / Schur-conditioned distinct q-batch selection
+        // Async calls NEVER emit a proposal when passed an already-expired budget (even on fallback_next_step_;
+        // arms/preserves pending fallback for a subsequent usable budget).
+        if (is_async_call && budget && budget->deadline_expired()) {
+            fallback_next_step_ = true;
+            ++abandoned_steps;
+            return 0;
+        }
         const bool bypass_surr = fallback_next_step_;
         if (!bypass_surr && gp_.size() >= 4 &&
             (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval ||
@@ -693,11 +1027,13 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         }
 
         const double dycors_prob = std::min(1.0, 12.0 / double(n_));
-        const std::size_t n_cand = bypass_surr ? k_req : cfg_.candidates_per_step;
+        const std::size_t n_cand = bypass_surr ? std::min(cfg_.candidates_per_step, k_req + n_busy)
+                                               : cfg_.candidates_per_step;
         const bool use_ei = ((batches_completed & 3) != 3);
         const double kappa = 0.5 + 1.5 * rng_.unit();
         const BatchDiversityMode div_mode = effective_diversity_mode();
         const bool use_schur = !bypass_surr && gp_.ready() && (div_mode == BatchDiversityMode::posterior_schur);
+        const bool need_cand_v = use_schur && (k_req > 1 || n_busy > 0);
         const std::size_t gp_cap = gp_.capacity();
         const std::size_t m_fit = gp_.fitted_size();
         const bool timed = (budget != nullptr && budget->is_timed());
@@ -775,7 +1111,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                 if (active_cnt == 0) continue;
                 if (active_cnt == b_cnt) {
                     // Zero-copy contiguous block TRSM across the entire tile (interruptible when timed, A03)
-                    if (use_schur && k_req > 1) {
+                    if (need_cand_v) {
                         ++tiles_started;
                         if (!gp_.predict_block_with_v_status(
                                 {cand_pool_.data() + c0 * n_, b_cnt * n_}, b_cnt,
@@ -842,7 +1178,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                         const double* xc = cand_pool_.data() + c * n_;
                         if (use_schur) {
                             double mu = 0.0, var = 1.0;
-                            if (k_req > 1) {
+                            if (need_cand_v) {
                                 ++tiles_started;
                                 ++sparse_tiles_started;
                                 if (timed) {
@@ -913,15 +1249,51 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                     }
                 }
             }
+            if (use_schur && n_busy > 0 && busy_x_ptr != nullptr) {
+                // Compute whitened vectors v_D(u_r) and latent variances for all in-flight busy points U
+                // via interruptible block TRSM tiles (zero heap allocations).
+                for (std::size_t b0 = 0; b0 < n_busy; b0 += tile_cap) {
+                    if (timed && budget->deadline_expired()) {
+                        fallback_next_step_ = true;
+                        ++abandoned_steps;
+                        return 0;
+                    }
+                    const std::size_t b_cnt = std::min(tile_cap, n_busy - b0);
+                    ++tiles_started;
+                    if (!gp_.predict_block_with_v_status(
+                            {busy_x_ptr + b0 * n_, b_cnt * n_}, b_cnt,
+                            {busy_mu_.data() + b0, b_cnt}, {busy_var_.data() + b0, b_cnt},
+                            {busy_v_.data() + b0 * gp_cap, b_cnt * gp_cap}, gp_cap, block_q_, budget)) {
+                        ++tiles_cancelled;
+                        fallback_next_step_ = true;
+                        ++abandoned_steps;
+                        return 0;
+                    }
+                    ++tiles_completed;
+                    surrogate_queries += b_cnt;
+                    for (std::size_t b = 0; b < b_cnt; ++b) {
+                        const std::size_t r = b0 + b;
+                        if (!std::isfinite(busy_var_[r]) || busy_var_[r] < 0.0) busy_var_[r] = 0.0;
+                    }
+                }
+            }
             if (use_schur) ++schur_screenings_completed;
         }
 
         if (bypass_surr || !gp_.ready()) {
+            if (is_async_call && budget && budget->deadline_expired()) {
+                ++abandoned_steps;
+                return 0;
+            }
             std::size_t selected = 0;
             for (std::size_t b = 0; b < n_cand && selected < k_req; ++b) {
                 if (cand_picked_[b]) continue;
                 const double* xb = cand_pool_.data() + b * n_;
                 bool dup = false;
+                for (std::size_t r = 0; r < n_busy; ++r) {
+                    if (coord_equal(xb, busy_x_ptr + r * n_)) { dup = true; break; }
+                }
+                if (dup) continue;
                 for (std::size_t s = 0; s < selected; ++s) {
                     if (coord_equal(xb, batch_x_out.data + s * n_)) { dup = true; break; }
                 }
@@ -930,11 +1302,36 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                 ++selected;
             }
             if (selected == 0) {
-                copy(View<const double>{cand_pool_.data(), n_}, View<double>{batch_x_out.data, n_});
-                selected = 1;
+                if (n_busy > 0 && busy_x_ptr != nullptr) {
+                    // Relax archive-duplicate filtering while STRICTLY preserving busy-point exclusion;
+                    // if every candidate in the pool duplicates an active busy point, return 0.
+                    for (std::size_t b = 0; b < n_cand; ++b) {
+                        const double* xb = cand_pool_.data() + b * n_;
+                        bool dup_busy = false;
+                        for (std::size_t r = 0; r < n_busy; ++r) {
+                            if (coord_equal(xb, busy_x_ptr + r * n_)) { dup_busy = true; break; }
+                        }
+                        if (!dup_busy) {
+                            copy(View<const double>{xb, n_}, View<double>{batch_x_out.data, n_});
+                            selected = 1;
+                            break;
+                        }
+                    }
+                    if (selected == 0) return 0;
+                } else {
+                    copy(View<const double>{cand_pool_.data(), n_}, View<double>{batch_x_out.data, n_});
+                    selected = 1;
+                }
             }
-            if (bypass_surr) fallback_pending_ = selected;
-            if (!budget) fallback_next_step_ = false;
+            if (is_async_call) {
+                if (bypass_surr) {
+                    if (out_is_fallback) *out_is_fallback = true;
+                    fallback_next_step_ = false;
+                }
+            } else {
+                if (bypass_surr) fallback_pending_ = selected;
+                if (!budget) fallback_next_step_ = false;
+            }
             return selected;
         }
 
@@ -948,10 +1345,14 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         sbuf.cand_acq = cand_acq_.data();
         sbuf.cand_pen = cand_pen_.data();
         sbuf.cand_picked = cand_picked_.data();
+        sbuf.busy_x = (n_busy > 0) ? busy_x_ptr : nullptr;
+        sbuf.busy_var = (use_schur && n_busy > 0 && !busy_var_.empty()) ? busy_var_.data() : nullptr;
+        sbuf.busy_v = (use_schur && n_busy > 0 && !busy_v_.empty()) ? busy_v_.data() : nullptr;
+        sbuf.n_busy = n_busy;
 
         const detail::BatchSelectResult sres = detail::select_batch_from_pool<false>(
             gp_, div_mode, use_ei, lexicographic_lcb_tiebreak, y_min_w, kappa,
-            n_, q_, n_cand, k_req,
+            n_, schur_q_, n_cand, k_req,
             std::isfinite(min_raw_acq) ? min_raw_acq : 0.0,
             std::isfinite(min_raw_nlcb) ? min_raw_nlcb : 0.0,
             sbuf, batch_x_out.data, budget, nullptr);
@@ -961,6 +1362,8 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         schur_updates_started += sres.schur_updates_started;
         schur_updates_completed += sres.schur_updates_completed;
         schur_conditioning_cancellations += sres.schur_conditioning_cancellations;
+        busy_schur_updates_started += sres.busy_schur_updates_started;
+        busy_schur_updates_completed += sres.busy_schur_updates_completed;
         if (sres.aborted) {
             fallback_next_step_ = true;
             ++abandoned_steps;
@@ -968,16 +1371,38 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         }
         std::size_t selected = sres.selected;
         if (selected == 0) {
-            // Fallback if every pool candidate was filtered as an archive duplicate
-            copy(View<const double>{cand_pool_.data(), n_}, View<double>{batch_x_out.data, n_});
-            selected = 1;
+            if (n_busy > 0 && busy_x_ptr != nullptr) {
+                // Relax archive-duplicate filtering while STRICTLY preserving busy-point exclusion;
+                // if every candidate in the pool duplicates an active busy point, return 0.
+                for (std::size_t c = 0; c < n_cand; ++c) {
+                    const double* xc = cand_pool_.data() + c * n_;
+                    bool dup_busy = false;
+                    for (std::size_t r = 0; r < n_busy; ++r) {
+                        if (coord_equal(xc, busy_x_ptr + r * n_)) { dup_busy = true; break; }
+                    }
+                    if (!dup_busy) {
+                        copy(View<const double>{xc, n_}, View<double>{batch_x_out.data, n_});
+                        selected = 1;
+                        break;
+                    }
+                }
+                if (selected == 0) return 0;
+            } else {
+                // Fallback if every pool candidate was filtered as an archive duplicate
+                copy(View<const double>{cand_pool_.data(), n_}, View<double>{batch_x_out.data, n_});
+                selected = 1;
+            }
+        }
+        if (n_busy > 0 && selected > 0) {
+            ++async_busy_conditionings;
         }
         return selected;
     }
 
-    // Reusable fixed-size worker pool constructed once per run_parallel() call (zero per-batch thread spawn).
+    // Persistent reusable fixed-size worker pool (V8.0b): lazily initialized on first run_parallel() call,
+    // reused with zero thread spawn and zero heap allocations across subsequent run_parallel() slices of matching size.
     // Exception-safe constructor: joins all already-started workers if any thread spawn throws.
-    // Preserves valid slot scores in batch_scores_/batch_valid_ even when another slot throws or returns NaN/Inf.
+    // Quiescent between eval_wave() calls (all pointers cleared before return/rethrow; zero busy-waiting).
     struct BatchWorkerPool {
         std::vector<std::thread> workers;
         std::mutex mtx;
@@ -992,6 +1417,8 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         bool stop = false, any_nonfinite = false;
         std::exception_ptr first_exc;
 
+        std::size_t worker_count() const noexcept { return workers.size(); }
+
         void shutdown() noexcept {
             {
                 std::lock_guard<std::mutex> lk(mtx);
@@ -1001,6 +1428,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             for (auto& t : workers) {
                 if (t.joinable()) t.join();
             }
+            workers.clear();
         }
 
         explicit BatchWorkerPool(std::size_t n_workers) {
@@ -1057,6 +1485,25 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                        const std::size_t* slots, std::size_t k, std::size_t d,
                        std::uint64_t& out_attempts, std::uint64_t& out_succeeded, std::uint64_t& out_failed) {
             if (k == 0) return;
+            if (k == 1) {
+                const std::size_t slot = slots[0];
+                ++out_attempts;
+                double sc = 0.0;
+                try {
+                    sc = invoke_eval_const(p, View<const double>{x_ptr + slot * d, d});
+                } catch (...) {
+                    ++out_failed;
+                    throw;
+                }
+                if (!std::isfinite(sc)) {
+                    ++out_failed;
+                    throw std::domain_error("nonfinite BatchBayesOpt fitness");
+                }
+                s_ptr[slot] = sc;
+                v_ptr[slot] = 1;
+                ++out_succeeded;
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 prob = &p; bx = x_ptr; scores = s_ptr; valid = v_ptr; slot_list = slots;
@@ -1101,316 +1548,27 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             out_attempts += wave_attempts;
             out_succeeded += wave_succeeded;
             out_failed += wave_failed;
-            if (first_exc) std::rethrow_exception(first_exc);
-            if (any_nonfinite) throw std::domain_error("nonfinite BatchBayesOpt fitness");
+            std::exception_ptr exc = std::move(first_exc);
+            const bool nonfinite = any_nonfinite;
+            prob = nullptr;
+            bx = nullptr;
+            scores = nullptr;
+            valid = nullptr;
+            slot_list = nullptr;
+            first_exc = nullptr;
+            any_nonfinite = false;
+            lk.unlock();
+            if (exc) std::rethrow_exception(exc);
+            if (nonfinite) throw std::domain_error("nonfinite BatchBayesOpt fitness");
         }
 
         ~BatchWorkerPool() { shutdown(); }
     };
 
-public:
-    std::uint64_t evaluations = 0;           // Total committed observations (internal_evaluations + external_observations)
-    std::uint64_t internal_evaluations = 0;  // Observations committed via run()/run_parallel()
-    std::uint64_t external_observations = 0; // Observations committed via tell()/tell_batch()
-    std::uint64_t eval_attempts = 0;         // Real calls to problem_.evaluate() attempted by run()/run_parallel()
-    std::uint64_t eval_succeeded = 0;        // Real calls returning a finite score (equals internal_evaluations + buffered valid slots)
-    std::uint64_t eval_failed = 0;           // Real calls throwing an exception or returning NaN/Inf
-    std::uint64_t batches_completed = 0;
-    std::uint64_t surrogate_queries = 0;
-    std::uint64_t gp_fits = 0;
-    std::uint64_t gp_fit_attempts = 0;
-    std::uint64_t gp_fit_aborts = 0;
-    std::uint64_t gp_fit_failures_ = 0;
-    std::uint64_t abandoned_steps = 0;
-    std::uint64_t fallback_evals = 0;
-    std::uint64_t tiles_started = 0;
-    std::uint64_t tiles_completed = 0;
-    std::uint64_t tiles_cancelled = 0;
-    std::uint64_t sparse_tiles_started = 0;
-    std::uint64_t sparse_tiles_cancelled = 0;
-    std::uint64_t schur_numerical_fallbacks = 0;
-    std::uint64_t schur_screenings_started = 0;
-    std::uint64_t schur_screenings_completed = 0;
-    std::uint64_t schur_selection_entries = 0;
-    std::uint64_t schur_slots_selected = 0;
-    std::uint64_t schur_updates_started = 0;
-    std::uint64_t schur_updates_completed = 0;
-    std::uint64_t schur_conditioning_cancellations = 0;
+    // Declared last among data members so worker threads are always joined first on destruction.
+    std::unique_ptr<BatchWorkerPool> pool_;
 
-    BatchBayesOpt(ContinuousProblem& problem, std::uint64_t seed, BatchBayesOptConfig cfg = {}) :
-        problem_(problem), cfg_(cfg), rng_(seed),
-        n_(problem.size()), q_(cfg.batch_size),
-        init_n_(cfg.init_samples ? cfg.init_samples
-                                 : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
-        gp_(std::max<std::size_t>(1, problem.size()),
-            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval}),
-        q_scratch_(gp_.make_query_scratch()),
-        block_q_(gp_.make_block_scratch()),
-        tr_radius_(cfg.init_trust_radius) {
-        const bool valid_div_mode =
-            cfg.diversity_mode == BatchDiversityMode::posterior_schur ||
-            cfg.diversity_mode == BatchDiversityMode::prior_kernel ||
-            cfg.diversity_mode == BatchDiversityMode::none;
-        if (!n_ || !q_ || q_ > 256 || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < q_ ||
-            cfg.candidates_per_step < 8 || cfg.refit_interval < 1 || cfg.ard_refit_interval < 1 || !valid_div_mode ||
-            !std::isfinite(cfg.min_trust_radius) || !std::isfinite(cfg.init_trust_radius) || !std::isfinite(cfg.max_trust_radius) ||
-            !(cfg.min_trust_radius > 0.0 && cfg.min_trust_radius <= cfg.init_trust_radius && cfg.init_trust_radius <= cfg.max_trust_radius))
-            throw std::invalid_argument("BatchBayesOpt invalid configuration");
-        detail::validate_box_bounds(problem_, n_);
-        cand_pool_.assign(detail::checked_mul(cfg_.candidates_per_step, n_), 0.0);
-        cand_acq_.assign(cfg_.candidates_per_step, 0.0);
-        cand_pen_.assign(cfg_.candidates_per_step, 1.0);
-        cand_picked_.assign(cfg_.candidates_per_step, 0);
-        tile_mu_.assign(RankGpModel::block_width, 0.0);
-        tile_var_.assign(RankGpModel::block_width, 1.0);
-        if (effective_diversity_mode() == BatchDiversityMode::posterior_schur) {
-            cand_mu_.assign(cfg_.candidates_per_step, 0.0);
-            cand_var_.assign(cfg_.candidates_per_step, 1.0);
-            if (q_ > 1) {
-                cand_v_.assign(detail::checked_mul(cfg_.candidates_per_step, gp_.capacity()), 0.0);
-                cand_wb_.assign(detail::checked_mul(cfg_.candidates_per_step, q_), 0.0);
-                batch_L_.assign(detail::checked_mul(q_, q_), 0.0);
-            }
-        }
-        batch_x_.assign(detail::checked_mul(q_, n_), 0.0);
-        ext_batch_x_.assign(detail::checked_mul(q_, n_), 0.0);
-        ext_lhs_slot_start_.assign(q_, 0);
-        batch_scores_.assign(q_, 0.0);
-        batch_valid_.assign(q_, 0);
-        wave_slots_.assign(q_, 0);
-        best_.assign(n_, 0.0);
-        lhs_perm_.assign(init_n_, 0);
-        lhs_is_dup_.assign(init_n_, 0);
-        lhs_grid_.assign(detail::checked_mul(init_n_, n_), 0.0);
-        best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
-                                                         : -std::numeric_limits<double>::infinity();
-    }
-
-    bool has_pending_internal() const noexcept { return pending_k_ > pending_done_; }
-    bool has_active_external() const noexcept { return ext_active_; }
-    std::size_t active_external_remaining() const noexcept { return ext_active_ ? (ext_k_ - ext_received_) : 0; }
-
-    // External Ask/Tell: proposes up to k_req <= batch_size pairwise-distinct candidates into batch_x_out,
-    // saving an internal immutable copy for strict ordered proposition-identity verification in tell()/tell_batch().
-    // Throws std::logic_error if an internal run() batch is pending or another external ask() batch is still active.
-    std::size_t ask(View<double> batch_x_out, std::size_t k_req, Budget* budget = nullptr) {
-        if (has_pending_internal())
-            throw std::logic_error("BatchBayesOpt::ask cannot be called while an internal run() batch is pending");
-        if (ext_active_)
-            throw std::logic_error("BatchBayesOpt::ask called while an external batch is still active (call tell_batch or cancel_ask first)");
-        if (k_req == 0) return 0;
-        const std::size_t need = detail::checked_mul(k_req, n_);
-        if (k_req > q_ || batch_x_out.size < need)
-            throw std::invalid_argument("BatchBayesOpt::ask invalid k_req or output buffer size");
-
-        const std::size_t prev_lhs = init_asked_;
-        const bool had_b = has_best_;
-        const double prev_b = best_score_;
-        bool from_lhs = false;
-        const std::size_t got = ask_internal(batch_x_out, k_req, budget, from_lhs, ext_lhs_slot_start_.data());
-        if (got > 0) {
-            std::copy(batch_x_out.data, batch_x_out.data + got * n_, ext_batch_x_.data());
-            ext_active_ = true;
-            ext_from_lhs_ = from_lhs;
-            ext_k_ = got;
-            ext_received_ = 0;
-            ext_prev_init_asked_ = prev_lhs;
-            ext_had_best_ = had_b;
-            ext_prev_best_ = prev_b;
-        }
-        return got;
-    }
-
-    // Explicitly cancels an active external ask() batch:
-    // - If ext_received_ == 0 and batch came from LHS: restores init_asked_ to its pre-ask() raw cursor.
-    // - If 0 < ext_received_ < ext_k_ and batch came from LHS: restores init_asked_ to ext_lhs_slot_start_[ext_received_],
-    //   the exact raw LHS index of the first unreceived distinct slot (raw duplicates skipped between already-accepted
-    //   slots remain consumed), and finalizes the accepted prefix as a completed partial batch.
-    void cancel_ask() noexcept {
-        if (!ext_active_) return;
-        if (ext_from_lhs_) {
-            if (ext_received_ == 0) init_asked_ = ext_prev_init_asked_;
-            else if (ext_received_ < ext_k_) init_asked_ = ext_lhs_slot_start_[ext_received_];
-        }
-        if (ext_received_ > 0) {
-            finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
-        }
-        ext_active_ = false;
-        ext_from_lhs_ = false;
-        ext_k_ = 0;
-        ext_received_ = 0;
-        fallback_pending_ = 0;
-    }
-
-    // External observation ingestion (strong exception safety: validates bounds, finiteness & slot identity before mutation).
-    // - When an external ask() batch is active (R2-A01): x MUST bit-exactly match the next expected slot
-    //   (ext_received_) from ask(); out-of-order, repeated, foreign, or stale points throw std::invalid_argument
-    //   without mutating any state. Automatically finalizes the batch when all ext_k_ slots have been received.
-    // - When idle (R2-B02): ingests a free warm-start observation into the GP archive & incumbent without modifying
-    //   trust-region radius or batches_completed (consistent with idle tell_batch()).
-    // - Throws std::logic_error if an internal run()/run_parallel() batch is pending.
-    void tell(View<const double> x, double score) {
-        if (has_pending_internal())
-            throw std::logic_error("BatchBayesOpt::tell cannot be called while an internal run() batch is pending");
-        validate_point_in_bounds(x, "BatchBayesOpt::tell dimension mismatch");
-        if (!std::isfinite(score)) throw std::domain_error("nonfinite BatchBayesOpt fitness");
-        if (ext_active_) {
-            if (!coord_equal(x.data, ext_batch_x_.data() + ext_received_ * n_))
-                throw std::invalid_argument("BatchBayesOpt::tell observation does not match next active ask() slot");
-        }
-        commit_sample_validated(x, score);
-        ++external_observations;
-        if (ext_active_) {
-            ++ext_received_;
-            if (ext_received_ >= ext_k_) {
-                finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
-                ext_active_ = false;
-                ext_from_lhs_ = false;
-                ext_k_ = 0;
-                ext_received_ = 0;
-                fallback_pending_ = 0;
-            }
-        }
-    }
-
-    // Ingests k evaluated batch slots in strict order 0..k-1.
-    // Strong exception safety: checked size arithmetic + full bounds, finiteness, and active-proposal identity
-    // validation before mutating any state.
-    // - When an external ask() batch is active (R2-A01, R2-A02): requires ext_received_ == 0, k <= ext_k_, and bit-exact
-    //   match of every slot 0..k-1 against the active ask() proposal; rolls back any unreceived LHS suffix accurately
-    //   to ext_lhs_slot_start_[k] when k < ext_k_, updates trust-region radius via finish_batch(), and closes the batch.
-    // - When idle (R2-B02): pure warm-start archive ingestion identical to k idle tell() calls (no trust-region mutation
-    //   and no batches_completed increment).
-    void tell_batch(View<const double> batch_x, View<const double> batch_scores, std::size_t k) {
-        if (has_pending_internal())
-            throw std::logic_error("BatchBayesOpt::tell_batch cannot be called while an internal run() batch is pending");
-        if (k == 0) {
-            if (ext_active_)
-                throw std::logic_error("BatchBayesOpt::tell_batch(k=0) cannot close an active external batch; call cancel_ask()");
-            return;
-        }
-        if (k > max_tell_batch_)
-            throw std::invalid_argument("BatchBayesOpt::tell_batch exceeds maximum batch size (256)");
-        const std::size_t need = detail::checked_mul(k, n_);
-        if (batch_x.size < need || batch_scores.size < k)
-            throw std::invalid_argument("BatchBayesOpt::tell_batch buffer size mismatch");
-        if (ext_active_ && (ext_received_ != 0 || k > ext_k_))
-            throw std::logic_error("BatchBayesOpt::tell_batch count incompatible with active external batch");
-        for (std::size_t i = 0; i < k; ++i) {
-            View<const double> xi{batch_x.data + i * n_, n_};
-            validate_point_in_bounds(xi, "BatchBayesOpt::tell_batch dimension mismatch");
-            if (!std::isfinite(batch_scores[i])) throw std::domain_error("nonfinite BatchBayesOpt fitness");
-            if (ext_active_ && !coord_equal(xi.data, ext_batch_x_.data() + i * n_))
-                throw std::invalid_argument("BatchBayesOpt::tell_batch slot does not match active ask() proposal");
-        }
-        if (ext_active_ && ext_from_lhs_ && k < ext_k_) {
-            init_asked_ = ext_lhs_slot_start_[k];
-        }
-        for (std::size_t i = 0; i < k; ++i) {
-            commit_sample_validated(View<const double>{batch_x.data + i * n_, n_}, batch_scores[i]);
-            ++external_observations;
-        }
-        if (ext_active_) {
-            finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
-            ext_active_ = false;
-            ext_from_lhs_ = false;
-            ext_k_ = 0;
-            ext_received_ = 0;
-            fallback_pending_ = 0;
-        }
-    }
-
-    // Single-threaded deterministic run (zero hot-loop allocations; bit-exact across split work budgets;
-    // drains any already-evaluated valid prefix slots from an interrupted wave without consuming new budget ticks).
-    void run(Budget& budget) {
-        if (ext_active_)
-            throw std::logic_error("BatchBayesOpt::run cannot be called while an external ask() batch is active");
-        budget.reset_poll();
-        ensure_lhs();
-        drain_valid_internal_prefix();
-        while (!budget.stopped() || evaluations == 0) {
-            if (pending_done_ >= pending_k_) {
-                bool from_lhs = false;
-                const std::size_t k = ask_internal({batch_x_.data(), q_ * n_}, q_, (evaluations > 0) ? &budget : nullptr, from_lhs);
-                if (k == 0) return;
-                pending_k_ = k;
-                pending_done_ = 0;
-                pending_had_best_ = has_best_;
-                pending_prev_best_ = best_score_;
-                pending_from_lhs_ = from_lhs;
-                std::fill(batch_valid_.begin(), batch_valid_.begin() + k, 0);
-            }
-
-            while (pending_done_ < pending_k_) {
-                View<const double> xi{batch_x_.data() + pending_done_ * n_, n_};
-                if (batch_valid_[pending_done_]) {
-                    // Already evaluated successfully in an earlier interrupted wave: commit without re-evaluating!
-                    commit_sample_validated(xi, batch_scores_[pending_done_]);
-                    ++internal_evaluations;
-                    batch_valid_[pending_done_] = 0;
-                    ++pending_done_;
-                    continue;
-                }
-                if (evaluations == 0 && pending_done_ == 0) (void)budget.evaluation_tick();
-                else if (!budget.evaluation_tick()) return;
-                ++eval_attempts;
-                double sc = 0.0;
-                try {
-                    if constexpr (has_const_eval<ContinuousProblem>::value) {
-                        sc = invoke_eval_const(problem_, xi);
-                    } else {
-                        sc = problem_.evaluate(xi);
-                    }
-                } catch (...) {
-                    ++eval_failed;
-                    throw;
-                }
-                if (!std::isfinite(sc)) {
-                    ++eval_failed;
-                    throw std::domain_error("nonfinite BatchBayesOpt fitness");
-                }
-                ++eval_succeeded;
-                commit_sample_validated(xi, sc);
-                ++internal_evaluations;
-                ++pending_done_;
-            }
-
-            finish_batch(pending_had_best_, pending_prev_best_, pending_from_lhs_);
-            pending_k_ = 0;
-            pending_done_ = 0;
-            pending_from_lhs_ = false;
-            fallback_pending_ = 0;
-        }
-    }
-
-    // Parallel batch execution using a reusable worker pool (requires thread-safe reentrant const Problem::evaluate).
-    // - Commits worker scores in strict deterministic slot order 0..k-1 and preserves pending batches across work splits:
-    //   produces BIT-FOR-BIT IDENTICAL ordered commit trajectories to run(Budget(work)) across any num_threads >= 1!
-    // - Under timed budgets (A03, R2-A04): reserves at most 1 parallel wave of <= min(remaining, effective_threads) slots
-    //   per deadline check; no new wave is reserved after deadline expiration is observed, while already-reserved slots
-    //   in the active wave (bounded by effective_threads) may start or finish after the deadline under OS preemption.
-    // - Under exceptions or nonfinite returns (A04, R2-B03): preserves all valid scores from the failed wave in
-    //   batch_valid_ so resuming (even with a different thread count or Budget(0) drain) commits valid results without
-    //   re-evaluating them and re-runs only the failed slots!
-    void run_parallel(Budget& budget, std::size_t num_threads = 0) {
-        if (ext_active_)
-            throw std::logic_error("BatchBayesOpt::run_parallel cannot be called while an external ask() batch is active");
-        if (num_threads == 0) {
-            const unsigned hc = std::thread::hardware_concurrency();
-            num_threads = std::min<std::size_t>(q_, hc ? std::size_t(hc) : std::size_t(1));
-        }
-        if (num_threads <= 1 || q_ <= 1) {
-            run(budget);
-            return;
-        }
-        budget.reset_poll();
-        ensure_lhs();
-        drain_valid_internal_prefix();
-        if (budget.stopped() && evaluations > 0) return;
-        const std::size_t effective_threads = std::min(num_threads, q_);
-        const std::size_t n_workers = effective_threads - 1;
-        BatchWorkerPool pool(n_workers);
-
+    void run_parallel_with_pool(Budget& budget, std::size_t effective_threads, BatchWorkerPool& pool) {
         while (!budget.stopped() || evaluations == 0) {
             if (pending_done_ >= pending_k_) {
                 bool from_lhs = false;
@@ -1474,10 +1632,652 @@ public:
         }
     }
 
+    void rollback_ext_lhs_from(std::size_t accepted_k) noexcept {
+        if (!ext_from_lhs_ || accepted_k >= ext_k_) return;
+        for (std::size_t s = accepted_k; s < ext_lhs_from_retry_cnt_; ++s) {
+            push_lhs_retry(ext_lhs_slot_start_[s]);
+        }
+        if (ext_lhs_from_retry_cnt_ < ext_k_) {
+            const std::size_t first_cursor_unrec = std::max(accepted_k, ext_lhs_from_retry_cnt_);
+            if (first_cursor_unrec == ext_lhs_from_retry_cnt_) {
+                init_asked_ = ext_prev_init_asked_;
+            } else if (first_cursor_unrec < ext_k_) {
+                init_asked_ = ext_lhs_slot_start_[first_cursor_unrec];
+            }
+        }
+    }
+
+public:
+    std::uint64_t evaluations = 0;           // Total committed observations (internal_evaluations + external_observations)
+    std::uint64_t internal_evaluations = 0;  // Observations committed via run()/run_parallel()
+    std::uint64_t external_observations = 0; // Observations committed via tell()/tell_batch()/try_tell()
+    std::uint64_t eval_attempts = 0;         // Real calls to problem_.evaluate() attempted by run()/run_parallel()
+    std::uint64_t eval_succeeded = 0;        // Real calls returning a finite score (equals internal_evaluations + buffered valid slots)
+    std::uint64_t eval_failed = 0;           // Real calls throwing an exception or returning NaN/Inf
+    std::uint64_t batches_completed = 0;
+    std::uint64_t surrogate_queries = 0;
+    std::uint64_t gp_fits = 0;
+    std::uint64_t gp_fit_attempts = 0;
+    std::uint64_t gp_fit_aborts = 0;
+    std::uint64_t gp_fit_failures_ = 0;
+    std::uint64_t abandoned_steps = 0;
+    std::uint64_t fallback_evals = 0;
+    std::uint64_t tiles_started = 0;
+    std::uint64_t tiles_completed = 0;
+    std::uint64_t tiles_cancelled = 0;
+    std::uint64_t sparse_tiles_started = 0;
+    std::uint64_t sparse_tiles_cancelled = 0;
+    std::uint64_t schur_numerical_fallbacks = 0;
+    std::uint64_t schur_screenings_started = 0;
+    std::uint64_t schur_screenings_completed = 0;
+    std::uint64_t schur_selection_entries = 0;
+    std::uint64_t schur_slots_selected = 0;
+    std::uint64_t schur_updates_started = 0;
+    std::uint64_t schur_updates_completed = 0;
+    std::uint64_t schur_conditioning_cancellations = 0;
+    std::uint64_t busy_schur_updates_started = 0;
+    std::uint64_t busy_schur_updates_completed = 0;
+    std::uint64_t async_proposals_issued = 0;
+    std::uint64_t async_completions = 0;
+    std::uint64_t async_cancellations = 0;
+    std::uint64_t async_stale_ignored = 0;
+    std::uint64_t async_busy_conditionings = 0;
+    std::uint64_t pool_spawns = 0;
+    std::uint64_t pool_reuses = 0;
+
+    BatchBayesOpt(const BatchBayesOpt&) = delete;
+    BatchBayesOpt& operator=(const BatchBayesOpt&) = delete;
+    BatchBayesOpt(BatchBayesOpt&&) = delete;
+    BatchBayesOpt& operator=(BatchBayesOpt&&) = delete;
+
+    BatchBayesOpt(ContinuousProblem& problem, std::uint64_t seed, BatchBayesOptConfig cfg = {}) :
+        problem_(problem), cfg_(cfg), rng_(seed),
+        instance_id_(detail::next_batch_optimizer_id()),
+        n_(problem.size()), q_(cfg.batch_size),
+        max_in_flight_(cfg.max_in_flight ? cfg.max_in_flight : cfg.batch_size),
+        schur_q_(std::max(q_, max_in_flight_)),
+        init_n_(cfg.init_samples ? cfg.init_samples
+                                 : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
+        gp_(std::max<std::size_t>(1, problem.size()),
+            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval}),
+        q_scratch_(gp_.make_query_scratch()),
+        block_q_(gp_.make_block_scratch()),
+        tr_radius_(cfg.init_trust_radius) {
+        const bool valid_div_mode =
+            cfg.diversity_mode == BatchDiversityMode::posterior_schur ||
+            cfg.diversity_mode == BatchDiversityMode::prior_kernel ||
+            cfg.diversity_mode == BatchDiversityMode::none;
+        if (!n_ || !q_ || q_ > 256 || !max_in_flight_ || max_in_flight_ > 256 ||
+            init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < schur_q_ ||
+            cfg.candidates_per_step < 8 || cfg.refit_interval < 1 || cfg.ard_refit_interval < 1 || !valid_div_mode ||
+            !std::isfinite(cfg.min_trust_radius) || !std::isfinite(cfg.init_trust_radius) || !std::isfinite(cfg.max_trust_radius) ||
+            !(cfg.min_trust_radius > 0.0 && cfg.min_trust_radius <= cfg.init_trust_radius && cfg.init_trust_radius <= cfg.max_trust_radius))
+            throw std::invalid_argument("BatchBayesOpt invalid configuration");
+        detail::validate_box_bounds(problem_, n_);
+        cand_pool_.assign(detail::checked_mul(cfg_.candidates_per_step, n_), 0.0);
+        cand_acq_.assign(cfg_.candidates_per_step, 0.0);
+        cand_pen_.assign(cfg_.candidates_per_step, 1.0);
+        cand_picked_.assign(cfg_.candidates_per_step, 0);
+        tile_mu_.assign(RankGpModel::block_width, 0.0);
+        tile_var_.assign(RankGpModel::block_width, 1.0);
+        if (effective_diversity_mode() == BatchDiversityMode::posterior_schur) {
+            cand_mu_.assign(cfg_.candidates_per_step, 0.0);
+            cand_var_.assign(cfg_.candidates_per_step, 1.0);
+            if (schur_q_ > 1) {
+                cand_v_.assign(detail::checked_mul(cfg_.candidates_per_step, gp_.capacity()), 0.0);
+                cand_wb_.assign(detail::checked_mul(cfg_.candidates_per_step, schur_q_), 0.0);
+                batch_L_.assign(detail::checked_mul(schur_q_, schur_q_), 0.0);
+                busy_mu_.assign(max_in_flight_, 0.0);
+                busy_var_.assign(max_in_flight_, 1.0);
+                busy_v_.assign(detail::checked_mul(max_in_flight_, gp_.capacity()), 0.0);
+            }
+        }
+        busy_x_.assign(detail::checked_mul(max_in_flight_, n_), 0.0);
+        busy_order_.assign(max_in_flight_, 0);
+        batch_x_.assign(detail::checked_mul(q_, n_), 0.0);
+        ext_batch_x_.assign(detail::checked_mul(q_, n_), 0.0);
+        ext_lhs_slot_start_.assign(q_, 0);
+        batch_scores_.assign(q_, 0.0);
+        batch_valid_.assign(q_, 0);
+        wave_slots_.assign(q_, 0);
+        best_.assign(n_, 0.0);
+        lhs_perm_.assign(init_n_, 0);
+        lhs_is_dup_.assign(init_n_, 0);
+        lhs_retry_.reserve(schur_q_);
+        lhs_grid_.assign(detail::checked_mul(init_n_, n_), 0.0);
+        async_slots_.assign(max_in_flight_, AsyncSlot{});
+        async_slot_x_.assign(detail::checked_mul(max_in_flight_, n_), 0.0);
+        async_tmp_lhs_idx_.assign(max_in_flight_, 0);
+        async_retired_.assign(kRetiredRingCap, RetiredTokenEntry{});
+        best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
+                                                         : -std::numeric_limits<double>::infinity();
+    }
+
+    bool has_pending_internal() const noexcept { return pending_k_ > pending_done_; }
+    bool has_active_external() const noexcept { return ext_active_; }
+    bool has_active_async() const noexcept { return async_in_flight_ > 0; }
+    std::size_t active_external_remaining() const noexcept { return ext_active_ ? (ext_k_ - ext_received_) : 0; }
+    std::size_t async_in_flight() const noexcept { return async_in_flight_; }
+    std::size_t max_in_flight() const noexcept { return max_in_flight_; }
+    std::size_t async_available_slots() const noexcept { return max_in_flight_ - async_in_flight_; }
+    std::uint64_t instance_id() const noexcept { return instance_id_; }
+
+    // Explicitly shuts down and releases the persistent worker pool (safe/idempotent; also called automatically on destruction).
+    void shutdown_pool() noexcept {
+        if (pool_) {
+            pool_->shutdown();
+            pool_.reset();
+        }
+    }
+    bool has_active_pool() const noexcept { return pool_ != nullptr; }
+    std::size_t pool_worker_count() const noexcept { return pool_ ? pool_->worker_count() : 0; }
+
+    // Queries the lifecycle state of a ProposalToken without mutating optimizer state.
+    // - O(1) fast path for active tokens (arbitrarily long-running active tokens stay active indefinitely).
+    // - Exact forgery detection across all active tokens and the most recent 1,024 FIFO-retired tokens
+    //   (indexed by monotonic retirement order so completing a slow token never evicts recent retirements).
+    // - For tokens evicted beyond the 1,024-entry FIFO retirement window, enforces structural monotonicity
+    //   bounds (batch_id <= generation, (generation-1)/max_in_flight < batch_id, and
+    //   generation - batch_id <= async_next_gen_ - async_next_batch_id_) before classifying as retired.
+    AsyncTokenState token_state(ProposalToken tok) const noexcept {
+        if (!tok.valid() || tok.owner_id != instance_id_ || tok.slot >= max_in_flight_ ||
+            tok.batch_id > async_next_batch_id_ || tok.generation > async_next_gen_ ||
+            tok.batch_id > tok.generation ||
+            ((tok.generation - 1) / max_in_flight_) >= tok.batch_id ||
+            (tok.generation - tok.batch_id) > (async_next_gen_ - async_next_batch_id_)) {
+            return AsyncTokenState::invalid;
+        }
+        const AsyncSlot& sl = async_slots_[tok.slot];
+        if (sl.active && sl.token == tok) return AsyncTokenState::active;
+        // Detect forged slot/batch_id reusing an active generation
+        for (std::size_t s = 0; s < max_in_flight_; ++s) {
+            if (async_slots_[s].active && async_slots_[s].token.generation == tok.generation) {
+                return AsyncTokenState::invalid;
+            }
+        }
+        const std::size_t n_ret = static_cast<std::size_t>(std::min<std::uint64_t>(async_retire_seq_, kRetiredRingCap));
+        for (std::size_t i = 0; i < n_ret; ++i) {
+            const RetiredTokenEntry& re = async_retired_[i];
+            if (re.token.generation == tok.generation) {
+                return (re.token == tok) ? re.state : AsyncTokenState::invalid;
+            }
+        }
+        if (async_retire_seq_ <= kRetiredRingCap) {
+            // No retirement has ever been evicted yet -> an unseen token was never issued!
+            return AsyncTokenState::invalid;
+        }
+        return AsyncTokenState::retired;
+    }
+
+    bool is_token_active(ProposalToken tok) const noexcept {
+        return token_state(tok) == AsyncTokenState::active;
+    }
+
+    // Returns a read-only view of the proposed coordinates for an active token, or an empty view if not active.
+    View<const double> active_token_coords(ProposalToken tok) const noexcept {
+        if (!is_token_active(tok)) return {nullptr, 0};
+        return {async_slot_x_.data() + std::size_t(tok.slot) * n_, n_};
+    }
+
+    // Asynchronous Ask/Tell (V8.0b): proposes up to k_req <= async_available_slots() candidates conditioned on
+    // all currently in-flight busy proposals U, writing coordinates into batch_x_out and monotonic ProposalTokens
+    // into tokens_out. Zero heap allocations; cooperatively interruptible under timed Budget (returns 0 without
+    // mutating slots or advancing token counters if budget expired or if no candidate distinct from active busy
+    // points can be generated).
+    // Throws std::logic_error if internal run() or legacy sync ask() is active, or if k_req > async_available_slots().
+    std::size_t ask_async_batch(View<double> batch_x_out, View<ProposalToken> tokens_out,
+                                std::size_t k_req, Budget* budget = nullptr) {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::ask_async_batch cannot be called while an internal run() batch is pending");
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::ask_async_batch cannot be called while a synchronous external ask() batch is active");
+        if (k_req == 0) return 0;
+        const std::size_t need = detail::checked_mul(k_req, n_);
+        if (k_req > max_in_flight_ || batch_x_out.size < need || tokens_out.size < k_req)
+            throw std::invalid_argument("BatchBayesOpt::ask_async_batch invalid k_req or output buffer size");
+        if (k_req > async_available_slots())
+            throw std::logic_error("BatchBayesOpt::ask_async_batch exceeds remaining max_in_flight capacity");
+
+        // Gather all currently active busy proposals in canonical ascending-generation order (zero allocs)
+        std::size_t n_busy = 0;
+        for (std::size_t s = 0; s < max_in_flight_; ++s) {
+            if (async_slots_[s].active) busy_order_[n_busy++] = s;
+        }
+        if (n_busy > 1) {
+            std::sort(busy_order_.begin(), busy_order_.begin() + n_busy, [&](std::size_t a, std::size_t b) noexcept {
+                return async_slots_[a].token.generation < async_slots_[b].token.generation;
+            });
+        }
+        for (std::size_t r = 0; r < n_busy; ++r) {
+            const std::size_t s = busy_order_[r];
+            copy(View<const double>{async_slot_x_.data() + s * n_, n_},
+                 View<double>{busy_x_.data() + r * n_, n_});
+        }
+
+        bool from_lhs = false;
+        bool is_fb = false;
+        const std::size_t got = ask_internal(
+            batch_x_out, k_req, budget, from_lhs,
+            async_tmp_lhs_idx_.data(), nullptr,
+            (n_busy > 0) ? busy_x_.data() : nullptr, n_busy,
+            /*is_async_call=*/true, &is_fb);
+        if (got == 0) return 0;
+
+        const std::uint64_t bid = ++async_next_batch_id_;
+        std::size_t next_slot_scan = 0;
+        for (std::size_t i = 0; i < got; ++i) {
+            while (next_slot_scan < max_in_flight_ && async_slots_[next_slot_scan].active) ++next_slot_scan;
+            const std::size_t s = next_slot_scan++;
+            ProposalToken tok;
+            tok.batch_id = bid;
+            tok.slot = static_cast<std::uint32_t>(s);
+            tok.generation = ++async_next_gen_;
+            tok.owner_id = instance_id_;
+
+            AsyncSlot& sl = async_slots_[s];
+            sl.token = tok;
+            sl.lhs_raw_idx = from_lhs ? async_tmp_lhs_idx_[i] : 0;
+            sl.active = true;
+            sl.from_lhs = from_lhs;
+            sl.is_fallback = is_fb;
+            copy(View<const double>{batch_x_out.data + i * n_, n_},
+                 View<double>{async_slot_x_.data() + s * n_, n_});
+            tokens_out[i] = tok;
+            ++async_in_flight_;
+            ++async_proposals_issued;
+        }
+        return got;
+    }
+
+    // Convenience single-proposal asynchronous Ask: returns a valid ProposalToken, or an invalid
+    // ProposalToken{} if a timed Budget expired before a candidate could be produced.
+    ProposalToken ask_async(View<double> x_out, Budget* budget = nullptr) {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::ask_async cannot be called while an internal run() batch is pending");
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::ask_async cannot be called while a synchronous external ask() batch is active");
+        if (x_out.size < n_)
+            throw std::invalid_argument("BatchBayesOpt::ask_async output buffer size mismatch");
+        if (async_available_slots() == 0)
+            throw std::logic_error("BatchBayesOpt::ask_async max_in_flight capacity reached");
+        ProposalToken tok{};
+        const std::size_t got = ask_async_batch(x_out, View<ProposalToken>{&tok, 1}, 1, budget);
+        return (got == 1) ? tok : ProposalToken{};
+    }
+
+    // Resilient asynchronous observation ingestion by ProposalToken (V8.0b):
+    // - Strong exception safety: throws std::logic_error on mode conflict, std::invalid_argument on null,
+    //   foreign-instance, out-of-range, future, or forged tokens, and std::domain_error on non-finite scores
+    //   before mutating any state.
+    // - If the token was previously completed, cancelled, or retired (genuine late reply), does NOT mutate
+    //   the GP archive, incumbent, or trust region; increments async_stale_ignored and returns the exact status.
+    // - If active, commits the observation, retires the token, and updates the TuRBO trust region once every
+    //   batch-equivalent window of q non-LHS completions.
+    AsyncTellStatus try_tell(ProposalToken tok, double score) {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::try_tell cannot be called while an internal run() batch is pending");
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::try_tell cannot be called while a synchronous external ask() batch is active");
+        const AsyncTokenState st = token_state(tok);
+        if (st == AsyncTokenState::invalid)
+            throw std::invalid_argument("BatchBayesOpt::try_tell invalid, foreign, or forged ProposalToken");
+        if (!std::isfinite(score))
+            throw std::domain_error("nonfinite BatchBayesOpt fitness");
+        if (st != AsyncTokenState::active) {
+            ++async_stale_ignored;
+            if (st == AsyncTokenState::completed) return AsyncTellStatus::already_completed;
+            if (st == AsyncTokenState::cancelled) return AsyncTellStatus::cancelled;
+            return AsyncTellStatus::retired;
+        }
+
+        AsyncSlot& sl = async_slots_[tok.slot];
+        const bool slot_from_lhs = sl.from_lhs;
+        const bool slot_is_fb = sl.is_fallback;
+        sl.active = false;
+        sl.from_lhs = false;
+        sl.is_fallback = false;
+        --async_in_flight_;
+        record_retired_token(tok, AsyncTokenState::completed);
+
+        const bool had_best_before = has_best_;
+        const double prev_best = best_score_;
+        commit_sample_validated(View<const double>{async_slot_x_.data() + std::size_t(tok.slot) * n_, n_}, score);
+        ++external_observations;
+        ++async_completions;
+        if (slot_is_fb) ++fallback_evals;
+
+        if (!slot_from_lhs) {
+            if (!had_best_before || better(best_score_, prev_best)) {
+                async_tr_window_improved_ = true;
+            }
+            ++async_tr_window_count_;
+            if (async_tr_window_count_ >= q_) {
+                finish_batch_improved(async_tr_window_improved_, false);
+                async_tr_window_count_ = 0;
+                async_tr_window_improved_ = false;
+            }
+        }
+        return AsyncTellStatus::accepted;
+    }
+
+    // Strict asynchronous observation ingestion by ProposalToken (V8.0b):
+    // Identical to try_tell(), except any non-active token (already completed, cancelled, or retired) throws
+    // std::invalid_argument with strong exception safety (zero state or counter mutation).
+    void tell(ProposalToken tok, double score) {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::tell cannot be called while an internal run() batch is pending");
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::tell(token) cannot be called while a synchronous external ask() batch is active");
+        const AsyncTokenState st = token_state(tok);
+        if (st == AsyncTokenState::invalid)
+            throw std::invalid_argument("BatchBayesOpt::tell invalid, foreign, or forged ProposalToken");
+        if (!std::isfinite(score))
+            throw std::domain_error("nonfinite BatchBayesOpt fitness");
+        if (st != AsyncTokenState::active)
+            throw std::invalid_argument("BatchBayesOpt::tell stale, already-completed, or cancelled ProposalToken");
+        (void)try_tell(tok, score);
+    }
+
+    // Cancels a specific in-flight asynchronous ProposalToken:
+    // - Throws std::logic_error on mode conflict, std::invalid_argument on null/foreign/forged token.
+    // - Idempotent for already-cancelled, already-completed, or retired tokens (returns false, zero mutation).
+    // - For an active token: releases its slot, records cancellation in the retirement ring (blocking late replies),
+    //   deterministically re-queues its raw LHS index if it came from Phase 1, and returns true.
+    bool cancel(ProposalToken tok) {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::cancel cannot be called while an internal run() batch is pending");
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::cancel cannot be called while a synchronous external ask() batch is active");
+        const AsyncTokenState st = token_state(tok);
+        if (st == AsyncTokenState::invalid)
+            throw std::invalid_argument("BatchBayesOpt::cancel invalid, foreign, or forged ProposalToken");
+        if (st != AsyncTokenState::active) return false;
+
+        AsyncSlot& sl = async_slots_[tok.slot];
+        if (sl.from_lhs) push_lhs_retry(sl.lhs_raw_idx);
+        sl.active = false;
+        sl.from_lhs = false;
+        sl.is_fallback = false;
+        --async_in_flight_;
+        record_retired_token(tok, AsyncTokenState::cancelled);
+        ++async_cancellations;
+        return true;
+    }
+
+    // Cancels all currently in-flight asynchronous proposals in deterministic slot order and returns the count cancelled.
+    // Throws std::logic_error if internal run() or legacy sync ask() is active.
+    std::size_t cancel_all_async() {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::cancel_all_async cannot be called while an internal run() batch is pending");
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::cancel_all_async cannot be called while a synchronous external ask() batch is active");
+        std::size_t cancelled = 0;
+        for (std::size_t s = 0; s < max_in_flight_; ++s) {
+            AsyncSlot& sl = async_slots_[s];
+            if (!sl.active) continue;
+            if (sl.from_lhs) push_lhs_retry(sl.lhs_raw_idx);
+            const ProposalToken tok = sl.token;
+            sl.active = false;
+            sl.from_lhs = false;
+            sl.is_fallback = false;
+            --async_in_flight_;
+            record_retired_token(tok, AsyncTokenState::cancelled);
+            ++async_cancellations;
+            ++cancelled;
+        }
+        return cancelled;
+    }
+
+    // Legacy synchronous External Ask/Tell: proposes up to k_req <= batch_size pairwise-distinct candidates into batch_x_out,
+    // saving an internal immutable copy for strict ordered proposition-identity verification in tell()/tell_batch().
+    // Throws std::logic_error if an internal run() batch, sync ask() batch, or async proposal is active.
+    std::size_t ask(View<double> batch_x_out, std::size_t k_req, Budget* budget = nullptr) {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::ask cannot be called while an internal run() batch is pending");
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::ask called while an external batch is still active (call tell_batch or cancel_ask first)");
+        if (has_active_async())
+            throw std::logic_error("BatchBayesOpt::ask cannot be called while asynchronous proposals are in-flight");
+        if (k_req == 0) return 0;
+        const std::size_t need = detail::checked_mul(k_req, n_);
+        if (k_req > q_ || batch_x_out.size < need)
+            throw std::invalid_argument("BatchBayesOpt::ask invalid k_req or output buffer size");
+
+        const std::size_t prev_lhs = init_asked_;
+        const bool had_b = has_best_;
+        const double prev_b = best_score_;
+        bool from_lhs = false;
+        std::size_t from_retry_cnt = 0;
+        const std::size_t got = ask_internal(batch_x_out, k_req, budget, from_lhs, ext_lhs_slot_start_.data(), &from_retry_cnt);
+        if (got > 0) {
+            std::copy(batch_x_out.data, batch_x_out.data + got * n_, ext_batch_x_.data());
+            ext_active_ = true;
+            ext_from_lhs_ = from_lhs;
+            ext_k_ = got;
+            ext_received_ = 0;
+            ext_prev_init_asked_ = prev_lhs;
+            ext_lhs_from_retry_cnt_ = from_retry_cnt;
+            ext_had_best_ = had_b;
+            ext_prev_best_ = prev_b;
+        }
+        return got;
+    }
+
+    // Explicitly cancels an active synchronous external ask() batch:
+    // - Restores unreceived LHS slots (both retry-queue slots and raw LHS cursor) accurately, and finalizes
+    //   any accepted prefix as a completed partial batch.
+    void cancel_ask() noexcept {
+        if (!ext_active_) return;
+        rollback_ext_lhs_from(ext_received_);
+        if (ext_received_ > 0) {
+            finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
+        }
+        ext_active_ = false;
+        ext_from_lhs_ = false;
+        ext_k_ = 0;
+        ext_received_ = 0;
+        ext_lhs_from_retry_cnt_ = 0;
+        fallback_pending_ = 0;
+    }
+
+    // External coordinate observation ingestion (strong exception safety: validates bounds, finiteness & slot identity before mutation).
+    // - When an external ask() batch is active (R2-A01): x MUST bit-exactly match the next expected slot
+    //   (ext_received_) from ask(); out-of-order, repeated, foreign, or stale points throw std::invalid_argument
+    //   without mutating any state. Automatically finalizes the batch when all ext_k_ slots have been received.
+    // - When idle (R2-B02): ingests a free warm-start observation into the GP archive & incumbent without modifying
+    //   trust-region radius or batches_completed (consistent with idle tell_batch()).
+    // - Throws std::logic_error if an internal run()/run_parallel() batch or async proposals are active.
+    void tell(View<const double> x, double score) {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::tell cannot be called while an internal run() batch is pending");
+        if (has_active_async())
+            throw std::logic_error("BatchBayesOpt::tell(x, score) cannot be called while asynchronous proposals are in-flight; use tell(token, score)");
+        validate_point_in_bounds(x, "BatchBayesOpt::tell dimension mismatch");
+        if (!std::isfinite(score)) throw std::domain_error("nonfinite BatchBayesOpt fitness");
+        if (ext_active_) {
+            if (!coord_equal(x.data, ext_batch_x_.data() + ext_received_ * n_))
+                throw std::invalid_argument("BatchBayesOpt::tell observation does not match next active ask() slot");
+        }
+        commit_sample_validated(x, score);
+        ++external_observations;
+        if (ext_active_) {
+            ++ext_received_;
+            if (ext_received_ >= ext_k_) {
+                finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
+                ext_active_ = false;
+                ext_from_lhs_ = false;
+                ext_k_ = 0;
+                ext_received_ = 0;
+                ext_lhs_from_retry_cnt_ = 0;
+                fallback_pending_ = 0;
+            }
+        }
+    }
+
+    // Ingests k evaluated batch slots in strict order 0..k-1.
+    // Strong exception safety: checked size arithmetic + full bounds, finiteness, and active-proposal identity
+    // validation before mutating any state.
+    // - When an external ask() batch is active (R2-A01, R2-A02): requires ext_received_ == 0, k <= ext_k_, and bit-exact
+    //   match of every slot 0..k-1 against the active ask() proposal; rolls back any unreceived LHS suffix accurately
+    //   when k < ext_k_, updates trust-region radius via finish_batch(), and closes the batch.
+    // - When idle (R2-B02): pure warm-start archive ingestion identical to k idle tell() calls (no trust-region mutation
+    //   and no batches_completed increment).
+    void tell_batch(View<const double> batch_x, View<const double> batch_scores, std::size_t k) {
+        if (has_pending_internal())
+            throw std::logic_error("BatchBayesOpt::tell_batch cannot be called while an internal run() batch is pending");
+        if (has_active_async())
+            throw std::logic_error("BatchBayesOpt::tell_batch cannot be called while asynchronous proposals are in-flight");
+        if (k == 0) {
+            if (ext_active_)
+                throw std::logic_error("BatchBayesOpt::tell_batch(k=0) cannot close an active external batch; call cancel_ask()");
+            return;
+        }
+        if (k > max_tell_batch_)
+            throw std::invalid_argument("BatchBayesOpt::tell_batch exceeds maximum batch size (256)");
+        const std::size_t need = detail::checked_mul(k, n_);
+        if (batch_x.size < need || batch_scores.size < k)
+            throw std::invalid_argument("BatchBayesOpt::tell_batch buffer size mismatch");
+        if (ext_active_ && (ext_received_ != 0 || k > ext_k_))
+            throw std::logic_error("BatchBayesOpt::tell_batch count incompatible with active external batch");
+        for (std::size_t i = 0; i < k; ++i) {
+            View<const double> xi{batch_x.data + i * n_, n_};
+            validate_point_in_bounds(xi, "BatchBayesOpt::tell_batch dimension mismatch");
+            if (!std::isfinite(batch_scores[i])) throw std::domain_error("nonfinite BatchBayesOpt fitness");
+            if (ext_active_ && !coord_equal(xi.data, ext_batch_x_.data() + i * n_))
+                throw std::invalid_argument("BatchBayesOpt::tell_batch slot does not match active ask() proposal");
+        }
+        if (ext_active_) rollback_ext_lhs_from(k);
+        for (std::size_t i = 0; i < k; ++i) {
+            commit_sample_validated(View<const double>{batch_x.data + i * n_, n_}, batch_scores[i]);
+            ++external_observations;
+        }
+        if (ext_active_) {
+            finish_batch(ext_had_best_, ext_prev_best_, ext_from_lhs_);
+            ext_active_ = false;
+            ext_from_lhs_ = false;
+            ext_k_ = 0;
+            ext_received_ = 0;
+            ext_lhs_from_retry_cnt_ = 0;
+            fallback_pending_ = 0;
+        }
+    }
+
+    // Single-threaded deterministic run (strictly zero threads, zero hot-loop allocations; bit-exact across
+    // split work budgets; drains any already-evaluated valid prefix slots without consuming new budget ticks).
+    void run(Budget& budget) {
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::run cannot be called while an external ask() batch is active");
+        if (has_active_async())
+            throw std::logic_error("BatchBayesOpt::run cannot be called while asynchronous proposals are in-flight");
+        budget.reset_poll();
+        ensure_lhs();
+        drain_valid_internal_prefix();
+        while (!budget.stopped() || evaluations == 0) {
+            if (pending_done_ >= pending_k_) {
+                bool from_lhs = false;
+                const std::size_t k = ask_internal({batch_x_.data(), q_ * n_}, q_, (evaluations > 0) ? &budget : nullptr, from_lhs);
+                if (k == 0) return;
+                pending_k_ = k;
+                pending_done_ = 0;
+                pending_had_best_ = has_best_;
+                pending_prev_best_ = best_score_;
+                pending_from_lhs_ = from_lhs;
+                std::fill(batch_valid_.begin(), batch_valid_.begin() + k, 0);
+            }
+
+            while (pending_done_ < pending_k_) {
+                View<const double> xi{batch_x_.data() + pending_done_ * n_, n_};
+                if (batch_valid_[pending_done_]) {
+                    // Already evaluated successfully in an earlier interrupted wave: commit without re-evaluating!
+                    commit_sample_validated(xi, batch_scores_[pending_done_]);
+                    ++internal_evaluations;
+                    batch_valid_[pending_done_] = 0;
+                    ++pending_done_;
+                    continue;
+                }
+                if (evaluations == 0 && pending_done_ == 0) (void)budget.evaluation_tick();
+                else if (!budget.evaluation_tick()) return;
+                ++eval_attempts;
+                double sc = 0.0;
+                try {
+                    if constexpr (has_const_eval<ContinuousProblem>::value) {
+                        sc = invoke_eval_const(problem_, xi);
+                    } else {
+                        sc = problem_.evaluate(xi);
+                    }
+                } catch (...) {
+                    ++eval_failed;
+                    throw;
+                }
+                if (!std::isfinite(sc)) {
+                    ++eval_failed;
+                    throw std::domain_error("nonfinite BatchBayesOpt fitness");
+                }
+                ++eval_succeeded;
+                commit_sample_validated(xi, sc);
+                ++internal_evaluations;
+                ++pending_done_;
+            }
+
+            finish_batch(pending_had_best_, pending_prev_best_, pending_from_lhs_);
+            pending_k_ = 0;
+            pending_done_ = 0;
+            pending_from_lhs_ = false;
+            fallback_pending_ = 0;
+        }
+    }
+
+    // Parallel batch execution using a persistent reusable worker pool (requires thread-safe reentrant const Problem::evaluate).
+    // - Commits worker scores in strict deterministic slot order 0..k-1 and preserves pending batches across work splits:
+    //   produces BIT-FOR-BIT IDENTICAL ordered commit trajectories to run(Budget(work)) across any num_threads >= 1!
+    // - When cfg.persistent_worker_pool is true (default), lazily spawns the pool once and reuses it across subsequent
+    //   run_parallel() calls of matching worker count with zero thread spawns and zero heap allocations; call shutdown_pool()
+    //   to release worker threads early.
+    // - Under timed budgets (A03, R2-A04): reserves at most 1 parallel wave of <= min(remaining, effective_threads) slots
+    //   per deadline check; no new wave is reserved after deadline expiration is observed.
+    // - Under exceptions or nonfinite returns (A04, R2-B03): preserves all valid scores from the failed wave in
+    //   batch_valid_ and leaves the persistent pool quiescent and immediately reusable on resume.
+    void run_parallel(Budget& budget, std::size_t num_threads = 0) {
+        if (ext_active_)
+            throw std::logic_error("BatchBayesOpt::run_parallel cannot be called while an external ask() batch is active");
+        if (has_active_async())
+            throw std::logic_error("BatchBayesOpt::run_parallel cannot be called while asynchronous proposals are in-flight");
+        if (num_threads == 0) {
+            const unsigned hc = std::thread::hardware_concurrency();
+            num_threads = std::min<std::size_t>(q_, hc ? std::size_t(hc) : std::size_t(1));
+        }
+        if (num_threads <= 1 || q_ <= 1) {
+            run(budget);
+            return;
+        }
+        budget.reset_poll();
+        ensure_lhs();
+        drain_valid_internal_prefix();
+        if (budget.stopped() && evaluations > 0) return;
+        const std::size_t effective_threads = std::min(num_threads, q_);
+        const std::size_t n_workers = effective_threads - 1;
+        if (cfg_.persistent_worker_pool) {
+            if (!pool_ || pool_->worker_count() != n_workers) {
+                shutdown_pool();
+                pool_ = std::make_unique<BatchWorkerPool>(n_workers);
+                ++pool_spawns;
+            } else {
+                ++pool_reuses;
+            }
+            run_parallel_with_pool(budget, effective_threads, *pool_);
+        } else {
+            shutdown_pool();
+            BatchWorkerPool local_pool(n_workers);
+            ++pool_spawns;
+            run_parallel_with_pool(budget, effective_threads, local_pool);
+        }
+    }
+
     bool has_best() const noexcept { return has_best_; }
     bool gp_ready() const noexcept { return gp_.ready(); }
     std::size_t gp_fitted_size() const noexcept { return gp_.fitted_size(); }
     std::size_t batch_size() const noexcept { return q_; }
+    double trust_radius() const noexcept { return tr_radius_; }
     BatchDiversityMode diversity_mode() const noexcept { return effective_diversity_mode(); }
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept { return gp_.full_fits(); }
