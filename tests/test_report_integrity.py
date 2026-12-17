@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified mutation test suite verifying benchmarks/v6/report.py (live), benchmarks/v4/report.py (--frozen),
-benchmarks/v6_1/report.py (live), benchmarks/v6_2/report.py (live), and benchmarks/v7/report.py (live)
-catch tampering/staleness even under `python3 -O`."""
+benchmarks/v6_1/report.py (live), benchmarks/v6_2/report.py (live), benchmarks/v7/report.py (live),
+and benchmarks/v8_0a/report.py (live) catch tampering/staleness even under `python3 -O`."""
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -10,7 +10,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 def make_sandbox(td: Path) -> Path:
     sb = td / 'repo'
-    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v7', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v6_2', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
+    for rel in ('include', 'apps', 'tools', 'codingame', 'benchmarks/data', 'benchmarks/v8_0a', 'benchmarks/v7', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v6_2', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
     (sb / 'tests').mkdir(parents=True, exist_ok=True)
     for tfile in ('validate.py', 'test.cpp', 'audit_test.cpp', 'multitu_a.cpp', 'multitu_b.cpp'):
@@ -39,6 +39,13 @@ def run_v7_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+def run_v8_0a_check(sb: Path, optimize: bool = True, check_md: bool = False) -> subprocess.CompletedProcess:
+    cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v8_0a/report.py'), '--repo', str(sb), '--check']
+    if check_md:
+        cmd.append('--check-md')
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
 def run_v4_frozen_check(sb: Path, optimize: bool = True) -> subprocess.CompletedProcess:
     cmd = [sys.executable] + (['-O'] if optimize else []) + [str(sb / 'benchmarks/v4/report.py'), '--repo', str(sb), '--frozen', '--check']
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -61,6 +68,9 @@ def main() -> None:
             r7 = run_v7_check(sb, optimize=opt)
             if r7.returncode != 0:
                 raise SystemExit(f'Clean V7 baseline failed (optimize={opt}):\n{r7.stderr}')
+            r8a = run_v8_0a_check(sb, optimize=opt, check_md=True)
+            if r8a.returncode != 0:
+                raise SystemExit(f'Clean V8.0a baseline failed (optimize={opt}):\n{r8a.stderr}')
             r4 = run_v4_frozen_check(sb, optimize=opt)
             if r4.returncode != 0:
                 raise SystemExit(f'Clean V4 frozen baseline failed (optimize={opt}):\n{r4.stderr}')
@@ -1212,7 +1222,475 @@ def main() -> None:
             raise SystemExit(f'Authentic V7 zero-admissible samo_timed row was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v7_authentic_samo_timed_zero_admissible: PASS (R2-A03)')
 
-    print('All 112 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 33 V7 live) killed + 5 positive acceptance tests passed under python3 -O.')
+    # === PART 6: 44 V8.0a LIVE MUTATIONS + 3 POSITIVE ACCEPTANCE TESTS ===
+    # 1. Tampered V8.0a header on disk
+    def mut_v8a_hdr(sb: Path):
+        p = sb / 'include/ga/surrogate.hpp'
+        p.write_text(p.read_text() + '\n// v8.0a tampered\n')
+    expect_rejected(run_v8_0a_check, 'v8a_header_tamper', mut_v8a_hdr)
+
+    # 2. Tampered V8.0a qual.cpp on disk
+    def mut_v8a_qual(sb: Path):
+        p = sb / 'benchmarks/v8_0a/qual.cpp'
+        p.write_text(p.read_text() + '\n// qual tampered\n')
+    expect_rejected(run_v8_0a_check, 'v8a_qual_source_tamper', mut_v8a_qual)
+
+    # 3. Altered baseline_git_sha (not pinned v7.0.0 e8c2788)
+    def mut_v8a_base_sha(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['baseline_git_sha'] = '0' * 40
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wrong_baseline_git_sha', mut_v8a_base_sha)
+
+    # 4. Identical base_qual and opt_qual binary SHA-256 (baseline swap)
+    def mut_v8a_bin_swap(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['binaries_sha256']['base_qual'] = d['provenance']['binaries_sha256']['opt_qual']
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_binary_role_swap', mut_v8a_bin_swap)
+
+    # 5. Tampered baseline_headers_digest
+    def mut_v8a_base_hdrs(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['baseline_headers_digest'] = 'a' * 64
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wrong_baseline_headers_digest', mut_v8a_base_hdrs)
+
+    # 6. Non-zero loop allocations hidden in an interior GP ablation rep (F04)
+    def mut_v8a_gp_alloc(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['gp_ablation'][0]['variants']['v8_full']['reps'][2]['loop_allocations'] = 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_gp_ablation_nonzero_alloc', mut_v8a_gp_alloc)
+
+    # 7. Checksum divergence between mathematically equivalent models (v8_ard_full_ctrl vs v8_inc_scalar, A04/F04)
+    def mut_v8a_gp_ck(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['gp_ablation'][1]['variants']['v8_inc_scalar']['reps'][1]['checksum'] += 0.25
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_gp_ablation_checksum_drift', mut_v8a_gp_ck)
+
+    # 8. Forged GP ablation median inconsistent with raw per-rep records
+    def mut_v8a_gp_med(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['gp_ablation'][-1]['variants']['v8_full']['total_median_ms'] *= 0.5
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_gp_ablation_forged_median', mut_v8a_gp_med)
+
+    # 9. Tile-width sweep checksum divergence on B=16 vs scalar B=1 (C05)
+    def mut_v8a_tile_ck(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['tile_sweep'][-1]['reps'][0]['checksum'] += 1.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_tile_sweep_checksum_drift', mut_v8a_tile_ck)
+
+    # 10. Engine A/B tampered witness best_x (caught by pure-Python oracle, F02)
+    def mut_v8a_eng_wit(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['engines_ab'][0]['runs'][0]['opt']['best_x'][0] = 0.95
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_witness_tamper', mut_v8a_eng_wit)
+
+    # 11. Engine A/B independent real_eval_calls mismatch (F01)
+    def mut_v8a_eng_reval(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['engines_ab'][0]['runs'][0]['opt']['real_eval_calls'] += 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_real_eval_mismatch', mut_v8a_eng_reval)
+
+    # 12. Engine A/B nested seed mismatch vs pair seed (F03)
+    def mut_v8a_eng_seed(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['engines_ab'][0]['runs'][0]['opt']['seed'] += 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_nested_seed_mismatch', mut_v8a_eng_seed)
+
+    # 13. Engine A/B violated GP fit conservation (full + inc + noop != gp_fits, F03)
+    def mut_v8a_eng_fit_cons(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['engines_ab'][0]['runs'][0]['opt']['gp_incremental_fits'] += 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_gp_fit_conservation', mut_v8a_eng_fit_cons)
+
+    # 14. Engine A/B dominated point inserted into SA-MOEA/D Pareto front (F02)
+    def mut_v8a_eng_samo_dom(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        run = d['engines_ab'][-1]['runs'][0]['opt']
+        bad_x = [0.5, 1.0, 1.0, 1.0, 1.0, 1.0]
+        bad_f = [0.5, 10.0 * (1.0 - (0.05 ** 0.5))]
+        run['pareto_x'].append(bad_x)
+        run['pareto_f'].append(bad_f)
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_samo_dominated_front', mut_v8a_eng_samo_dom)
+
+    # 15. Engine A/B CBO feasible flag contradicting best_violation == 0 (F03)
+    def mut_v8a_eng_cbo_feas(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        cbo_row = next(r for r in d['engines_ab'] if r['engine'] == 'cbo')
+        cbo_row['runs'][0]['opt']['feasible'] = False
+        cbo_row['opt_feasible_count'] -= 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_engine_cbo_feasible_contradiction', mut_v8a_eng_cbo_feas)
+
+    # 16. ARD sweep witness tampering (A05/F02)
+    def mut_v8a_ard_wit(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['ard_sweep'][0]['cadences'][0]['runs'][0]['best_x'][0] = 1.99
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_ard_sweep_witness_tamper', mut_v8a_ard_wit)
+
+    # 17. Batch diversity W/T/L mismatch vs raw per-seed scores
+    def mut_v8a_div_wtl(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        w, t, l = d['batch_diversity_ab'][0]['schur_vs_prior_kernel_wtl']
+        d['batch_diversity_ab'][0]['schur_vs_prior_kernel_wtl'] = [w + 1, t, max(0, l - 1)]
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_batch_div_forged_wtl', mut_v8a_div_wtl)
+
+    # 18. Batch diversity forged deterministic bootstrap 95% CI (A01)
+    def mut_v8a_div_ci(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['batch_diversity_ab'][0]['schur_vs_prior_stats']['norm_paired_diff_ci95'][0] -= 0.15
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_batch_div_forged_bootstrap_ci', mut_v8a_div_ci)
+
+    # 19. Batch diversity zero intra-batch distance when post_lhs_batches > 0 (F03)
+    def mut_v8a_div_dist(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['batch_diversity_ab'][0]['modes']['posterior_schur']['runs'][0]['mean_min_norm_dist'] = 0.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_batch_div_zero_dist_nonzero_batches', mut_v8a_div_dist)
+
+    # 20. Batch diversity witness tampering (F02)
+    def mut_v8a_div_wit(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['batch_diversity_ab'][0]['modes']['prior_kernel']['runs'][0]['best_x'][0] = 0.01
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_batch_div_witness_tamper', mut_v8a_div_wit)
+
+    # 21. Constrained plateau witness tampering (F02)
+    def mut_v8a_plat_wit(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['constrained_plateau_ab'][0]['runs'][0]['opt_mixed']['best_x'][0] = 0.99
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_plateau_witness_tamper', mut_v8a_plat_wit)
+
+    # 22. Constrained plateau non-null first_feasible_eval on infeasible run
+    def mut_v8a_plat_ffe(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['constrained_plateau_adversarial'][-1]['runs'][0]['opt_pure']['first_feasible_eval'] = 12
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_plateau_infeasible_with_first_eval', mut_v8a_plat_ffe)
+
+    # 23. Timed reactivity causal violation (completed_before > started_before, A03)
+    def mut_v8a_tr_causal(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        run = d['timed_reactivity_ab'][0]['runs'][0]['opt']
+        run['completed_before_deadline'] = run['started_before_deadline'] + 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_timed_react_causal_violation', mut_v8a_tr_causal)
+
+    # 24. Wallclock >1 serial straddling evaluation violation (F06)
+    def mut_v8a_wc_straddle(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        run = d['equal_wallclock_ab'][0]['runs'][0]['opt']
+        run['completed_before_deadline'] = max(0, run['evaluations'] - 3)
+        run['completed_after_deadline'] = run['evaluations'] - run['completed_before_deadline']
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wallclock_straddle_violation', mut_v8a_wc_straddle)
+
+    # 25. Wallclock tampered admissible witness (F06)
+    def mut_v8a_wc_wit(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['equal_wallclock_ab'][0]['runs'][0]['opt']['admissible_x'][0] = 0.99
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wallclock_admissible_witness_tamper', mut_v8a_wc_wit)
+
+    # 26. Timed reactivity Schur forged total_started_after_deadline (A03)
+    def mut_v8a_tr_schur_sa(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['timed_reactivity_schur'][0]['total_started_after_deadline'] = 9
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_timed_react_schur_forged_sa', mut_v8a_tr_schur_sa)
+
+    # 27. Batch tie-break ablation mismatched cell identity (D02)
+    def mut_v8a_tb_id(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['batch_tiebreak_ablation'][0]['cells']['posterior_schur_tb1']['runs'][0]['tiebreak_override'] = 0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_tiebreak_cell_identity_mismatch', mut_v8a_tb_id)
+
+    # 28. Tampered docs/REPORT-V8-0a.md caught by --check-md
+    def mut_v8a_md(sb: Path):
+        p = sb / 'docs/REPORT-V8-0a.md'
+        p.write_text(p.read_text() + '\n<!-- tampered -->\n')
+    expect_rejected(lambda sb, optimize=True: run_v8_0a_check(sb, optimize=optimize, check_md=True),
+                    'v8a_report_md_out_of_sync', mut_v8a_md)
+
+    # 29. R2-D01: Forged nested budget_ms in timed_reactivity_ab
+    def mut_v8a_tr_nested_budget(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['timed_reactivity_ab'][0]['runs'][0]['opt']['budget_ms'] = 9.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_tr_nested_budget_mismatch', mut_v8a_tr_nested_budget)
+
+    # 30. R2-D01: Forged nested delay_us in equal_wallclock_ab
+    def mut_v8a_wc_nested_delay(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['equal_wallclock_ab'][0]['runs'][0]['opt']['delay_us'] = 250
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wc_nested_delay_mismatch', mut_v8a_wc_nested_delay)
+
+    # 31. R2-D01: Forged nested benchmark in equal_wallclock_ab
+    def mut_v8a_wc_nested_bench(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['equal_wallclock_ab'][0]['runs'][0]['opt']['benchmark'] = 'ackley10'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wc_nested_bench_mismatch', mut_v8a_wc_nested_bench)
+
+    # 32. R2-D01: Inverted optimization direction in equal_wallclock_ab
+    def mut_v8a_wc_inv_dir(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['equal_wallclock_ab'][0]['direction'] = 'max'
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wc_inverted_direction', mut_v8a_wc_inv_dir)
+
+    # 33. R2-D02: Tampered post-return final_x witness in equal_wallclock_ab
+    def mut_v8a_wc_final_wit(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['equal_wallclock_ab'][0]['runs'][0]['opt']['final_x'][0] = 0.99
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wc_final_witness_tamper', mut_v8a_wc_final_wit)
+
+    # 34. R2-D02: Post-return SA-MOEA/D all_pareto failing to dominate admissible_pareto
+    def mut_v8a_wc_samo_dom(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        row = next(r for r in d['equal_wallclock_ab'] if r['engine'] == 'sa_moead' and r['budget_ms'] == 50.0)
+        run = row['runs'][0]['opt']
+        # Replace all_pareto with single weak valid point [0.9, 1, 1, 1, 1, 1] -> f=(0.9, 7.0) => HV=0 < admissible HV
+        wx = [0.9, 1.0, 1.0, 1.0, 1.0, 1.0]
+        wf = [0.9, 10.0 * (1.0 - (0.09 ** 0.5))]
+        run['all_pareto_x'] = [wx]
+        run['all_pareto_f'] = [wf]
+        run['final_score'] = 0.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wc_samo_final_hv_below_admissible', mut_v8a_wc_samo_dom)
+
+    # 35. R2-D03: Physically impossible eval_ms > search_ms in equal_wallclock_ab
+    def mut_v8a_wc_eval_gt_search(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        run = d['equal_wallclock_ab'][0]['runs'][0]['opt']
+        run['eval_ms'] = float(run['search_ms']) * 3.0 + 5.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wc_eval_gt_search', mut_v8a_wc_eval_gt_search)
+
+    # 36. R2-D04: delta_real_eval_calls mismatch vs delta_engine_evaluations in timed_reactivity_ab
+    def mut_v8a_tr_delta_eval(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['timed_reactivity_ab'][0]['runs'][0]['opt']['delta_real_eval_calls'] += 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_tr_delta_eval_mismatch', mut_v8a_tr_delta_eval)
+
+    # 37. R2-D05: SA-MOEA/D recorded_admissible_evaluations mismatch vs completed_before_deadline
+    def mut_v8a_wc_rec_adm(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        row = next(r for r in d['equal_wallclock_ab'] if r['engine'] == 'sa_moead')
+        row['runs'][0]['opt']['recorded_admissible_evaluations'] += 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wc_samo_recorded_adm_mismatch', mut_v8a_wc_rec_adm)
+
+    # 38. R2-A01: Vacuous warm-screening run with delta_tiles_started == 0
+    def mut_v8a_warm_vacuous(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        run = d['warm_screening_ab'][0]['runs'][0]['opt']
+        run['delta_tiles_started'] = 0
+        run['delta_tiles_completed'] = 0
+        run['delta_tiles_cancelled'] = 0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_warm_screen_vacuous_zero_tiles', mut_v8a_warm_vacuous)
+
+    # 39. R2-A01: Warm-screening secretly performing a GP refit inside the timed window
+    def mut_v8a_warm_refit(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        run = d['warm_screening_ab'][0]['runs'][0]['opt']
+        run['delta_gp_fit_attempts'] = 1
+        run['delta_gp_fits'] = 1
+        run['delta_gp_full_fits'] = 1
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_warm_screen_hidden_refit', mut_v8a_warm_refit)
+
+    # 40. R2-B02: Mid-append per-probe drift (cancelling error in aggregate checksum, caught by probe parity!)
+    def mut_v8a_probe_drift(sb: Path):
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location('v8_0a_report', REPO / 'benchmarks/v8_0a/report.py')
+        _v8rep = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_v8rep)
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        rec = d['gp_ablation'][0]['variants']['v8_inc_scalar']['reps'][0]
+        rec['probe_mid_mu'][0] += 1e-6
+        rec['probe_mid_mu'][1] -= 1e-6  # cancels in aggregate sum, caught strictly by per-probe parity!
+        rec['probe_bit_digest'] = _v8rep.fnv1a_double_bits_py([
+            rec['probe_mid_mu'], rec['probe_mid_var'], rec['probe_fin_mu'], rec['probe_fin_var'],
+        ])
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_gp_ablation_per_probe_drift', mut_v8a_probe_drift)
+
+    # 41. P1 #2: Nulling final_score / final_feasible on non-empty equal_wallclock_ab run to evade post-return check
+    def mut_v8a_wc_null_final(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        run = d['equal_wallclock_ab'][0]['runs'][0]['opt']
+        run['final_score'] = None
+        run['final_feasible'] = False
+        run.pop('final_x', None)
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_wc_null_final_evasion', mut_v8a_wc_null_final)
+
+    # 42. P1 #3: Overshoot erasure by forging search_ms = 0.0 on warm_screening_ab
+    def mut_v8a_warm_erase_ov(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        row = d['warm_screening_ab'][3]  # bo_m M=2048
+        for x in row['runs']:
+            x['base']['search_ms'] = 0.0
+            x['base']['eval_ms'] = 0.0
+            x['base']['overshoot_ms'] = 0.0
+        row['base_median_overshoot_ms'] = 0.0
+        row['base_max_overshoot_ms'] = 0.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_warm_screen_overshoot_erasure', mut_v8a_warm_erase_ov)
+
+    # 43. P2 #8: Forged Schur updates on warm_screening_schur run with zero selection entries
+    def mut_v8a_schur_forged_upd(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        row = next(r for r in d['warm_screening_schur'] if r['param'] == 256 and r['budget_ms'] == 0.1)
+        row['runs'][0]['delta_schur_updates_started'] = 100
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_warm_schur_forged_updates', mut_v8a_schur_forged_upd)
+
+    # 44. P2 #9: Negative search_ms in ard_sweep
+    def mut_v8a_ard_neg_ms(sb: Path):
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        d['ard_sweep'][0]['cadences'][0]['runs'][0]['search_ms'] = -1.0
+        p.write_text(json.dumps(d))
+    expect_rejected(run_v8_0a_check, 'v8a_ard_sweep_negative_search_ms', mut_v8a_ard_neg_ms)
+
+    # Positive integrity check 6 (V8.0a): authentic unfavorable 0/10 feasible plateau row with valid infeasible witnesses MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        row = d['constrained_plateau_ab'][1]  # mixed_plateau_4d
+        inf_x = [0.8, 0.8, 0.8, 0.8]
+        inf_g = [1.0, 0.8 - 0.36, 0.8 - 0.36]
+        inf_viol = sum(inf_g)
+        inf_obj = sum((v - 0.2) ** 2 for v in inf_x)
+        for x in row['runs']:
+            s = x['opt_mixed']
+            s['feasible'] = False
+            s['first_feasible_eval'] = None
+            s['best_x'] = inf_x
+            s['best_g'] = inf_g
+            s['best_violation'] = inf_viol
+            s['best_score'] = inf_obj
+        row['opt_mixed_feasible_count'] = 0
+        row['opt_mixed_median_first_feasible_eval'] = None
+        p.write_text(json.dumps(d))
+        r_ok = run_v8_0a_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic unfavorable V8.0a 0/10 plateau row was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v8a_authentic_zero_feasible_plateau_row: PASS (integrity != forced wins)')
+
+    # Positive integrity check 7 (V8.0a, F03): legitimate post_lhs_batches == 0 with mean_min_norm_dist == 0.0 MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        md = d['batch_diversity_ab'][0]['modes']['prior_kernel']
+        for x in md['runs']:
+            x['post_lhs_batches'] = 0
+            x['mean_min_norm_dist'] = 0.0
+        md['mean_min_norm_dist'] = 0.0
+        p.write_text(json.dumps(d))
+        r_ok = run_v8_0a_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic V8.0a post_lhs_batches==0 row was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v8a_authentic_zero_post_lhs_batches: PASS (F03)')
+
+    # Positive integrity check 8 (V8.0a, F06/R2-D03): authentic missing-admissible equal_wallclock_ab row (0 completed before deadline) MUST BE ACCEPTED!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v8_0a/results.json'
+        d = json.loads(p.read_text())
+        row = d['equal_wallclock_ab'][0]
+        for x in row['runs']:
+            s = x['opt']
+            s['evaluations'] = 1
+            s['real_eval_calls'] = 1
+            s['started_before_deadline'] = 1
+            s['started_after_deadline'] = 0
+            s['completed_before_deadline'] = 0
+            s['completed_after_deadline'] = 1
+            s['search_ms'] = float(row['budget_ms']) + 0.05
+            s['eval_ms'] = 0.05
+            s['overshoot_ms'] = 0.05
+            s['total_ms'] = float(s['build_ms']) + float(s['search_ms']) + float(s['extract_ms'])
+            s['has_admissible'] = False
+            s['admissible_feasible'] = False
+            s['admissible_score'] = None
+            s['admissible_violation'] = None
+            s.pop('admissible_x', None)
+        row['opt_admissible_feasible_count'] = 0
+        row['opt_median_admissible_score'] = None
+        row['opt_median_completed_before'] = 0.0
+        row['opt_total_started_after_deadline'] = 0
+        row['opt_max_overshoot_ms'] = 0.05
+        p.write_text(json.dumps(d))
+        r_ok = run_v8_0a_check(sb, optimize=True)
+        if r_ok.returncode != 0:
+            raise SystemExit(f'Authentic V8.0a missing-admissible wallclock row was wrongly rejected:\n{r_ok.stderr}')
+        print('[ACCEPTED] v8a_authentic_missing_admissible_wallclock: PASS (F06)')
+
+    print('All 156 report integrity mutations (30 V5+V6 live + 13 V4 frozen + 20 V6.1 live + 16 V6.2 live + 33 V7 live + 44 V8.0a live) killed + 8 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':
