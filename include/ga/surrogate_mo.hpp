@@ -134,6 +134,9 @@ public:
     std::uint64_t gp_fit_failures_ = 0;
     std::uint64_t abandoned_steps = 0;
     std::uint64_t fallback_evals = 0;
+    std::uint64_t tiles_started = 0;
+    std::uint64_t tiles_completed = 0;
+    std::uint64_t tiles_cancelled = 0;
 
     SurrogateMoeaD(ContinuousMultiObjProblem& problem, std::uint64_t seed, SurrogateMoeadConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed),
@@ -394,12 +397,15 @@ public:
                                 break;
                             }
                             const double wj = (wi[j] < 1e-6) ? 1e-6 : wi[j];
+                            ++tiles_started;
                             if (!gps_[j].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
                                                               {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
                                                               block_q_, &budget)) {
+                                ++tiles_cancelled;
                                 aborted_screen = true;
                                 break;
                             }
+                            ++tiles_completed;
                             surrogate_queries += b_cnt;
                             for (std::size_t b = 0; b < b_cnt; ++b) {
                                 const double lcb_j = RankGpModel::lcb_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), cfg_.lcb_kappa);
@@ -469,6 +475,8 @@ public:
 
     std::size_t population_size() const noexcept { return init_done_; }
     std::size_t num_objectives() const noexcept { return m_; }
+    bool gp_ready() const noexcept { return all_gps_ready(); }
+    std::size_t gp_fitted_size() const noexcept { return gps_.empty() ? 0 : gps_[0].fitted_size(); }
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept {
         std::uint64_t tot = 0;

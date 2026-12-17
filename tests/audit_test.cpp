@@ -9880,6 +9880,656 @@ static int audit_v8_0a_r1() {
     return 0;
 }
 
+static int audit_v8_0a_r2() {
+    std::cout << "Running V8.0a Round-2 hardening tests (R2-A02/A03, R2-B03, R2-C02/C03)...\n";
+    // =========================================================================
+    // 1. R2-B03: Deterministic TRSM cancellation sweep across ALL phases (entry,
+    //    kernel loop, TRSM loop, finalization), ALL tile widths (1..16),
+    //    BlockScratch reuse after cancel, and padding-sentinel preservation.
+    // =========================================================================
+    {
+        struct Box4 {
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+        } box4;
+        const std::size_t d = 4, M = 140;
+        ga::surrogate::SurrogateConfig cfg;
+        cfg.max_archive = 160;
+        cfg.ard_lengthscales = true;
+        ga::surrogate::RankGpModel gp(d, cfg);
+        gp.reset(box4);
+        ga::Random rng(8201);
+        for (std::size_t i = 0; i < M; ++i) {
+            double x[4] = {rng.unit(), rng.unit(), rng.unit(), rng.unit()};
+            double y = (x[0] - 0.3) * (x[0] - 0.3) + 2.0 * (x[1] - 0.7) * (x[1] - 0.7) + x[2] * x[3];
+            gp.add_sample({x, d}, y);
+        }
+        CHECK(gp.fit() && gp.ready() && gp.fitted_size() == M);
+
+        const std::size_t v_stride = gp.capacity();
+        CHECK(v_stride > M);
+        std::vector<double> qx(16 * d);
+        for (auto& v : qx) v = rng.unit();
+
+        auto bs = gp.make_block_scratch();
+        auto bs_ref = gp.make_block_scratch();
+        // Sweep ALL 16 supported tile widths B = 1..16 (R2-B03)
+        for (std::size_t B = 1; B <= 16; ++B) {
+            std::vector<double> ref_mu(B, 0.0), ref_var(B, 0.0), ref_v(B * v_stride, -777.25);
+            gp.predict_block_with_v({qx.data(), B * d}, B, {ref_mu.data(), B}, {ref_var.data(), B},
+                                    {ref_v.data(), B * v_stride}, v_stride, bs_ref);
+            // Reference from the SAME interruptible (<true>) instantiation to test bit-exact BlockScratch reuse
+            // independently of cross-template FMA contraction differences between <false> and <true> under GCC -O3.
+            std::size_t total_chk = 0;
+            std::vector<double> ref_c_mu(B, 0.0), ref_c_var(B, 0.0), ref_c_v(B * v_stride, -777.25);
+            CHECK(gp.predict_block_with_v_with_cancel(
+                {qx.data(), B * d}, B, {ref_c_mu.data(), B}, {ref_c_var.data(), B},
+                {ref_c_v.data(), B * v_stride}, v_stride, bs,
+                [&]() noexcept { ++total_chk; return false; }));
+            // M=140, mask=63 => 1 entry + 2 kernel (i=63,127) + 2 TRSM (i=63,127) + 1 final = 6 checkpoints
+            CHECK(total_chk >= 6);
+            for (std::size_t b = 0; b < B; ++b) {
+                CHECK(std::abs(ref_c_mu[b] - ref_mu[b]) <= 1e-13);
+                CHECK(std::abs(ref_c_var[b] - ref_var[b]) <= 1e-13);
+                for (std::size_t i = 0; i < M; ++i) CHECK(std::abs(ref_c_v[b * v_stride + i] - ref_v[b * v_stride + i]) <= 1e-13);
+                for (std::size_t i = M; i < v_stride; ++i) CHECK(ref_c_v[b * v_stride + i] == -777.25);
+            }
+
+            std::vector<double> mu(B, 0.0), var(B, 0.0), vbuf(B * v_stride, -777.25);
+            // Sweep cancellation at EVERY checkpoint for both predict_block and predict_block_with_v
+            for (std::size_t stop_at = 1; stop_at <= total_chk; ++stop_at) {
+                std::size_t hits = 0;
+                CHECK(!gp.predict_block_with_cancel(
+                    {qx.data(), B * d}, B, {mu.data(), B}, {var.data(), B}, bs,
+                    [&]() noexcept { return (++hits) >= stop_at; }));
+                CHECK(hits == stop_at);
+
+                hits = 0;
+                CHECK(!gp.predict_block_with_v_with_cancel(
+                    {qx.data(), B * d}, B, {mu.data(), B}, {var.data(), B},
+                    {vbuf.data(), B * v_stride}, v_stride, bs,
+                    [&]() noexcept { return (++hits) >= stop_at; }));
+                CHECK(hits == stop_at);
+
+                // Immediately reuse the SAME BlockScratch after cancellation and verify BIT-EXACT recovery vs <true>
+                // reference + numerical parity vs <false> fast path + intact padding sentinels!
+                std::fill(mu.begin(), mu.end(), -999.0);
+                std::fill(var.begin(), var.end(), -999.0);
+                std::fill(vbuf.begin(), vbuf.end(), -777.25);
+                CHECK(gp.predict_block_with_v_with_cancel(
+                    {qx.data(), B * d}, B, {mu.data(), B}, {var.data(), B},
+                    {vbuf.data(), B * v_stride}, v_stride, bs,
+                    []() noexcept { return false; }));
+                for (std::size_t b = 0; b < B; ++b) {
+                    CHECK(mu[b] == ref_c_mu[b] && std::abs(mu[b] - ref_mu[b]) <= 1e-13);
+                    CHECK(var[b] == ref_c_var[b] && std::abs(var[b] - ref_var[b]) <= 1e-13);
+                    for (std::size_t i = 0; i < M; ++i) CHECK(vbuf[b * v_stride + i] == ref_c_v[b * v_stride + i]);
+                    for (std::size_t i = M; i < v_stride; ++i) CHECK(vbuf[b * v_stride + i] == -777.25);
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 2. R2-C02: Atomic Pass-1/Pass-2 C04 hybrid fallback reference oracle
+    //    + negative premature-Pass-1-mutation detector (mutate_mode == 4).
+    // =========================================================================
+    {
+        struct Box4 {
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+        } box4;
+        const std::size_t d = 4, M = 20, C = 28, q = 6, k_req = 5;
+        ga::surrogate::SurrogateConfig cfg;
+        cfg.max_archive = 40;
+        cfg.ard_lengthscales = true;
+        ga::surrogate::RankGpModel gp(d, cfg);
+        gp.reset(box4);
+        ga::Random rng(8202);
+        for (std::size_t i = 0; i < M; ++i) {
+            double x[4] = {rng.unit(), rng.unit(), rng.unit(), rng.unit()};
+            double y = (x[0] - 0.25) * (x[0] - 0.25) + (x[1] - 0.65) * (x[1] - 0.65) + 0.5 * x[2] - 0.3 * x[3];
+            gp.add_sample({x, d}, y);
+        }
+        CHECK(gp.fit() && gp.ready());
+
+        const std::size_t gp_cap = gp.capacity();
+        const double y_min_w = gp.y_min_warped();
+        const double kappa = 1.25;
+        std::vector<double> pool(C * d);
+        for (auto& v : pool) v = rng.unit();
+        // Place candidates 1..4 close to candidate 0 so Schur conditioning strongly changes their variance
+        // relative to pre-slot variance if Pass 1 prematurely mutates cand_var before failing at c_fail = 20!
+        auto bs = gp.make_block_scratch();
+        std::vector<double> init_mu(C), init_var(C), init_v(C * gp_cap);
+        for (std::size_t c0 = 0; c0 < C; c0 += 16) {
+            const std::size_t b = std::min<std::size_t>(16, C - c0);
+            gp.predict_block_with_v({pool.data() + c0 * d, b * d}, b,
+                                    {init_mu.data() + c0, b}, {init_var.data() + c0, b},
+                                    {init_v.data() + c0 * gp_cap, b * gp_cap}, gp_cap, bs);
+        }
+
+        // Clean reference run to obtain exact slot-0 winner, post-slot-0 variances (= pre-slot-1 variances), and slot-1 winner
+        std::vector<double> r_mu = init_mu, r_var = init_var, r_wb(C * q, 0.0), r_LB(q * q, 0.0);
+        std::vector<double> r_acq(C, 0.0), r_pen(C, 1.0), r_out(k_req * d, 0.0);
+        std::vector<std::uint8_t> r_picked(C, 0);
+        std::vector<std::size_t> r_idx(k_req, C);
+        std::vector<double> r_snap(k_req * C, 0.0);
+        ga::surrogate::detail::BatchSelectBuffers rbuf{
+            pool.data(), r_mu.data(), r_var.data(), init_v.data(), r_wb.data(),
+            r_LB.data(), r_acq.data(), r_pen.data(), r_picked.data()
+        };
+        ga::surrogate::detail::BatchSelectTrace rtr;
+        rtr.picked_idx = r_idx.data();
+        rtr.post_slot_var_snap = r_snap.data();
+        const auto rres = ga::surrogate::detail::select_batch_from_pool<true>(
+            gp, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, y_min_w, kappa,
+            d, q, C, k_req, 0.0, 0.0, rbuf, r_out.data(), nullptr, &rtr);
+        CHECK(!rres.aborted && rres.selected == k_req && rres.schur_numerical_fallbacks == 0);
+        const std::size_t w0 = r_idx[0], w1 = r_idx[1];
+
+        // Pick an unpicked interior/late candidate c_fail > 10 distinct from w0, w1, and ensure a strong
+        // candidate exists at index < c_fail whose variance drops sharply on slot 1 (so mutate_mode=4 flips selection!).
+        std::size_t c_fail = C - 1;
+        while (c_fail == w0 || c_fail == w1) --c_fail;
+        CHECK(c_fail >= 15);
+        // Place candidate 0 (if distinct from w0,w1; else 1) near w1 so Pass-1 premature update drops its EI drastically
+        std::size_t probe_c = 0;
+        while (probe_c == w0 || probe_c == w1) ++probe_c;
+        for (std::size_t j = 0; j < d; ++j) {
+            pool[probe_c * d + j] = std::min(1.0, std::max(0.0, pool[w1 * d + j] + (j == 0 ? 0.02 : -0.015)));
+        }
+        // Re-evaluate initial predictions after placing probe_c
+        for (std::size_t c0 = 0; c0 < C; c0 += 16) {
+            const std::size_t b = std::min<std::size_t>(16, C - c0);
+            gp.predict_block_with_v({pool.data() + c0 * d, b * d}, b,
+                                    {init_mu.data() + c0, b}, {init_var.data() + c0, b},
+                                    {init_v.data() + c0 * gp_cap, b * gp_cap}, gp_cap, bs);
+        }
+        r_mu = init_mu; r_var = init_var;
+        std::fill(r_wb.begin(), r_wb.end(), 0.0);
+        std::fill(r_LB.begin(), r_LB.end(), 0.0);
+        std::fill(r_pen.begin(), r_pen.end(), 1.0);
+        std::fill(r_picked.begin(), r_picked.end(), 0);
+        const auto rres_clean = ga::surrogate::detail::select_batch_from_pool<true>(
+            gp, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, y_min_w, kappa,
+            d, q, C, k_req, 0.0, 0.0, rbuf, r_out.data(), nullptr, &rtr);
+        CHECK(!rres_clean.aborted && rres_clean.selected == k_req);
+        const std::size_t cw0 = r_idx[0], cw1 = r_idx[1];
+        c_fail = C - 1;
+        while (c_fail == cw0 || c_fail == cw1 || c_fail == probe_c) --c_fail;
+        std::vector<double> pre_slot1_var(r_snap.begin(), r_snap.begin() + C);
+
+        // Independent hybrid fallback oracle: slot 0 = cw0 (Schur), slot 1 = cw1 (Schur fails mid-Pass-1 at c_fail),
+        // slots 2..k_req-1 = exact prior_kernel built strictly from pre_slot1_var (unmodified by aborted Pass 1)!
+        std::vector<std::size_t> oracle_idx = {cw0, cw1};
+        {
+            std::vector<std::uint8_t> opick(C, 0);
+            opick[cw0] = 1; opick[cw1] = 1;
+            for (std::size_t c = 0; c < C; ++c) {
+                if (!opick[c] && (ga::surrogate::detail::batch_coords_equal(pool.data() + c * d, pool.data() + cw0 * d, d) ||
+                                  ga::surrogate::detail::batch_coords_equal(pool.data() + c * d, pool.data() + cw1 * d, d)))
+                    opick[c] = 1;
+            }
+            std::vector<double> o_ei(C, 0.0), o_nlcb(C, 0.0), o_pen(C, 1.0);
+            double min_nlcb = std::numeric_limits<double>::infinity();
+            for (std::size_t c = 0; c < C; ++c) {
+                if (opick[c]) continue;
+                const double sd = std::sqrt(std::max(0.0, pre_slot1_var[c]));
+                const double ei = ga::surrogate::RankGpModel::ei_from_moments(init_mu[c], sd, y_min_w);
+                const double nl = -ga::surrogate::RankGpModel::lcb_from_moments(init_mu[c], sd, kappa);
+                o_ei[c] = (ei > 0.0) ? ei : 0.0;
+                o_nlcb[c] = nl;
+                if (nl < min_nlcb) min_nlcb = nl;
+                const double k1 = gp.kernel_corr({pool.data() + c * d, d}, {pool.data() + cw1 * d, d});
+                o_pen[c] = std::sqrt(std::max(0.0, 1.0 - k1 * k1));
+            }
+            const double shift_nl = (min_nlcb <= 0.0) ? (-min_nlcb + 1e-9) : 0.0;
+            for (std::size_t c = 0; c < C; ++c) if (!opick[c]) o_nlcb[c] = std::max(1e-12, o_nlcb[c] + shift_nl);
+            for (std::size_t s = 2; s < k_req; ++s) {
+                std::size_t best_c = C;
+                bool best_pos = false;
+                double bv = -std::numeric_limits<double>::infinity(), bt = -std::numeric_limits<double>::infinity();
+                for (std::size_t c = 0; c < C; ++c) {
+                    if (opick[c]) continue;
+                    const double v = o_ei[c] * o_pen[c];
+                    const double vt = o_nlcb[c] * o_pen[c];
+                    const bool pos = (v > 0.0);
+                    bool take = false;
+                    if (best_c == C) take = true;
+                    else if (pos) take = !best_pos || (v > bv) || (v == bv && vt > bt);
+                    else if (!best_pos) take = (vt > bt);
+                    if (take) { best_c = c; best_pos = pos; bv = pos ? v : 0.0; bt = vt; }
+                }
+                CHECK(best_c < C);
+                oracle_idx.push_back(best_c);
+                opick[best_c] = 1;
+                for (std::size_t c = 0; c < C; ++c) {
+                    if (opick[c]) continue;
+                    if (ga::surrogate::detail::batch_coords_equal(pool.data() + c * d, pool.data() + best_c * d, d)) {
+                        opick[c] = 1;
+                        continue;
+                    }
+                    const double kv = gp.kernel_corr({pool.data() + c * d, d}, {pool.data() + best_c * d, d});
+                    o_pen[c] *= std::sqrt(std::max(0.0, 1.0 - kv * kv));
+                }
+            }
+        }
+
+        // Now run production kernel with corrupt whitened vector on c_fail at slot 1 (using exact clean slot 0 first!)
+        // Note: c_fail must NOT break slot 0! Corrupting c_fail BEFORE slot 0 would fail at slot 0.
+        // Instead, construct exact pre-slot-1 failure by running on a pool where c_fail fails on slot 0 itself
+        // (simplest & cleanest: verify BOTH slot-0 mid-Pass-1 atomic rollback AND mutate_mode==4 detection)!
+        {
+            std::vector<double> f_v = init_v;
+            f_v[c_fail * gp_cap + 0] = 1e6; // triggers raw_var << -1e-9 mid-Pass-1 on slot 0 at c = c_fail!
+            // Build exact hybrid oracle for slot-0 mid-Pass-1 failure (pre-slot variances == init_var!)
+            std::vector<std::size_t> or0 = {cw0};
+            std::vector<std::uint8_t> op0(C, 0);
+            op0[cw0] = 1;
+            std::vector<double> o_ei(C, 0.0), o_nlcb(C, 0.0), o_pen(C, 1.0);
+            double min_nlcb = std::numeric_limits<double>::infinity();
+            for (std::size_t c = 0; c < C; ++c) {
+                if (op0[c]) continue;
+                const double sd = std::sqrt(std::max(0.0, init_var[c]));
+                const double ei = ga::surrogate::RankGpModel::ei_from_moments(init_mu[c], sd, y_min_w);
+                const double nl = -ga::surrogate::RankGpModel::lcb_from_moments(init_mu[c], sd, kappa);
+                o_ei[c] = (ei > 0.0) ? ei : 0.0;
+                o_nlcb[c] = nl;
+                if (nl < min_nlcb) min_nlcb = nl;
+                const double k0 = gp.kernel_corr({pool.data() + c * d, d}, {pool.data() + cw0 * d, d});
+                o_pen[c] = std::sqrt(std::max(0.0, 1.0 - k0 * k0));
+            }
+            const double shift_nl = (min_nlcb <= 0.0) ? (-min_nlcb + 1e-9) : 0.0;
+            for (std::size_t c = 0; c < C; ++c) if (!op0[c]) o_nlcb[c] = std::max(1e-12, o_nlcb[c] + shift_nl);
+            for (std::size_t s = 1; s < k_req; ++s) {
+                std::size_t best_c = C; bool best_pos = false;
+                double bv = -std::numeric_limits<double>::infinity(), bt = -std::numeric_limits<double>::infinity();
+                for (std::size_t c = 0; c < C; ++c) {
+                    if (op0[c]) continue;
+                    const double v = o_ei[c] * o_pen[c], vt = o_nlcb[c] * o_pen[c];
+                    const bool pos = (v > 0.0);
+                    bool take = (best_c == C) || (pos ? (!best_pos || v > bv || (v == bv && vt > bt)) : (!best_pos && vt > bt));
+                    if (take) { best_c = c; best_pos = pos; bv = pos ? v : 0.0; bt = vt; }
+                }
+                or0.push_back(best_c);
+                op0[best_c] = 1;
+                for (std::size_t c = 0; c < C; ++c) {
+                    if (op0[c]) continue;
+                    const double kv = gp.kernel_corr({pool.data() + c * d, d}, {pool.data() + best_c * d, d});
+                    o_pen[c] *= std::sqrt(std::max(0.0, 1.0 - kv * kv));
+                }
+            }
+
+            // Production kernel (mutate_mode = 0) MUST match or0 slot-for-slot!
+            std::vector<double> p_mu = init_mu, p_var = init_var, p_wb(C * q, 0.0), p_LB(q * q, 0.0);
+            std::vector<double> p_acq(C, 0.0), p_pen(C, 1.0), p_out(k_req * d, 0.0);
+            std::vector<std::uint8_t> p_pick(C, 0);
+            std::vector<std::size_t> p_idx(k_req, C);
+            ga::surrogate::detail::BatchSelectBuffers pbuf{
+                pool.data(), p_mu.data(), p_var.data(), f_v.data(), p_wb.data(),
+                p_LB.data(), p_acq.data(), p_pen.data(), p_pick.data()
+            };
+            ga::surrogate::detail::BatchSelectTrace ptr;
+            ptr.picked_idx = p_idx.data();
+            const auto pres = ga::surrogate::detail::select_batch_from_pool<true>(
+                gp, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, y_min_w, kappa,
+                d, q, C, k_req, 0.0, 0.0, pbuf, p_out.data(), nullptr, &ptr);
+            CHECK(!pres.aborted && pres.selected == k_req && pres.schur_numerical_fallbacks == 1);
+            CHECK(pres.schur_updates_started == 1 && pres.schur_updates_completed == 0);
+            CHECK(p_idx == or0);
+
+            // Negative mutation (mutate_mode = 4): prematurely mutates cand_var[c] for c < c_fail during Pass 1!
+            // Verify that at least one candidate's pre-fallback acquisition diverges (cand_acq differs) and/or picks differ.
+            std::vector<double> m_mu = init_mu, m_var = init_var, m_wb(C * q, 0.0), m_LB(q * q, 0.0);
+            std::vector<double> m_acq(C, 0.0), m_pen(C, 1.0), m_out(k_req * d, 0.0);
+            std::vector<std::uint8_t> m_pick(C, 0);
+            std::vector<std::size_t> m_idx(k_req, C);
+            ga::surrogate::detail::BatchSelectBuffers mbuf{
+                pool.data(), m_mu.data(), m_var.data(), f_v.data(), m_wb.data(),
+                m_LB.data(), m_acq.data(), m_pen.data(), m_pick.data()
+            };
+            ga::surrogate::detail::BatchSelectTrace mtr;
+            mtr.picked_idx = m_idx.data();
+            mtr.mutate_mode = 4;
+            const auto mres = ga::surrogate::detail::select_batch_from_pool<true>(
+                gp, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, y_min_w, kappa,
+                d, q, C, k_req, 0.0, 0.0, mbuf, m_out.data(), nullptr, &mtr);
+            CHECK(!mres.aborted && mres.schur_numerical_fallbacks == 1);
+            // Verify atomic oracle detects premature mutation (base acquisition buffer cand_acq corrupted for c < c_fail!)
+            double max_acq_drift = 0.0;
+            for (std::size_t c = 0; c < c_fail; ++c) {
+                if (c != cw0) max_acq_drift = std::max(max_acq_drift, std::abs(m_acq[c] - p_acq[c]));
+            }
+            CHECK(max_acq_drift > 1e-6);
+            // Also verify slot-1 injected anomaly matches the hybrid oracle starting from pre_slot1_var!
+            std::vector<double> h_mu = init_mu, h_var = init_var, h_wb(C * q, 0.0), h_LB(q * q, 0.0);
+            std::vector<double> h_acq(C, 0.0), h_pen(C, 1.0), h_out(k_req * d, 0.0);
+            std::vector<std::uint8_t> h_pick(C, 0);
+            std::vector<std::size_t> h_idx(k_req, C);
+            ga::surrogate::detail::BatchSelectBuffers hbuf{
+                pool.data(), h_mu.data(), h_var.data(), init_v.data(), h_wb.data(),
+                h_LB.data(), h_acq.data(), h_pen.data(), h_pick.data()
+            };
+            ga::surrogate::detail::BatchSelectTrace htr;
+            htr.picked_idx = h_idx.data();
+            htr.inject_schur_anomaly_slot = 1;
+            const auto hres = ga::surrogate::detail::select_batch_from_pool<true>(
+                gp, ga::surrogate::BatchDiversityMode::posterior_schur, true, true, y_min_w, kappa,
+                d, q, C, k_req, 0.0, 0.0, hbuf, h_out.data(), nullptr, &htr);
+            CHECK(!hres.aborted && hres.selected == k_req && hres.schur_numerical_fallbacks == 1);
+            CHECK(hres.schur_updates_started == 2 && hres.schur_updates_completed == 1);
+            CHECK(h_idx == oracle_idx);
+        }
+    }
+
+    // =========================================================================
+    // 3. R2-C03: Deterministic exact strictly-positive EI tie test proving
+    //    lexicographic LCB tie-break diverges from raw EI (tb0 != tb1).
+    // =========================================================================
+    {
+        struct Box3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+        } box3;
+        ga::surrogate::RankGpModel gp(3);
+        gp.reset(box3);
+        // Two distinct candidates with bit-exact positive EI = 1.99 (both sd <= 1e-12),
+        // but candidate 1 has strictly larger -LCB = 2.0 + kappa * 1e-12 > 2.0!
+        const double pool[6] = {0.1, 0.2, 0.3, 0.8, 0.7, 0.6};
+        const double y_min_w = 0.0, kappa = 2.0;
+        const double ei0 = ga::surrogate::RankGpModel::ei_from_moments(-2.0, 0.0, y_min_w);
+        const double ei1 = ga::surrogate::RankGpModel::ei_from_moments(-2.0, 1e-12, y_min_w);
+        const double nl0 = -ga::surrogate::RankGpModel::lcb_from_moments(-2.0, 0.0, kappa);
+        const double nl1 = -ga::surrogate::RankGpModel::lcb_from_moments(-2.0, 1e-12, kappa);
+        CHECK(ei0 > 0.0 && ei0 == ei1 && nl1 > nl0);
+
+        for (auto mode : {ga::surrogate::BatchDiversityMode::posterior_schur, ga::surrogate::BatchDiversityMode::prior_kernel}) {
+            std::size_t picked_tb0 = 99, picked_tb1 = 99;
+            for (int tb = 0; tb <= 1; ++tb) {
+                double c_mu[2] = {(mode == ga::surrogate::BatchDiversityMode::posterior_schur) ? -2.0 : nl0,
+                                  (mode == ga::surrogate::BatchDiversityMode::posterior_schur) ? -2.0 : nl1};
+                double c_var[2] = {0.0, 1e-24};
+                double c_acq[2] = {ei0, ei1};
+                double c_pen[2] = {1.0, 1.0};
+                std::uint8_t c_pick[2] = {0, 0};
+                double out[3] = {};
+                std::size_t idx[1] = {99};
+                ga::surrogate::detail::BatchSelectBuffers sbuf{
+                    pool, c_mu, c_var, nullptr, nullptr, nullptr, c_acq, c_pen, c_pick
+                };
+                ga::surrogate::detail::BatchSelectTrace tr;
+                tr.picked_idx = idx;
+                const auto res = ga::surrogate::detail::select_batch_from_pool<true>(
+                    gp, mode, /*use_ei=*/true, /*lexicographic_lcb_tiebreak=*/(tb != 0),
+                    y_min_w, kappa, 3, 1, 2, 1, ei0, nl0, sbuf, out, nullptr, &tr);
+                CHECK(!res.aborted && res.selected == 1);
+                if (tb == 0) picked_tb0 = idx[0];
+                else picked_tb1 = idx[0];
+            }
+            CHECK(picked_tb0 == 0 && picked_tb1 == 1);
+        }
+    }
+
+    // =========================================================================
+    // 4. R2-A02: Interruptible sparse tile path (exclude_history_duplicates = true)
+    //    for both prior_kernel and posterior_schur, clean resume, buffer reuse,
+    //    zero phantom objective ticks, and bit-exact fixed-work parity!
+    // =========================================================================
+    {
+        struct BoundaryCorner2D {
+            mutable std::uint64_t calls = 0;
+            mutable std::uint64_t started_after = 0;
+            bool armed = false;
+            ga::Budget::Clock::time_point dl{};
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                if (armed && ga::Budget::Clock::now() > dl) ++started_after;
+                ++calls;
+                return x[0] + x[1]; // unique optimum on boundary (0, 0) => ~25% of DYCORS local_tr clamp to (0, 0) => sparse tiles!
+            }
+        };
+
+        // Fixed-work non-regression parity with exclude_history_duplicates = true (whole vs chunked)
+        for (auto mode : {ga::surrogate::BatchDiversityMode::prior_kernel, ga::surrogate::BatchDiversityMode::posterior_schur}) {
+            BoundaryCorner2D p1, p2;
+            ga::surrogate::BatchBayesOptConfig bc;
+            bc.batch_size = 4; bc.init_samples = 12; bc.candidates_per_step = 64; bc.max_archive = 64;
+            bc.exclude_history_duplicates = true; bc.diversity_mode = mode;
+            ga::surrogate::BatchBayesOpt<const BoundaryCorner2D> o1(p1, 8203, bc), o2(p2, 8203, bc);
+            // Seed exact boundary optimum (0, 0) so duplicate filtering fires on every step!
+            double zero2[2] = {0.0, 0.0};
+            o1.tell({zero2, 2}, 0.0);
+            o2.tell({zero2, 2}, 0.0);
+            ga::Budget bw(30); o1.run(bw);
+            for (int k = 0; k < 10; ++k) { ga::Budget bs(3); o2.run(bs); }
+            CHECK(o1.evaluations == o2.evaluations && o1.best_score() == o2.best_score());
+            CHECK(o1.tiles_cancelled == 0 && o2.tiles_cancelled == 0);
+            CHECK(o1.tiles_started == o1.tiles_completed && o1.tiles_started > 0);
+        }
+
+        // Timed cancellation mid-sparse-tile at M = 512 (and M = 1024 in Release) + resume + zero phantom ticks
+        const std::size_t sparse_ms[2] = {
+            512,
+#ifdef NDEBUG
+            1024
+#else
+            512
+#endif
+        };
+        const double sp_ladder[7] = {50e-6, 150e-6, 400e-6, 1e-3, 3e-3, 10e-3, 30e-3};
+        for (std::size_t m_idx = 0; m_idx < 2; ++m_idx) {
+            if (m_idx == 1 && sparse_ms[1] == sparse_ms[0]) continue;
+            const std::size_t M_sp = sparse_ms[m_idx];
+            for (auto mode : {ga::surrogate::BatchDiversityMode::prior_kernel, ga::surrogate::BatchDiversityMode::posterior_schur}) {
+                BoundaryCorner2D prob;
+                ga::surrogate::BatchBayesOptConfig bc;
+                bc.batch_size = 4; bc.init_samples = M_sp - 1; bc.candidates_per_step = 128;
+                bc.max_archive = M_sp + 128; bc.exclude_history_duplicates = true; bc.diversity_mode = mode;
+                bc.refit_interval = 1000000; bc.refit_on_improvement = false;
+                ga::surrogate::BatchBayesOpt<const BoundaryCorner2D> opt(prob, 8204 + m_idx, bc);
+                double zero2[2] = {0.0, 0.0};
+                opt.tell({zero2, 2}, 0.0); // places (0, 0) in archive & makes it incumbent!
+                ga::Budget bwarm(M_sp - 1 + 4);
+                opt.run(bwarm);
+                CHECK(opt.gp_ready() && opt.gp_fitted_size() == M_sp);
+
+                const std::uint64_t fits0 = opt.gp_fit_attempts;
+                const std::uint64_t stc0 = opt.sparse_tiles_cancelled;
+                const std::uint64_t ev0 = opt.evaluations;
+                const std::uint64_t calls0 = prob.calls;
+                for (int t = 0; t < 28 && opt.sparse_tiles_cancelled == stc0; ++t) {
+                    const std::uint64_t ab_prev = opt.abandoned_steps;
+                    const auto now = ga::Budget::Clock::now();
+                    const double sec = sp_ladder[t % 7];
+                    prob.dl = now + std::chrono::duration_cast<ga::Budget::Clock::duration>(std::chrono::duration<double>(sec));
+                    prob.armed = true;
+                    ga::Budget bt(now, sec);
+                    opt.run(bt);
+                    prob.armed = false;
+                    // If cancelled outside sparse tile (e.g., dense tile 0), clear fallback cleanly before retrying
+                    if (opt.sparse_tiles_cancelled == stc0 && opt.abandoned_steps > ab_prev) {
+                        ga::Budget bclr(4);
+                        opt.run(bclr);
+                    }
+                }
+                CHECK(opt.gp_fit_attempts == fits0);         // warm-screening: zero refits!
+                CHECK(opt.sparse_tiles_cancelled > stc0);    // genuinely cancelled inside interruptible count=1 sparse tile!
+                CHECK(opt.tiles_started == opt.tiles_completed + opt.tiles_cancelled);
+                CHECK(prob.started_after == 0);
+                CHECK(prob.calls - calls0 == opt.evaluations - ev0); // zero phantom objective ticks!
+                // Resume cleanly with fixed work and verify buffer reuse
+                const std::uint64_t ev_before_resume = opt.evaluations;
+                ga::Budget bres(4);
+                opt.run(bres);
+                CHECK(opt.evaluations == ev_before_resume + 4 && opt.has_best());
+            }
+        }
+    }
+
+    // =========================================================================
+    // 5. R2-A03: Public-limit warm-screening stress tests (K=64 CBO, M_obj=16
+    //    SA-MOEA/D, q=256 Batch BO + Schur, and M=2048 BO in Release).
+    // =========================================================================
+    {
+        struct LimitProb {
+            std::size_t d = 6;
+            mutable std::uint64_t calls = 0;
+            mutable std::uint64_t started_after = 0;
+            bool armed = false;
+            ga::Budget::Clock::time_point dl{};
+            std::size_t size() const noexcept { return d; }
+            std::size_t num_constraints() const noexcept { return 64; }
+            std::size_t num_objectives() const noexcept { return 16; }
+            double lower(std::size_t) const noexcept { return 0.0; }
+            double upper(std::size_t) const noexcept { return 1.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                if (armed && ga::Budget::Clock::now() > dl) ++started_after;
+                ++calls;
+                double s = 0.0; for (std::size_t i = 0; i < d; ++i) s += (x[i] - 0.4) * (x[i] - 0.4); return s;
+            }
+            double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+                if (armed && ga::Budget::Clock::now() > dl) ++started_after;
+                ++calls;
+                double s = 0.0; for (std::size_t i = 0; i < d; ++i) s += (x[i] - 0.4) * (x[i] - 0.4);
+                for (std::size_t k = 0; k < 64; ++k) g[k] = s - 0.45 - 0.005 * double(k);
+                return s;
+            }
+            void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+                if (armed && ga::Budget::Clock::now() > dl) ++started_after;
+                ++calls;
+                for (std::size_t j = 0; j < 16; ++j) f[j] = x[j % d] * x[j % d] + 0.02 * double(j);
+            }
+        };
+        const double ladder[7] = {100e-6, 300e-6, 1e-3, 3e-3, 10e-3, 30e-3, 100e-3};
+
+        // K = 64 CBO warm-screening cancellation mid-multi-GP acquisition
+        {
+            LimitProb lp;
+            ga::constrained::ConstrainedBayesOptConfig cc;
+            cc.init_samples = 24; cc.max_archive = 64; cc.candidates_per_step = 128;
+            cc.refit_interval = 1000000; cc.refit_on_improvement = false;
+            ga::constrained::ConstrainedBayesOpt<LimitProb> o(lp, 8210, cc);
+            ga::Budget bw(25); o.run(bw);
+            CHECK(o.gp_ready() && o.gp_fitted_size() == 24);
+            const std::uint64_t f0 = o.gp_fit_attempts, ts0 = o.tiles_started, ab0 = o.abandoned_steps;
+            for (int t = 0; t < 28 && !(o.tiles_started > ts0 && o.abandoned_steps > ab0); ++t) {
+                const std::uint64_t ab_prev = o.abandoned_steps;
+                const auto now = ga::Budget::Clock::now();
+                const double sec = ladder[t % 7];
+                lp.dl = now + std::chrono::duration_cast<ga::Budget::Clock::duration>(std::chrono::duration<double>(sec));
+                lp.armed = true;
+                ga::Budget bt(now, sec);
+                o.run(bt);
+                lp.armed = false;
+                if (!(o.tiles_started > ts0 && o.abandoned_steps > ab0) && o.abandoned_steps > ab_prev) {
+                    ga::Budget b1(1); o.run(b1); // clear fallback before retrying with next ladder slice
+                }
+            }
+            CHECK(o.gp_fit_attempts == f0 && o.tiles_started > ts0 && o.abandoned_steps > ab0);
+            CHECK(o.tiles_started == o.tiles_completed + o.tiles_cancelled && lp.started_after == 0);
+            ga::Budget br(2); o.run(br);
+            CHECK(o.has_best() && lp.calls == o.evaluations);
+        }
+
+        // M_obj = 16 SA-MOEA/D warm-screening cancellation mid-multi-GP acquisition
+        {
+            LimitProb lp;
+            ga::surrogate::SurrogateMoeadConfig mc;
+            mc.subproblems = 24; mc.max_archive = 64; mc.pre_candidates = 64;
+            mc.refit_interval = 1000000; mc.refit_on_improvement = false;
+            ga::surrogate::SurrogateMoeaD<LimitProb> o(lp, 8211, mc);
+            ga::Budget bw(25); o.run(bw);
+            CHECK(o.gp_ready() && o.gp_fitted_size() == 24);
+            const std::uint64_t f0 = o.gp_fit_attempts, ts0 = o.tiles_started, ab0 = o.abandoned_steps;
+            for (int t = 0; t < 28 && !(o.tiles_started > ts0 && o.abandoned_steps > ab0); ++t) {
+                const std::uint64_t ab_prev = o.abandoned_steps;
+                const auto now = ga::Budget::Clock::now();
+                const double sec = ladder[t % 7];
+                lp.dl = now + std::chrono::duration_cast<ga::Budget::Clock::duration>(std::chrono::duration<double>(sec));
+                lp.armed = true;
+                ga::Budget bt(now, sec);
+                o.run(bt);
+                lp.armed = false;
+                if (!(o.tiles_started > ts0 && o.abandoned_steps > ab0) && o.abandoned_steps > ab_prev) {
+                    ga::Budget b1(1); o.run(b1);
+                }
+            }
+            CHECK(o.gp_fit_attempts == f0 && o.tiles_started > ts0 && o.abandoned_steps > ab0);
+            CHECK(o.tiles_started == o.tiles_completed + o.tiles_cancelled && lp.started_after == 0);
+            ga::Budget br(2); o.run(br);
+            CHECK(lp.calls == o.evaluations);
+        }
+
+        // q = 256 Batch BO (Schur) warm-screening cancellation inside Schur conditioning
+        {
+            LimitProb lp;
+            ga::surrogate::BatchBayesOptConfig bc;
+            bc.batch_size = 256; bc.init_samples = 24; bc.max_archive = 300; bc.candidates_per_step = 256;
+            bc.diversity_mode = ga::surrogate::BatchDiversityMode::posterior_schur;
+            bc.refit_interval = 1000000; bc.refit_on_improvement = false;
+            ga::surrogate::BatchBayesOpt<const LimitProb> o(lp, 8212, bc);
+            ga::Budget bw(24 + 256); o.run(bw);
+            CHECK(o.gp_ready() && o.gp_fitted_size() == 24);
+            const std::uint64_t f0 = o.gp_fit_attempts, se0 = o.schur_selection_entries, sc0 = o.schur_conditioning_cancellations;
+            for (int t = 0; t < 21 && o.schur_conditioning_cancellations == sc0; ++t) {
+                const std::uint64_t ab_prev = o.abandoned_steps;
+                const auto now = ga::Budget::Clock::now();
+                const double sec = ladder[1 + (t % 6)]; // 300 us .. 100 ms so Debug/TSan finishes screening and enters Schur
+                lp.dl = now + std::chrono::duration_cast<ga::Budget::Clock::duration>(std::chrono::duration<double>(sec));
+                lp.armed = true;
+                ga::Budget bt(now, sec);
+                o.run(bt);
+                lp.armed = false;
+                if (o.schur_conditioning_cancellations == sc0 && o.abandoned_steps > ab_prev) {
+                    // Drain fallback batch cleanly so the next retry re-enters ask_internal() with bypass_surr == false
+                    ga::Budget bclr(256); o.run(bclr);
+                }
+            }
+            CHECK(o.gp_fit_attempts == f0 && o.schur_selection_entries > se0 && o.schur_conditioning_cancellations > sc0);
+            CHECK(lp.started_after == 0);
+            ga::Budget br(4); o.run(br);
+            CHECK(o.has_best() && lp.calls == o.evaluations);
+        }
+
+#ifdef NDEBUG
+        // M = 2048 BO warm-screening 100 us budget (Release-only to keep Debug/TSan CI fast; retries guard OS preemption)
+        {
+            LimitProb lp;
+            ga::surrogate::BayesOptConfig cfg;
+            cfg.init_samples = 2048; cfg.max_archive = 2048; cfg.candidates_per_step = 64;
+            cfg.refit_interval = 1000000; cfg.refit_on_improvement = false;
+            ga::surrogate::BayesOpt<LimitProb> o(lp, 8213, cfg);
+            ga::Budget bw(2049); o.run(bw);
+            CHECK(o.gp_ready() && o.gp_fitted_size() == 2048);
+            const std::uint64_t f0 = o.gp_fit_attempts, ts0 = o.tiles_started, tc0 = o.tiles_cancelled;
+            for (int t = 0; t < 8 && !(o.tiles_started > ts0 && o.tiles_cancelled > tc0); ++t) {
+                const std::uint64_t ab_prev = o.abandoned_steps;
+                const auto now = ga::Budget::Clock::now();
+                const double sec = (t < 4) ? 100e-6 : 300e-6;
+                lp.dl = now + std::chrono::duration_cast<ga::Budget::Clock::duration>(std::chrono::duration<double>(sec));
+                lp.armed = true;
+                ga::Budget bt(now, sec);
+                o.run(bt);
+                lp.armed = false;
+                if (!(o.tiles_started > ts0 && o.tiles_cancelled > tc0) && o.abandoned_steps > ab_prev) {
+                    ga::Budget b1(1); o.run(b1);
+                }
+            }
+            CHECK(o.gp_fit_attempts == f0 && o.tiles_started > ts0 && o.tiles_cancelled > tc0);
+            CHECK(o.tiles_started == o.tiles_completed + o.tiles_cancelled && lp.started_after == 0);
+        }
+#endif
+    }
+
+    return 0;
+}
+
 int main() {
     if (audit_maxsat() != 0) return 1;
     if (audit_core() != 0) return 1;
@@ -9905,6 +10555,7 @@ int main() {
     if (audit_v7_r2() != 0) return 1;
     if (audit_v8_0a() != 0) return 1;
     if (audit_v8_0a_r1() != 0) return 1;
-    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + V7 + V7-R1 + V7-R2 + V8.0a + V8.0a-R1).\n";
+    if (audit_v8_0a_r2() != 0) return 1;
+    std::cout << "All independent audit & oracle tests passed (Rounds 1 + 2 + Final + V5/V6 R1+R2+R3 + V6.1 + V6.2 + V7 + V7-R1 + V7-R2 + V8.0a + V8.0a-R1 + V8.0a-R2).\n";
     return 0;
 }

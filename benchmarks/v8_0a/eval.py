@@ -13,6 +13,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'benchmarks/v8_0a'))
 from report import (  # noqa: E402
     V8_0A_MANIFEST,
+    compare_probe_series,
     compute_paired_bootstrap_stats,
     compute_v8_0a_provenance_maps,
     verify_and_render,
@@ -110,7 +111,38 @@ def main() -> None:
                 'pred_16x256_median_ms': float(statistics.median(r['pred_16x256_ms'] for r in recs)),
                 'total_median_ms': float(statistics.median(r['total_ms'] for r in recs)),
             }
-        gp_ablation.append({'m': m, 'd': d, 'reps': reps, 'variants': var_out})
+        # R2-B02: compute multi-stage per-probe numerical parity across mathematically equivalent pairs
+        probe_parity = {}
+        for va, vb in (
+            ('v7_hist', 'v8_compat'), ('v7_hist', 'v8_simd_only'),
+            ('v8_ard_full_ctrl', 'v8_inc_scalar'), ('v8_ard_full_ctrl', 'v8_full'),
+            ('v7_iso', 'v8_iso_inc'),
+        ):
+            max_mu = 0.0
+            max_var = 0.0
+            max_rel = 0.0
+            max_ulp = 0
+            all_bit_eq = True
+            for ra, rb in zip(by_var[va], by_var[vb]):
+                ma = [float(x) for x in ra['probe_mid_mu']] + [float(x) for x in ra['probe_fin_mu']]
+                va_v = [float(x) for x in ra['probe_mid_var']] + [float(x) for x in ra['probe_fin_var']]
+                mb = [float(x) for x in rb['probe_mid_mu']] + [float(x) for x in rb['probe_fin_mu']]
+                vb_v = [float(x) for x in rb['probe_mid_var']] + [float(x) for x in rb['probe_fin_var']]
+                cmp = compare_probe_series(ma, va_v, mb, vb_v)
+                max_mu = max(max_mu, cmp['max_abs_mu_diff'])
+                max_var = max(max_var, cmp['max_abs_var_diff'])
+                max_rel = max(max_rel, cmp['max_rel_diff'])
+                max_ulp = max(max_ulp, cmp['max_ulp_diff'])
+                if ra['probe_bit_digest'] != rb['probe_bit_digest']:
+                    all_bit_eq = False
+            probe_parity[f'{va}__vs__{vb}'] = {
+                'max_abs_mu_diff': max_mu,
+                'max_abs_var_diff': max_var,
+                'max_rel_diff': max_rel,
+                'max_ulp_diff': max_ulp,
+                'bit_exact': all_bit_eq,
+            }
+        gp_ablation.append({'m': m, 'd': d, 'reps': reps, 'variants': var_out, 'probe_parity': probe_parity})
 
     # 2. Tile-width sweep & memory footprint (C05)
     print('Running 2/8: SIMD tile-width sweep (B=1..16) & buffer memory footprint...', flush=True)
@@ -192,7 +224,7 @@ def main() -> None:
         ard_sweep.append({'engine': eng, 'benchmark': bench, 'evals': evals, 'cadences': cads})
 
     # 5. Expanded 20-seed Batch diversity study (A01) + 2x3 tie-break ablation (D02)
-    print('Running 5/8: 20-seed Batch diversity (q=2,4,8,16) + 2x3 zero-EI tie-break ablation...', flush=True)
+    print('Running 5/8: 20-seed Batch diversity (q=2,4,8,16) + 2x3 lexicographic LCB tie-break ablation...', flush=True)
     batch_diversity_ab = []
     mode_list = list(V8_0A_MANIFEST['batch_div_modes'])
     for bench, evals in V8_0A_MANIFEST['batch_div_benchmarks']:
@@ -288,8 +320,8 @@ def main() -> None:
             row[f'{side}_median_first_feasible_eval'] = float(statistics.median(ffs)) if ffs else None
         constrained_plateau_adversarial.append(row)
 
-    # 7. Timed deadline reactivity (A03)
-    print('Running 7/8: Timed deadline reactivity (M=64..1024, K=1..32, M_obj=2..12, q=4..128)...', flush=True)
+    # 7. Timed deadline reactivity: cold-refit (A03) + warm-screening & public-limit stress (R2-A01, R2-A03)
+    print('Running 7/8: Cold-refit & warm-screening timed reactivity + public-limit stress (M=2048, K=64, M_obj=16, q=256)...', flush=True)
     timed_reactivity_ab = []
     for kind, params, budgets in V8_0A_MANIFEST['timed_react_cases']:
         for param in params:
@@ -297,11 +329,11 @@ def main() -> None:
                 runs = []
                 for si, sd in enumerate(V8_0A_MANIFEST['timed_react_seeds']):
                     if si % 2 == 0:
-                        rb = run_json([str(base_bin), 'timed_react', kind, str(param), str(b_ms), str(sd)])
-                        ro = run_json([str(opt_bin), 'timed_react', kind, str(param), str(b_ms), str(sd)])
+                        rb = run_json([str(base_bin), 'timed_react', kind, str(param), str(b_ms), str(sd), 'cold_refit'])
+                        ro = run_json([str(opt_bin), 'timed_react', kind, str(param), str(b_ms), str(sd), 'cold_refit'])
                     else:
-                        ro = run_json([str(opt_bin), 'timed_react', kind, str(param), str(b_ms), str(sd)])
-                        rb = run_json([str(base_bin), 'timed_react', kind, str(param), str(b_ms), str(sd)])
+                        ro = run_json([str(opt_bin), 'timed_react', kind, str(param), str(b_ms), str(sd), 'cold_refit'])
+                        rb = run_json([str(base_bin), 'timed_react', kind, str(param), str(b_ms), str(sd), 'cold_refit'])
                     runs.append({'seed': sd, 'base': rb, 'opt': ro})
                 timed_reactivity_ab.append({
                     'kind': kind,
@@ -320,7 +352,7 @@ def main() -> None:
     for q in V8_0A_MANIFEST['timed_react_schur_qs']:
         for b_ms in (1.0, 5.0):
             runs = [
-                run_json([str(opt_bin), 'timed_react', 'batch_schur_q', str(q), str(b_ms), str(sd)])
+                run_json([str(opt_bin), 'timed_react', 'batch_schur_q', str(q), str(b_ms), str(sd), 'cold_refit'])
                 for sd in V8_0A_MANIFEST['timed_react_seeds']
             ]
             timed_reactivity_schur.append({
@@ -332,6 +364,46 @@ def main() -> None:
                 'max_overshoot_ms': float(max(x['overshoot_ms'] for x in runs)),
                 'total_started_after_deadline': sum(int(x['started_after_deadline']) for x in runs),
             })
+
+    warm_screening_ab = []
+    for kind, param, b_ms in V8_0A_MANIFEST['warm_screen_cases']:
+        runs = []
+        for si, sd in enumerate(V8_0A_MANIFEST['warm_screen_seeds']):
+            if si % 2 == 0:
+                rb = run_json([str(base_bin), 'timed_react', kind, str(param), str(b_ms), str(sd), 'warm_screen'])
+                ro = run_json([str(opt_bin), 'timed_react', kind, str(param), str(b_ms), str(sd), 'warm_screen'])
+            else:
+                ro = run_json([str(opt_bin), 'timed_react', kind, str(param), str(b_ms), str(sd), 'warm_screen'])
+                rb = run_json([str(base_bin), 'timed_react', kind, str(param), str(b_ms), str(sd), 'warm_screen'])
+            runs.append({'seed': sd, 'base': rb, 'opt': ro})
+        warm_screening_ab.append({
+            'kind': kind,
+            'param': param,
+            'budget_ms': b_ms,
+            'runs': runs,
+            'base_median_overshoot_ms': float(statistics.median(x['base']['overshoot_ms'] for x in runs)),
+            'base_max_overshoot_ms': float(max(x['base']['overshoot_ms'] for x in runs)),
+            'base_total_started_after_deadline': sum(int(x['base']['started_after_deadline']) for x in runs),
+            'opt_median_overshoot_ms': float(statistics.median(x['opt']['overshoot_ms'] for x in runs)),
+            'opt_max_overshoot_ms': float(max(x['opt']['overshoot_ms'] for x in runs)),
+            'opt_total_started_after_deadline': sum(int(x['opt']['started_after_deadline']) for x in runs),
+        })
+
+    warm_screening_schur = []
+    for q, b_ms in V8_0A_MANIFEST['warm_screen_schur_cases']:
+        runs = [
+            run_json([str(opt_bin), 'timed_react', 'batch_schur_q', str(q), str(b_ms), str(sd), 'warm_screen'])
+            for sd in V8_0A_MANIFEST['warm_screen_seeds']
+        ]
+        warm_screening_schur.append({
+            'kind': 'batch_schur_q',
+            'param': q,
+            'budget_ms': b_ms,
+            'runs': runs,
+            'median_overshoot_ms': float(statistics.median(x['overshoot_ms'] for x in runs)),
+            'max_overshoot_ms': float(max(x['overshoot_ms'] for x in runs)),
+            'total_started_after_deadline': sum(int(x['started_after_deadline']) for x in runs),
+        })
 
     # 8. Equal-wall-clock V7.0.0 vs V8.0a (F06)
     print('Running 8/8: Equal-wall-clock V7.0.0 vs V8.0a (5/15/50 ms x 0/100 us, admissible fronts)...', flush=True)
@@ -373,6 +445,8 @@ def main() -> None:
         'constrained_plateau_adversarial': constrained_plateau_adversarial,
         'timed_reactivity_ab': timed_reactivity_ab,
         'timed_reactivity_schur': timed_reactivity_schur,
+        'warm_screening_ab': warm_screening_ab,
+        'warm_screening_schur': warm_screening_schur,
         'equal_wallclock_ab': equal_wallclock_ab,
     }
     res_path = REPO / 'benchmarks/v8_0a/results.json'

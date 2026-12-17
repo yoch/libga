@@ -6,6 +6,7 @@ import json
 import math
 import random
 import statistics
+import struct
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -47,6 +48,8 @@ V8_0A_MANIFEST = {
         ('sa_lshade', 'ackley10', 200, [1, 4, 16, 32], [8401, 8402, 8403, 8404, 8405]),
         ('cbo', 'spring', 120, [1, 2, 4, 8], [8401, 8402, 8403, 8404, 8405, 8406, 8407, 8408]),
         ('bo', 'evict_hartmann6', 120, [1, 8, 16], [8401, 8402, 8403, 8404, 8405]),
+        ('batch_bo', 'hartmann6', 160, [1, 8, 16, 32], [8401, 8402, 8403, 8404, 8405]),
+        ('sa_moead', 'zdt1_6d', 160, [1, 4, 8, 16], [8401, 8402, 8403, 8404, 8405]),
     ],
     'batch_div_benchmarks': [
         ('hartmann6', 120),
@@ -79,6 +82,33 @@ V8_0A_MANIFEST = {
     ],
     'timed_react_schur_qs': [4, 32, 128],
     'timed_react_seeds': [8501, 8502, 8503],
+    'warm_screen_cases': [
+        ('bo_m', 256, 1.0),
+        ('bo_m', 512, 1.0),
+        ('bo_m', 1024, 1.0),
+        ('bo_m', 2048, 0.1),
+        ('bo_m', 2048, 1.0),
+        ('cbo_k', 8, 1.0),
+        ('cbo_k', 32, 1.0),
+        ('cbo_k', 64, 0.1),
+        ('cbo_k', 64, 1.0),
+        ('samo_m', 4, 1.0),
+        ('samo_m', 12, 1.0),
+        ('samo_m', 16, 0.1),
+        ('samo_m', 16, 1.0),
+        ('batch_q', 32, 1.0),
+        ('batch_q', 128, 1.0),
+        ('batch_q', 256, 0.1),
+        ('batch_q', 256, 1.0),
+    ],
+    'warm_screen_schur_cases': [
+        (32, 1.0),
+        (128, 1.0),
+        (256, 0.1),
+        (256, 1.0),
+        (256, 5.0),
+    ],
+    'warm_screen_seeds': [8551, 8552, 8553],
     'wallclock_cases': [
         ('bo', 'hartmann6', 'min'),
         ('cbo', 'spring', 'min'),
@@ -112,6 +142,66 @@ def finite_num(x: Any) -> bool:
 
 def near(a: float, b: float, rtol: float = 1e-6, atol: float = 1e-9) -> bool:
     return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= max(atol, rtol * max(abs(a), abs(b)))
+
+
+def is_hex16(s: Any) -> bool:
+    return isinstance(s, str) and len(s) == 16 and all(c in '0123456789abcdef' for c in s)
+
+
+def double_ulp_dist(a: float, b: float) -> int:
+    fa, fb = float(a), float(b)
+    if not (math.isfinite(fa) and math.isfinite(fb)):
+        return (1 << 63) - 1
+    if fa == 0.0:
+        fa = 0.0
+    if fb == 0.0:
+        fb = 0.0
+    ia = struct.unpack('<Q', struct.pack('<d', fa))[0]
+    ib = struct.unpack('<Q', struct.pack('<d', fb))[0]
+    oa = ((1 << 64) - ia) if (ia & (1 << 63)) else (ia | (1 << 63))
+    ob = ((1 << 64) - ib) if (ib & (1 << 63)) else (ib | (1 << 63))
+    return abs(oa - ob)
+
+
+def fnv1a_double_bits_py(vecs: List[List[float]]) -> str:
+    h = 14695981039346656037
+    mask = (1 << 64) - 1
+    for vec in vecs:
+        for x in vec:
+            fx = float(x)
+            if fx == 0.0:
+                fx = 0.0  # canonicalize -0.0 to +0.0 for exact JSON round-trip parity (R2-B02)
+            raw = struct.pack('<d', fx)
+            for b in raw:
+                h ^= b
+                h = (h * 1099511628211) & mask
+    return f'{h:016x}'
+
+
+def compare_probe_series(mu_a: List[float], var_a: List[float],
+                         mu_b: List[float], var_b: List[float]) -> Dict[str, Any]:
+    if not (len(mu_a) == len(mu_b) == len(var_a) == len(var_b) and len(mu_a) > 0):
+        raise ValueError('probe series length mismatch')
+    max_abs_mu = 0.0
+    max_abs_var = 0.0
+    max_rel = 0.0
+    max_ulp = 0
+    for a, b in zip(mu_a, mu_b):
+        d = abs(a - b)
+        max_abs_mu = max(max_abs_mu, d)
+        max_rel = max(max_rel, d / max(1e-12, abs(a), abs(b)))
+        max_ulp = max(max_ulp, double_ulp_dist(a, b))
+    for a, b in zip(var_a, var_b):
+        d = abs(a - b)
+        max_abs_var = max(max_abs_var, d)
+        max_rel = max(max_rel, d / max(1e-12, abs(a), abs(b)))
+        max_ulp = max(max_ulp, double_ulp_dist(a, b))
+    return {
+        'max_abs_mu_diff': max_abs_mu,
+        'max_abs_var_diff': max_abs_var,
+        'max_rel_diff': max_rel,
+        'max_ulp_diff': max_ulp,
+    }
 
 
 # =========================================================================
@@ -407,6 +497,7 @@ def _check_gp_ablation(res: Dict[str, Any]) -> None:
         if not isinstance(variants, dict) or sorted(variants.keys()) != sorted(exp_vars):
             raise ValueError(f'gp_ablation variants mismatch on M={r["m"]}')
         per_rep_ck = {v: [] for v in exp_vars}
+        per_rep_probes = {v: [] for v in exp_vars}
         for v in exp_vars:
             vd = variants[v]
             recs = vd.get('reps')
@@ -426,6 +517,19 @@ def _check_gp_ablation(res: Dict[str, Any]) -> None:
                     raise ValueError(f'gp_ablation fit+pred != total on {v} M={r["m"]} rep={idx}')
                 if not finite_num(rec.get('checksum')):
                     raise ValueError(f'gp_ablation nonfinite checksum on {v} M={r["m"]} rep={idx}')
+                # R2-B02: verify multi-stage per-probe outputs & exact bit digest
+                p_vecs = []
+                for pk in ('probe_mid_mu', 'probe_mid_var', 'probe_fin_mu', 'probe_fin_var'):
+                    pv = rec.get(pk)
+                    if not isinstance(pv, list) or len(pv) != 16 or not all(finite_num(x) for x in pv):
+                        raise ValueError(f'gp_ablation invalid {pk} on {v} M={r["m"]} rep={idx}')
+                    pf = [float(x) for x in pv]
+                    if pk.endswith('_var') and any(x < 0.0 for x in pf):
+                        raise ValueError(f'gp_ablation negative variance in {pk} on {v} M={r["m"]} rep={idx}')
+                    p_vecs.append(pf)
+                pdig = rec.get('probe_bit_digest')
+                if not is_hex16(pdig) or pdig != fnv1a_double_bits_py(p_vecs):
+                    raise ValueError(f'gp_ablation probe_bit_digest mismatch on {v} M={r["m"]} rep={idx}')
                 ff, incf, noop = rec.get('full_fits'), rec.get('incremental_fits'), rec.get('noop_fits')
                 if not (nonneg_int(ff) and nonneg_int(incf) and nonneg_int(noop) and ff + incf + noop == 17):
                     raise ValueError(f'gp_ablation fit counter conservation failed on {v} M={r["m"]} rep={idx}')
@@ -437,17 +541,50 @@ def _check_gp_ablation(res: Dict[str, Any]) -> None:
                 preds.append(float(rec['pred_16x256_ms']))
                 tots.append(float(rec['total_ms']))
                 per_rep_ck[v].append(float(rec['checksum']))
+                per_rep_probes[v].append((p_vecs[0] + p_vecs[2], p_vecs[1] + p_vecs[3], pdig))
             if not (near(vd['fit_16_median_ms'], statistics.median(fits))
                     and near(vd['pred_16x256_median_ms'], statistics.median(preds))
                     and near(vd['total_median_ms'], statistics.median(tots))):
                 raise ValueError(f'gp_ablation median mismatch on {v} M={r["m"]}')
-        # Verify numerical checksum parity ONLY across mathematically equivalent statistical models!
-        for idx in range(reps):
-            for va, vb in (('v7_hist', 'v8_compat'), ('v7_hist', 'v8_simd_only'),
-                           ('v8_ard_full_ctrl', 'v8_inc_scalar'), ('v8_ard_full_ctrl', 'v8_full'),
-                           ('v7_iso', 'v8_iso_inc')):
+        # Verify per-probe numerical parity across BOTH mid-append and final stages for mathematically equivalent models (R2-B02)!
+        equiv_pairs = (
+            ('v7_hist', 'v8_compat'), ('v7_hist', 'v8_simd_only'),
+            ('v8_ard_full_ctrl', 'v8_inc_scalar'), ('v8_ard_full_ctrl', 'v8_full'),
+            ('v7_iso', 'v8_iso_inc'),
+        )
+        parity_map = r.get('probe_parity')
+        if not isinstance(parity_map, dict):
+            raise ValueError(f'gp_ablation missing probe_parity on M={r["m"]}')
+        for va, vb in equiv_pairs:
+            pk = f'{va}__vs__{vb}'
+            max_mu = 0.0
+            max_var = 0.0
+            max_rel = 0.0
+            max_ulp = 0
+            all_bit_eq = True
+            for idx in range(reps):
                 if not near(per_rep_ck[va][idx], per_rep_ck[vb][idx], rtol=1e-9, atol=1e-8):
                     raise ValueError(f'gp_ablation equivalent-model checksum divergence {va} vs {vb} M={r["m"]} rep={idx}')
+                ma, vara, diga = per_rep_probes[va][idx]
+                mb, varb, digb = per_rep_probes[vb][idx]
+                cmp = compare_probe_series(ma, vara, mb, varb)
+                if cmp['max_abs_mu_diff'] > 1e-11 or cmp['max_abs_var_diff'] > 1e-11 or cmp['max_rel_diff'] > 1e-9:
+                    raise ValueError(f'gp_ablation per-probe divergence {va} vs {vb} M={r["m"]} rep={idx}: {cmp}')
+                max_mu = max(max_mu, cmp['max_abs_mu_diff'])
+                max_var = max(max_var, cmp['max_abs_var_diff'])
+                max_rel = max(max_rel, cmp['max_rel_diff'])
+                max_ulp = max(max_ulp, cmp['max_ulp_diff'])
+                if diga != digb:
+                    all_bit_eq = False
+            got_p = parity_map.get(pk)
+            if not isinstance(got_p, dict):
+                raise ValueError(f'gp_ablation missing probe_parity[{pk}] on M={r["m"]}')
+            if not (finite_num(got_p.get('max_abs_mu_diff')) and near(float(got_p['max_abs_mu_diff']), max_mu, rtol=1e-9, atol=1e-15)
+                    and finite_num(got_p.get('max_abs_var_diff')) and near(float(got_p['max_abs_var_diff']), max_var, rtol=1e-9, atol=1e-15)
+                    and finite_num(got_p.get('max_rel_diff')) and near(float(got_p['max_rel_diff']), max_rel, rtol=1e-9, atol=1e-15)
+                    and nonneg_int(got_p.get('max_ulp_diff')) and got_p['max_ulp_diff'] == max_ulp
+                    and got_p.get('bit_exact') is all_bit_eq):
+                raise ValueError(f'gp_ablation probe_parity summary mismatch for {pk} on M={r["m"]}')
 
 
 def _check_tile_sweep_and_mem(res: Dict[str, Any]) -> None:
@@ -457,29 +594,44 @@ def _check_tile_sweep_and_mem(res: Dict[str, Any]) -> None:
     if [r.get('tile_w') for r in ts] != V8_0A_MANIFEST['tile_sweep_widths']:
         raise ValueError('tile_sweep widths mismatch')
     ref_cks: Optional[List[float]] = None
+    ref_probes: Optional[List[Tuple[List[float], List[float]]]] = None
     ref_med = None
     for r in ts:
         recs = r.get('reps')
         if not isinstance(recs, list) or len(recs) != V8_0A_MANIFEST['tile_sweep_reps']:
             raise ValueError(f'tile_sweep rep count mismatch on B={r.get("tile_w")}')
-        ms_vals, cks = [], []
+        ms_vals, cks, probes = [], [], []
         for idx, rec in enumerate(recs):
-            if rec.get('tile_w') != r['tile_w'] or rec.get('m') != V8_0A_MANIFEST['tile_sweep_m'] or rec.get('loop_allocations') != 0:
+            if (rec.get('tile_w') != r['tile_w'] or rec.get('m') != V8_0A_MANIFEST['tile_sweep_m']
+                    or rec.get('d') != V8_0A_MANIFEST['tile_sweep_d'] or rec.get('seed') != 8050 + idx
+                    or rec.get('loop_allocations') != 0):
                 raise ValueError(f'tile_sweep invalid rep on B={r["tile_w"]}')
             if not (finite_num(rec.get('pred_16x256_ms')) and float(rec['pred_16x256_ms']) > 0.0 and finite_num(rec.get('checksum'))):
                 raise ValueError(f'tile_sweep invalid numeric on B={r["tile_w"]}')
+            pmu, pvar = rec.get('probe_mu'), rec.get('probe_var')
+            if not (isinstance(pmu, list) and len(pmu) == 16 and all(finite_num(x) for x in pmu)
+                    and isinstance(pvar, list) and len(pvar) == 16 and all(finite_num(x) and float(x) >= 0.0 for x in pvar)):
+                raise ValueError(f'tile_sweep invalid probe_mu/probe_var on B={r["tile_w"]}')
+            pmu_f, pvar_f = [float(x) for x in pmu], [float(x) for x in pvar]
+            if not is_hex16(rec.get('probe_bit_digest')) or rec['probe_bit_digest'] != fnv1a_double_bits_py([pmu_f, pvar_f]):
+                raise ValueError(f'tile_sweep probe_bit_digest mismatch on B={r["tile_w"]}')
             ms_vals.append(float(rec['pred_16x256_ms']))
             cks.append(float(rec['checksum']))
+            probes.append((pmu_f, pvar_f))
         med = float(statistics.median(ms_vals))
         if not near(r['median_ms'], med):
             raise ValueError(f'tile_sweep median_ms mismatch on B={r["tile_w"]}')
         if ref_cks is None:
             ref_cks = cks
+            ref_probes = probes
             ref_med = med
         else:
             for idx in range(len(cks)):
                 if not near(cks[idx], ref_cks[idx], rtol=1e-10, atol=1e-9):
                     raise ValueError(f'tile_sweep checksum drift on B={r["tile_w"]} rep={idx}')
+                cmp = compare_probe_series(probes[idx][0], probes[idx][1], ref_probes[idx][0], ref_probes[idx][1])
+                if cmp['max_abs_mu_diff'] > 1e-12 or cmp['max_abs_var_diff'] > 1e-12:
+                    raise ValueError(f'tile_sweep per-probe drift on B={r["tile_w"]} rep={idx}: {cmp}')
         if not near(r['speedup_vs_scalar'], ref_med / med):
             raise ValueError(f'tile_sweep speedup mismatch on B={r["tile_w"]}')
 
@@ -527,13 +679,20 @@ def _check_engines_ab(res: Dict[str, Any]) -> None:
                         raise ValueError(f'engines_ab invalid {tk} on {r["engine"]}/{side}')
                 if float(s['search_ms']) <= 0.0 or not near(float(s['build_ms']) + float(s['search_ms']) + float(s['extract_ms']), float(s['total_ms'])):
                     raise ValueError(f'engines_ab decomposed timing mismatch on {r["engine"]}/{side}')
+                if float(s['eval_ms']) > float(s['search_ms']) + max(0.25, 0.05 * float(s['search_ms'])):
+                    raise ValueError(f'engines_ab eval_ms exceeds search_ms on {r["engine"]}/{side}')
                 ff, incf, noop, gpf = s.get('gp_full_fits'), s.get('gp_incremental_fits'), s.get('gp_noop_fits'), s.get('gp_fits')
                 if not (nonneg_int(ff) and nonneg_int(incf) and nonneg_int(noop) and nonneg_int(gpf) and ff + incf + noop == gpf):
                     raise ValueError(f'engines_ab gp fit conservation failed on {r["engine"]}/{side}')
-                # F02 Pure-Python witness oracle verification
+                # F02 + R2-D05 Pure-Python witness oracle & recording non-truncation verification
                 ctx = f'engines_ab:{r["engine"]}/{r["benchmark"]}/{side}/s{x["seed"]}'
                 if r['engine'] == 'sa_moead':
                     verify_zdt1_pareto_front(s.get('pareto_x'), s.get('pareto_f'), float(s['score']), ctx)
+                    if (s.get('recording_truncated') is not False
+                            or not nonneg_int(s.get('recording_capacity')) or s['recording_capacity'] < 4096
+                            or s.get('recorded_evaluations') != r['evals']
+                            or s['recorded_evaluations'] > s['recording_capacity']):
+                        raise ValueError(f'{ctx}: recording buffer invariant violation')
                 elif r['engine'] == 'cbo':
                     obj, g_or, viol, feas_or = oracle_constrained(r['benchmark'], s.get('best_x'), ctx)
                     if not near(obj, float(s['score']), rtol=1e-7, atol=1e-9):
@@ -596,10 +755,21 @@ def _check_ard_sweep(res: Dict[str, Any]) -> None:
                     raise ValueError(f'{ctx}: identity mismatch')
                 if x.get('evaluations') != evals or x.get('real_eval_calls') != evals or x.get('loop_allocations') != 0:
                     raise ValueError(f'{ctx}: eval/alloc mismatch')
-                if not (nonneg_int(x.get('gp_ard_refits'))
+                if not (finite_num(x.get('search_ms')) and float(x['search_ms']) > 0.0):
+                    raise ValueError(f'{ctx}: invalid search_ms')
+                if not (nonneg_int(x.get('gp_ard_refits')) and nonneg_int(x.get('gp_full_fits'))
+                        and nonneg_int(x.get('gp_incremental_fits')) and nonneg_int(x.get('gp_noop_fits'))
+                        and nonneg_int(x.get('gp_fits'))
                         and x['gp_full_fits'] + x['gp_incremental_fits'] + x['gp_noop_fits'] == x['gp_fits']):
                     raise ValueError(f'{ctx}: gp fit conservation failed')
-                if eng == 'cbo':
+                if eng == 'sa_moead':
+                    if x.get('feasible') is not True:
+                        raise ValueError(f'{ctx}: sa_moead feasible must be true')
+                    verify_zdt1_pareto_front(x.get('pareto_x'), x.get('pareto_f'), float(x['score']), ctx)
+                    if len(x['pareto_f']) > evals:
+                        raise ValueError(f'{ctx}: sa_moead pareto front size exceeds evals')
+                    scs.append(float(x['score']))
+                elif eng == 'cbo':
                     obj, g_or, viol, feas_or = oracle_constrained(bench, x.get('best_x'), ctx)
                     bg = x.get('best_g')
                     if not (near(obj, float(x['score']), rtol=1e-7, atol=1e-9)
@@ -780,6 +950,75 @@ def _check_plateau_section(rows: Any, manifest_cases: List[Tuple[str, int]], sid
                 raise ValueError(f'{section_name} {side}_median_first_feasible_eval mismatch')
 
 
+def _verify_timed_react_rec(s: Any, exp_var: str, exp_mode: str, exp_kind: str,
+                            exp_param: int, exp_budget_ms: float, exp_seed: int, ctx: str) -> None:
+    if not isinstance(s, dict):
+        raise ValueError(f'{ctx}: missing record')
+    if (s.get('seed') != exp_seed or s.get('variant') != exp_var or s.get('mode') != exp_mode
+            or s.get('kind') != exp_kind or s.get('param') != exp_param
+            or not (finite_num(s.get('budget_ms')) and near(float(s['budget_ms']), float(exp_budget_ms)))):
+        raise ValueError(f'{ctx}: nested identity mismatch')
+    if s.get('loop_allocations') != 0:
+        raise ValueError(f'{ctx}: non-zero loop allocations')
+    for tk in ('search_ms', 'eval_ms', 'overshoot_ms'):
+        if not (finite_num(s.get(tk)) and float(s[tk]) >= 0.0):
+            raise ValueError(f'{ctx}: invalid {tk}')
+    sm = float(s['search_ms'])
+    em = float(s['eval_ms'])
+    if sm <= 0.0 or sm + 0.05 < float(exp_budget_ms):
+        raise ValueError(f'{ctx}: search_ms {sm:.4f} below pure timed budget {exp_budget_ms}')
+    if em > sm + max(0.25, 0.05 * sm):
+        raise ValueError(f'{ctx}: eval_ms exceeds search_ms')
+    exp_ov = max(0.0, sm - float(exp_budget_ms))
+    if not near(float(s['overshoot_ms']), exp_ov, rtol=1e-6, atol=1e-6):
+        raise ValueError(f'{ctx}: overshoot mismatch')
+    sb, sa, cb, ca = s.get('started_before_deadline'), s.get('started_after_deadline'), s.get('completed_before_deadline'), s.get('completed_after_deadline')
+    dre, dee = s.get('delta_real_eval_calls'), s.get('delta_engine_evaluations')
+    if not all(nonneg_int(v) for v in (sb, sa, cb, ca, dre, dee)):
+        raise ValueError(f'{ctx}: non-integer eval counters')
+    if not (dre == dee == sb + sa == cb + ca) or cb > sb or (sb - cb) > 1:
+        raise ValueError(f'{ctx}: causal/delta/straddling counter violation')
+    dfa, df, dfab = s.get('delta_gp_fit_attempts'), s.get('delta_gp_fits'), s.get('delta_gp_fit_aborts')
+    dff, dif, dnf = s.get('delta_gp_full_fits'), s.get('delta_gp_incremental_fits'), s.get('delta_gp_noop_fits')
+    dsq, dab, dfb = s.get('delta_surrogate_queries'), s.get('delta_abandoned_steps'), s.get('delta_fallback_evals')
+    if not all(nonneg_int(v) for v in (dfa, df, dfab, dff, dif, dnf, dsq, dab, dfb)):
+        raise ValueError(f'{ctx}: invalid delta GP/screening counters')
+    if dff + dif + dnf != df or df + dfab > dfa:
+        raise ValueError(f'{ctx}: delta GP fit conservation violated')
+    ts, tc, tx = s.get('delta_tiles_started'), s.get('delta_tiles_completed'), s.get('delta_tiles_cancelled')
+    if not all(nonneg_int(v) for v in (ts, tc, tx)):
+        raise ValueError(f'{ctx}: invalid tile counters')
+    if exp_var == 'v8_0a' and ts != tc + tx:
+        raise ValueError(f'{ctx}: tile conservation violated ({ts} != {tc} + {tx})')
+    sbef, saft = s.get('snapshot_size_before'), s.get('snapshot_size_after')
+    if not (isinstance(s.get('gp_ready_before'), bool) and nonneg_int(sbef) and nonneg_int(saft)):
+        raise ValueError(f'{ctx}: invalid snapshot metadata')
+    if exp_kind in ('batch_q', 'batch_schur_q'):
+        sss, ssc = s.get('delta_schur_screenings_started'), s.get('delta_schur_screenings_completed')
+        sse, ssl = s.get('delta_schur_selection_entries'), s.get('delta_schur_slots_selected')
+        sus, suc, scc = s.get('delta_schur_updates_started'), s.get('delta_schur_updates_completed'), s.get('delta_schur_conditioning_cancellations')
+        if not all(nonneg_int(v) for v in (sss, ssc, sse, ssl, sus, suc, scc)):
+            raise ValueError(f'{ctx}: missing Schur instrumentation counters')
+        if exp_kind == 'batch_q':
+            if any(v != 0 for v in (sss, ssc, sse, ssl, sus, suc, scc)):
+                raise ValueError(f'{ctx}: non-Schur batch_q reports non-zero Schur counters')
+        else:
+            if not (ssc <= sss and sse == ssc and sus <= ssl and suc <= sus and scc <= sse):
+                raise ValueError(f'{ctx}: inconsistent Schur counter invariants')
+            if sse == 0 and any(v != 0 for v in (ssl, sus, suc, scc)):
+                raise ValueError(f'{ctx}: non-zero Schur selection/update counters despite zero selection entries')
+    if exp_mode == 'warm_screen':
+        exp_snap = exp_param if exp_kind == 'bo_m' else 64
+        if not s['gp_ready_before'] or sbef != exp_snap or saft != sbef:
+            raise ValueError(f'{ctx}: warm_screen expected ready unchanged snapshot size {exp_snap}, got ready={s["gp_ready_before"]} before={sbef} after={saft}')
+        if dfa != 0 or df != 0 or dfab != 0 or dff != 0 or dif != 0:
+            raise ValueError(f'{ctx}: warm_screen must execute zero GP refits inside timed window')
+        if exp_var == 'v8_0a' and ts <= 0:
+            raise ValueError(f'{ctx}: warm_screen vacuous — delta_tiles_started == 0')
+        if exp_kind == 'batch_schur_q' and s.get('delta_schur_screenings_started', 0) <= 0:
+            raise ValueError(f'{ctx}: warm_screen Schur vacuous — delta_schur_screenings_started == 0')
+
+
 def _check_timed_and_wallclock(res: Dict[str, Any]) -> None:
     tr = res.get('timed_reactivity_ab')
     if not isinstance(tr, list) or not tr:
@@ -801,16 +1040,10 @@ def _check_timed_and_wallclock(res: Dict[str, Any]) -> None:
             sa_tot = 0
             for x in runs:
                 s = x.get(side)
-                if s.get('seed') != x['seed'] or s.get('variant') != exp_var or s.get('kind') != r['kind'] or s.get('param') != r['param']:
-                    raise ValueError(f'timed_reactivity_ab identity mismatch on {r["kind"]}/{side}')
-                sb, sa, cb, ca = s['started_before_deadline'], s['started_after_deadline'], s['completed_before_deadline'], s['completed_after_deadline']
-                if not all(nonneg_int(v) for v in (sb, sa, cb, ca)) or (sb + sa != cb + ca) or cb > sb:
-                    raise ValueError(f'timed_reactivity_ab causal counter violation on {r["kind"]}/{side}')
-                exp_ov = max(0.0, float(s['search_ms']) - float(r['budget_ms']))
-                if not near(float(s['overshoot_ms']), exp_ov, rtol=1e-6, atol=1e-6):
-                    raise ValueError(f'timed_reactivity_ab overshoot mismatch on {r["kind"]}/{side}')
+                ctx = f'timed_reactivity_ab:{r["kind"]}/{r["param"]}/{r["budget_ms"]}ms/{side}/s{x["seed"]}'
+                _verify_timed_react_rec(s, exp_var, 'cold_refit', r['kind'], r['param'], float(r['budget_ms']), x['seed'], ctx)
                 ovs.append(float(s['overshoot_ms']))
-                sa_tot += int(sa)
+                sa_tot += int(s['started_after_deadline'])
             if not (near(r[f'{side}_median_overshoot_ms'], statistics.median(ovs))
                     and near(r[f'{side}_max_overshoot_ms'], max(ovs))
                     and r[f'{side}_total_started_after_deadline'] == sa_tot):
@@ -828,32 +1061,69 @@ def _check_timed_and_wallclock(res: Dict[str, Any]) -> None:
         ovs = []
         sa_tot = 0
         for x in runs:
-            if x.get('variant') != 'v8_0a' or x.get('kind') != 'batch_schur_q' or x.get('param') != r['param']:
-                raise ValueError(f'timed_reactivity_schur identity mismatch on q={r["param"]}')
-            sb, sa, cb, ca = x['started_before_deadline'], x['started_after_deadline'], x['completed_before_deadline'], x['completed_after_deadline']
-            if not all(nonneg_int(v) for v in (sb, sa, cb, ca)) or (sb + sa != cb + ca) or cb > sb:
-                raise ValueError(f'timed_reactivity_schur causal counter violation on q={r["param"]}')
-            exp_ov = max(0.0, float(x['search_ms']) - float(r['budget_ms']))
-            if not near(float(x['overshoot_ms']), exp_ov, rtol=1e-6, atol=1e-6):
-                raise ValueError(f'timed_reactivity_schur overshoot mismatch on q={r["param"]}')
+            ctx = f'timed_reactivity_schur:q{r["param"]}/{r["budget_ms"]}ms/s{x.get("seed")}'
+            _verify_timed_react_rec(x, 'v8_0a', 'cold_refit', 'batch_schur_q', r['param'], float(r['budget_ms']), x['seed'], ctx)
             ovs.append(float(x['overshoot_ms']))
-            sa_tot += int(sa)
+            sa_tot += int(x['started_after_deadline'])
         if not (near(r['median_overshoot_ms'], statistics.median(ovs))
                 and near(r['max_overshoot_ms'], max(ovs))
                 and r.get('total_started_after_deadline') == sa_tot):
             raise ValueError('timed_reactivity_schur aggregate mismatch')
 
+    # R2-A01 + R2-A03: Warm-screening non-vacuous timed reactivity & public-limit stress cases
+    ws = res.get('warm_screening_ab')
+    if not isinstance(ws, list) or [(r.get('kind'), r.get('param'), r.get('budget_ms')) for r in ws] != V8_0A_MANIFEST['warm_screen_cases']:
+        raise ValueError('missing/invalid warm_screening_ab manifest')
+    for r in ws:
+        runs = r.get('runs')
+        if not isinstance(runs, list) or [x.get('seed') for x in runs] != V8_0A_MANIFEST['warm_screen_seeds']:
+            raise ValueError(f'warm_screening_ab seed mismatch on {r["kind"]}')
+        for side, exp_var in (('base', 'v7_0_0'), ('opt', 'v8_0a')):
+            ovs = []
+            sa_tot = 0
+            for x in runs:
+                s = x.get(side)
+                ctx = f'warm_screening_ab:{r["kind"]}/{r["param"]}/{r["budget_ms"]}ms/{side}/s{x["seed"]}'
+                _verify_timed_react_rec(s, exp_var, 'warm_screen', r['kind'], r['param'], float(r['budget_ms']), x['seed'], ctx)
+                ovs.append(float(s['overshoot_ms']))
+                sa_tot += int(s['started_after_deadline'])
+            if not (near(r[f'{side}_median_overshoot_ms'], statistics.median(ovs))
+                    and near(r[f'{side}_max_overshoot_ms'], max(ovs))
+                    and r[f'{side}_total_started_after_deadline'] == sa_tot):
+                raise ValueError(f'warm_screening_ab aggregate mismatch on {r["kind"]}/{side}')
+
+    wss = res.get('warm_screening_schur')
+    if not isinstance(wss, list) or [(r.get('param'), r.get('budget_ms')) for r in wss] != V8_0A_MANIFEST['warm_screen_schur_cases']:
+        raise ValueError('missing/invalid warm_screening_schur manifest')
+    for r in wss:
+        if r.get('kind') != 'batch_schur_q':
+            raise ValueError('warm_screening_schur kind mismatch')
+        runs = r.get('runs')
+        if not isinstance(runs, list) or [x.get('seed') for x in runs] != V8_0A_MANIFEST['warm_screen_seeds']:
+            raise ValueError(f'warm_screening_schur seed mismatch on q={r["param"]}')
+        ovs = []
+        sa_tot = 0
+        for x in runs:
+            ctx = f'warm_screening_schur:q{r["param"]}/{r["budget_ms"]}ms/s{x.get("seed")}'
+            _verify_timed_react_rec(x, 'v8_0a', 'warm_screen', 'batch_schur_q', r['param'], float(r['budget_ms']), x['seed'], ctx)
+            ovs.append(float(x['overshoot_ms']))
+            sa_tot += int(x['started_after_deadline'])
+        if not (near(r['median_overshoot_ms'], statistics.median(ovs))
+                and near(r['max_overshoot_ms'], max(ovs))
+                and r.get('total_started_after_deadline') == sa_tot):
+            raise ValueError('warm_screening_schur aggregate mismatch')
+
     wc = res.get('equal_wallclock_ab')
     if not isinstance(wc, list):
         raise ValueError('missing equal_wallclock_ab')
     exp_wc = [
-        (eng, bench, b_ms, d_us)
-        for (eng, bench, _) in V8_0A_MANIFEST['wallclock_cases']
+        (eng, bench, direction, b_ms, d_us)
+        for (eng, bench, direction) in V8_0A_MANIFEST['wallclock_cases']
         for b_ms in V8_0A_MANIFEST['wallclock_budgets_ms']
         for d_us in V8_0A_MANIFEST['wallclock_delays_us']
     ]
-    if [(r.get('engine'), r.get('benchmark'), r.get('budget_ms'), r.get('delay_us')) for r in wc] != exp_wc:
-        raise ValueError('equal_wallclock_ab manifest mismatch')
+    if [(r.get('engine'), r.get('benchmark'), r.get('direction'), r.get('budget_ms'), r.get('delay_us')) for r in wc] != exp_wc:
+        raise ValueError('equal_wallclock_ab manifest/direction mismatch')
     for r in wc:
         runs = r.get('runs')
         if not isinstance(runs, list) or [x.get('seed') for x in runs] != V8_0A_MANIFEST['wallclock_seeds']:
@@ -865,23 +1135,56 @@ def _check_timed_and_wallclock(res: Dict[str, Any]) -> None:
             for x in runs:
                 s = x.get(side)
                 ctx = f'wallclock:{r["engine"]}/{r["benchmark"]}/{r["budget_ms"]}ms/{r["delay_us"]}us/{side}/s{x["seed"]}'
-                if s.get('seed') != x['seed'] or s.get('variant') != exp_var or s.get('engine') != r['engine']:
-                    raise ValueError(f'{ctx}: identity mismatch')
+                # R2-D01: enforce ALL nested identity fields
+                if (s.get('seed') != x['seed'] or s.get('variant') != exp_var or s.get('engine') != r['engine']
+                        or s.get('benchmark') != r['benchmark']
+                        or not (finite_num(s.get('budget_ms')) and near(float(s['budget_ms']), float(r['budget_ms'])))
+                        or s.get('delay_us') != r['delay_us']):
+                    raise ValueError(f'{ctx}: nested identity mismatch')
                 if s.get('loop_allocations') != 0 or s.get('recording_truncated'):
                     raise ValueError(f'{ctx}: alloc or recording truncation violation')
+                # R2-D03: physical timing invariants
+                for tk in ('build_ms', 'search_ms', 'eval_ms', 'extract_ms', 'total_ms', 'overshoot_ms'):
+                    if not (finite_num(s.get(tk)) and float(s[tk]) >= 0.0):
+                        raise ValueError(f'{ctx}: invalid {tk}')
+                sm = float(s['search_ms'])
+                em = float(s['eval_ms'])
+                if sm <= 0.0 or sm + 0.05 < float(r['budget_ms']):
+                    raise ValueError(f'{ctx}: search_ms {sm:.4f} below pure timed budget {r["budget_ms"]}')
+                if not near(float(s['build_ms']) + sm + float(s['extract_ms']), float(s['total_ms'])):
+                    raise ValueError(f'{ctx}: total_ms != build+search+extract')
+                if em > sm + max(0.25, 0.05 * sm):
+                    raise ValueError(f'{ctx}: eval_ms exceeds search_ms')
                 ev = s['evaluations']
                 if not (nonneg_int(ev) and s.get('real_eval_calls') == ev):
                     raise ValueError(f'{ctx}: real_eval_calls != evaluations')
                 sb, sa, cb, ca = s['started_before_deadline'], s['started_after_deadline'], s['completed_before_deadline'], s['completed_after_deadline']
                 if not all(nonneg_int(v) for v in (sb, sa, cb, ca)) or (sb + sa != ev) or (cb + ca != ev) or cb > sb:
                     raise ValueError(f'{ctx}: causal temporal eval counter violation')
-                if ev - cb - sa > 1:
-                    raise ValueError(f'{ctx}: > 1 serial straddling evaluation ({ev - cb - sa})')
+                if (sb - cb) > 1 or (ev - cb - sa) > 1:
+                    raise ValueError(f'{ctx}: > 1 serial straddling evaluation ({sb - cb})')
+                if int(r['delay_us']) > 0 and ev > 0:
+                    min_eval_ms = ev * (int(r['delay_us']) / 1000.0) * 0.70
+                    if em + 0.05 < min_eval_ms:
+                        raise ValueError(f'{ctx}: eval_ms {em:.3f} below physical delay lower bound {min_eval_ms:.3f}')
+                    max_cb = int((float(r['budget_ms']) + 0.5) / (int(r['delay_us']) / 1000.0)) + 2
+                    if cb > max_cb:
+                        raise ValueError(f'{ctx}: completed_before_deadline {cb} exceeds physical deadline capacity {max_cb}')
                 if (cb > 0) != bool(s['has_admissible']):
                     raise ValueError(f'{ctx}: has_admissible contradicts completed_before_deadline')
+                if (ev > 0) != (s.get('final_score') is not None):
+                    raise ValueError(f'{ctx}: final_score null status contradicts evaluations={ev}')
+                if not isinstance(s.get('final_feasible'), bool):
+                    raise ValueError(f'{ctx}: non-bool final_feasible')
+                if r['engine'] in ('bo', 'sa_moead') and s['final_feasible'] is not (ev > 0):
+                    raise ValueError(f'{ctx}: final_feasible must equal (evaluations > 0) on {r["engine"]}')
+                if r['engine'] == 'cbo' and ev == 0 and s['final_feasible'] is not False:
+                    raise ValueError(f'{ctx}: cbo final_feasible must be false when evaluations == 0')
                 if s['has_admissible']:
                     if r['engine'] == 'sa_moead':
                         verify_zdt1_pareto_front(s.get('admissible_pareto_x'), s.get('admissible_pareto_f'), float(s['admissible_score']), ctx)
+                        if len(s['admissible_pareto_f']) > cb:
+                            raise ValueError(f'{ctx}: admissible front size exceeds completed_before_deadline')
                         adm_feas_cnt += 1
                         adm_scs.append(float(s['admissible_score']))
                     elif r['engine'] == 'cbo':
@@ -905,9 +1208,68 @@ def _check_timed_and_wallclock(res: Dict[str, Any]) -> None:
                 else:
                     if s.get('admissible_score') is not None or s.get('admissible_feasible'):
                         raise ValueError(f'{ctx}: missing admissible run has non-null score/feasible')
+                    if r['engine'] == 'sa_moead' and (s.get('admissible_pareto_x') != [] or s.get('admissible_pareto_f') != []):
+                        raise ValueError(f'{ctx}: missing admissible sa_moead run has non-empty admissible_pareto')
+
+                # R2-D02 + R2-D05: Post-return witnesses, monotonicity & recording-buffer verification
+                if r['engine'] == 'sa_moead':
+                    rcap = s.get('recording_capacity')
+                    revs = s.get('recorded_evaluations')
+                    radm = s.get('recorded_admissible_evaluations')
+                    if not (nonneg_int(rcap) and rcap >= 4096 and nonneg_int(revs) and nonneg_int(radm)
+                            and revs == ev and revs <= rcap and radm == cb):
+                        raise ValueError(f'{ctx}: recording buffer counter violation')
+                    fin_exp = float(s['final_score']) if s.get('final_score') is not None else None
+                    verify_zdt1_pareto_front(s.get('all_pareto_x'), s.get('all_pareto_f'), fin_exp, f'{ctx}:final')
+                    if ev > 0 and len(s['all_pareto_f']) == 0:
+                        raise ValueError(f'{ctx}: non-zero evaluations yet empty all_pareto front')
+                    if len(s['all_pareto_f']) > ev:
+                        raise ValueError(f'{ctx}: all_pareto front size exceeds evaluations')
+                    if s['has_admissible']:
+                        if fin_exp is None or fin_exp < float(s['admissible_score']) - 1e-9:
+                            raise ValueError(f'{ctx}: post-return HV below admissible HV')
+                        all_f = [(float(f[0]), float(f[1])) for f in s['all_pareto_f']]
+                        for af in s['admissible_pareto_f']:
+                            a0, a1 = float(af[0]), float(af[1])
+                            if not any(f0 <= a0 + 1e-9 and f1 <= a1 + 1e-9 for f0, f1 in all_f):
+                                raise ValueError(f'{ctx}: admissible Pareto point not dominated by or equal to all_pareto')
+                        if ca == 0 and (s['admissible_pareto_x'] != s['all_pareto_x']
+                                        or s['admissible_pareto_f'] != s['all_pareto_f']):
+                            raise ValueError(f'{ctx}: zero post-deadline evals yet admissible_pareto != all_pareto')
+                elif r['engine'] == 'cbo':
+                    if s.get('final_score') is not None:
+                        fobj, fg_or, fviol, ffeas = oracle_constrained(r['benchmark'], s.get('final_x'), f'{ctx}:final')
+                        fg = s.get('final_g')
+                        if not (near(fobj, float(s['final_score']), rtol=1e-7, atol=1e-9)
+                                and near(fviol, float(s['final_violation']), rtol=1e-7, atol=1e-9)
+                                and s['final_feasible'] == ffeas
+                                and isinstance(fg, list) and len(fg) == len(fg_or)
+                                and all(near(float(a), b, rtol=1e-7, atol=1e-9) for a, b in zip(fg, fg_or))):
+                            raise ValueError(f'{ctx}: constrained post-return witness mismatch')
+                        if s['has_admissible']:
+                            if s['admissible_feasible']:
+                                if not s['final_feasible'] or float(s['final_score']) > float(s['admissible_score']) + 1e-9:
+                                    raise ValueError(f'{ctx}: CBO post-return violates Deb monotonicity vs feasible admissible')
+                            elif not s['final_feasible'] and float(s['final_violation']) > float(s['admissible_violation']) + 1e-9:
+                                raise ValueError(f'{ctx}: CBO post-return violation worse than admissible')
+                            if ca == 0 and (s['final_feasible'] != s['admissible_feasible']
+                                            or not near(float(s['final_score']), float(s['admissible_score']), rtol=1e-7, atol=1e-9)
+                                            or not near(float(s['final_violation']), float(s['admissible_violation']), rtol=1e-7, atol=1e-9)):
+                                raise ValueError(f'{ctx}: CBO zero post-deadline evals yet final != admissible')
+                else:
+                    if s.get('final_score') is not None:
+                        fsc_or = oracle_single(r['benchmark'], s.get('final_x'), f'{ctx}:final')
+                        if not near(fsc_or, float(s['final_score']), rtol=1e-7, atol=1e-9):
+                            raise ValueError(f'{ctx}: single post-return witness mismatch')
+                        if s['has_admissible']:
+                            if float(s['final_score']) > float(s['admissible_score']) + 1e-9:
+                                raise ValueError(f'{ctx}: BO post-return score worse than admissible')
+                            if ca == 0 and not near(float(s['final_score']), float(s['admissible_score']), rtol=1e-7, atol=1e-9):
+                                raise ValueError(f'{ctx}: BO zero post-deadline evals yet final != admissible')
+
                 if s.get('final_feasible') and s.get('final_score') is not None:
                     fin_scs.append(float(s['final_score']))
-                exp_ov = max(0.0, float(s['search_ms']) - float(r['budget_ms']))
+                exp_ov = max(0.0, sm - float(r['budget_ms']))
                 if not near(float(s['overshoot_ms']), exp_ov, rtol=1e-6, atol=1e-6):
                     raise ValueError(f'{ctx}: overshoot mismatch')
                 ovs.append(float(s['overshoot_ms']))
@@ -955,9 +1317,9 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
     lines.append('- **Historical reports note (F07)**: reports `REPORT-V5-V6.md`, `REPORT-V6-1.md`, `REPORT-V6-2.md`, and `REPORT-V7.md` on this branch are live non-regression runs executed against current V8.0a headers (with explicit current `headers_digest`); the frozen historical V7.0.0 proofs remain preserved immutably at signed tag `v7.0.0` (`e8c2788f4c65`).')
     lines.append('')
 
-    lines.append('## 2. Six-Way GP Causal Ablation + Isotropic Control & SIMD Tile Sweep (A04, C05)')
+    lines.append('## 2. Six-Way GP Causal Ablation + Isotropic Control & SIMD Tile Sweep (A04, C05, R2-B02)')
     lines.append('')
-    lines.append('Separates mathematical workload reduction (amortized ARD), identical-model algorithmic speedup (incremental Cholesky at identical ARD), and identical-model SIMD block TRSM (`d = 6`, 5 interleaved reps per size; checksums verified equal across mathematically equivalent variants `v7_hist == v8_compat == v8_simd_only`, `v8_ard_full_ctrl == v8_inc_scalar == v8_full`, and `v7_iso == v8_iso_inc`).')
+    lines.append('Separates mathematical workload reduction (amortized ARD), identical-model algorithmic speedup (incremental Cholesky at identical ARD), and identical-model SIMD block TRSM (`d = 6`, 5 interleaved reps per size). Per-probe numerical parity (16 common probes evaluated at BOTH mid-append [Step 7, `M-9`] and late-append [Step 15, `M-1`] active-incremental stages, with exact IEEE-754 ULP distance and FNV-1a bit-digest verification) is verified across every mathematically equivalent pair.')
     lines.append('')
     lines.append('| Archive M | V7 Hist (fit/pred ms) | V8 Compat (ms) | V8 SIMD-Only (ms) | V8 ARD-Full Ctrl (ms) | V8 Inc-Scalar (ms) | V8 Full (ms) | V7 Iso -> V8 Iso-Inc (ms) | Total Speedup (V7->V8 Full) |')
     lines.append('|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
@@ -974,7 +1336,21 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
             f'**{spd:.2f}x** |'
         )
     lines.append('')
-    lines.append('### SIMD Block TRSM Tile-Width Sweep (`M = 256`, `d = 6`, Identical Posterior, Checksums Verified Equal)')
+    lines.append('### Multi-Stage Per-Probe Numerical Parity (`M = 512`, 16 Mid-Append [Step 7] + 16 Late-Append [Step 15] Active-Incremental Probes x 5 Reps, R2-B02)')
+    lines.append('')
+    lines.append('| Equivalent Pair | Max `|dmu|` | Max `|dvar|` | Max Rel Diff | Max ULP | Bit-Exact Digest |')
+    lines.append('|---|---:|---:|---:|---:|---|')
+    p512 = res['gp_ablation'][-1]['probe_parity']
+    for pk in ('v7_hist__vs__v8_compat', 'v7_hist__vs__v8_simd_only', 'v8_ard_full_ctrl__vs__v8_inc_scalar',
+               'v8_ard_full_ctrl__vs__v8_full', 'v7_iso__vs__v8_iso_inc'):
+        pm = p512[pk]
+        lbl = pk.replace('__vs__', ' vs ')
+        lines.append(
+            f'| `{lbl}` | {pm["max_abs_mu_diff"]:.3e} | {pm["max_abs_var_diff"]:.3e} | '
+            f'{pm["max_rel_diff"]:.3e} | {pm["max_ulp_diff"]} | {"yes" if pm["bit_exact"] else "no"} |'
+        )
+    lines.append('')
+    lines.append('### SIMD Block TRSM Tile-Width Sweep (`M = 256`, `d = 6`, Identical Posterior, Per-Probe Parity Verified)')
     lines.append('')
     lines.append('| Tile Width B | 1 | 2 | 3 | 4 | 7 | 8 | 15 | 16 |')
     lines.append('|---|---:|---:|---:|---:|---:|---:|---:|---:|')
@@ -993,9 +1369,9 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
         )
     lines.append('')
 
-    lines.append('## 3. All 6 Surrogate Engines Paired A/B with Decomposed Timings (5 Seeds, AB/BA, F05)')
+    lines.append('## 3. All 6 Surrogate Engines Paired A/B with Decomposed Timings (5 Seeds, AB/BA, F05, R2-E03)')
     lines.append('')
-    lines.append('`batch_bo` compares default `prior_kernel` (V7.0.0) vs default `prior_kernel` (V8.0a). Timings are explicitly decomposed into `build_ms`, `search_ms`, `extract_ms`, and `total_ms` (never conflating search-only with end-to-end).')
+    lines.append('`batch_bo` compares default `prior_kernel` (V7.0.0) vs default `prior_kernel` (V8.0a). Timings are decomposed into measured solver phases (`build_ms`, `search_ms`, `extract_ms`) and their sum `total_ms` (excluding external benchmark-wrapper setup, not full OS process wall time).')
     lines.append('')
     lines.append('| Engine | Benchmark | Evals | V7 Search / Total (ms) | V8.0a Search / Total (ms) | Search Speedup | Total Speedup | V7 Feas Med Score | V8.0a Feas Med Score | V8.0a Inc/Full/Noop Fits |')
     lines.append('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|')
@@ -1015,9 +1391,9 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
         )
     lines.append('')
 
-    lines.append('## 4. ARD Amortization Cadence Sensitivity Sweep (A05)')
+    lines.append('## 4. ARD Amortization Cadence Sensitivity Sweep (A05, R2-E01)')
     lines.append('')
-    lines.append('Measures speed/quality trade-offs across `ard_refit_interval = 1` (V7 ARD frequency) vs V8.0a defaults vs aggressive cadences on strongly anisotropic (`aniso10`, `aniso32`), curved-valley (`rosenbrock10`), multimodal (`ackley10`), constrained (`spring`), and frequent-eviction (`evict_hartmann6`, `max_archive = 48`) problems. Note: enabling `ard_refit_interval > 1` changes the statistical model and does not preserve V7 trajectories.')
+    lines.append('Covers all 6 surrogate engines (`bo`, `batch_bo`, `sa_lshade`, `sa_sepcma`, `cbo`, `sa_moead`) across `ard_refit_interval = 1` (V7 ARD frequency) vs V8.0a defaults vs aggressive cadences on strongly anisotropic (`aniso10`, `aniso32`), curved-valley (`rosenbrock10`), multimodal (`ackley10`, `hartmann6`), constrained (`spring`), multi-objective (`zdt1_6d`, HV), and frequent-eviction (`evict_hartmann6`, `max_archive = 48`) problems. Note: enabling `ard_refit_interval > 1` changes the statistical model and does not preserve V7 trajectories.')
     lines.append('')
     lines.append('| Engine / Benchmark | Evals | Cadence K | Med Score | Med Search (ms) | Mean Inc/Full Fits | Mean ARD Refits |')
     lines.append('|---|---:|---:|---:|---:|---:|---:|')
@@ -1035,9 +1411,9 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
 
     lines.append('## 5. BatchBayesOpt Acquisition Qualification: 20-Seed Diversity Study (A01) & 2x3 Tie-Break Ablation (D02)')
     lines.append('')
-    lines.append('Default `BatchBayesOptConfig::diversity_mode` remains `BatchDiversityMode::prior_kernel` (A01); `posterior_schur` is opt-in (greedy Kriging Believer, NOT joint Monte-Carlo $q$-EI). Normalized paired differences `(schur - prior) / IQR(prior)` are negative when `posterior_schur` improves on `prior_kernel`; 95% CIs come from 2,000 deterministic paired bootstrap resamples.')
+    lines.append('Default `BatchBayesOptConfig::diversity_mode` remains `BatchDiversityMode::prior_kernel` (A01); `posterior_schur` is opt-in (greedy Kriging Believer, NOT joint Monte-Carlo $q$-EI). Normalized paired differences `(schur - prior) / IQR(prior)` are negative when `posterior_schur` improves on `prior_kernel`. Severe regression `> 0.25 IQR` denotes `(schur - prior) / IQR(prior) > 0.25` (NOT a 25% relative score degradation, R2-E02); 95% CIs are per-cell conditional paired bootstrap intervals (2,000 deterministic resamples, no multiple-comparison adjustment).')
     lines.append('')
-    lines.append('| Benchmark | q | Prior-K Med (Default) | Schur Med (Opt-In) | None Med | Schur vs Prior-K W/T/L | Norm Diff Mean [95% CI] | Severe Reg (>25% IQR) | Prior-K / Schur `ask()` (ms) |')
+    lines.append('| Benchmark | q | Prior-K Med (Default) | Schur Med (Opt-In) | None Med | Schur vs Prior-K W/T/L | Norm Diff Mean [95% CI] | Severe Reg (>0.25 IQR) | Prior-K / Schur `ask()` (ms) |')
     lines.append('|---|---:|---:|---:|---:|---|---|---:|---:|')
     for r in res['batch_diversity_ab']:
         mp = r['modes']['prior_kernel']
@@ -1052,7 +1428,9 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
             f'{st["severe_regression_rate"] * 100:.0f}% | {mp["median_selection_ms"]:.2f} / {ms["median_selection_ms"]:.2f} |'
         )
     lines.append('')
-    lines.append('### 2x3 Zero-EI LCB Tie-Break Causal Ablation (D02, 10 Seeds)')
+    lines.append('### 2x3 Lexicographic LCB Tie-Break Causal Ablation (D02, R2-C03, 10 Seeds)')
+    lines.append('')
+    lines.append('When `tb = 1`, exact EI ties (both zero-EI and strictly positive-EI ties) are broken lexicographically by larger `-LCB` (`tb0 == tb1` below reflects the absence of exact EI ties on these continuous benchmarks; positive-EI tie divergence is verified deterministically in `audit_v8_0a_r2()`).')
     lines.append('')
     lines.append('| Benchmark | q | Prior-K (tb=0 / tb=1) | Schur (tb=0 / tb=1) | None (tb=0 / tb=1) |')
     lines.append('|---|---:|---:|---:|---:|')
@@ -1096,9 +1474,11 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
         )
     lines.append('')
 
-    lines.append('## 7. Timed Deadline Reactivity (A03) & Equal-Wall-Clock Comparison (F06)')
+    lines.append('## 7. Timed Deadline Reactivity: Cold-Refit (A03), Warm-Screening & Public Limits (R2-A01/A03), and Equal-Wall-Clock (F06)')
     lines.append('')
-    lines.append('Verifies that adaptive timed tile widths and interruptible `predict_block_status()` preserve V6.2/V7 cooperative deadline reactivity across large `M`, `K`, `M_obj`, and `q`, with zero clock reads under `Budget(work)`.')
+    lines.append('### 7a. Cold-Refit Timed Reactivity (`timed_reactivity_ab` & `timed_reactivity_schur`, 3 Seeds)')
+    lines.append('')
+    lines.append('Starts timed window immediately after LHS initialization (first step triggers cold GP refit). Every run verifies `delta_real_eval_calls == delta_engine_evaluations == started_before + started_after == completed_before + completed_after`, `0 <= started_before - completed_before <= 1`, and zero clock reads under `Budget(work)`.')
     lines.append('')
     lines.append('| Workload | Param | Budget (ms) | V7 Med / Max Overshoot (ms) | V8.0a Med / Max Overshoot (ms) | V7 / V8 Started After DL |')
     lines.append('|---|---:|---:|---:|---:|---:|')
@@ -1115,9 +1495,51 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
             f'{r["median_overshoot_ms"]:.2f} / {r["max_overshoot_ms"]:.2f} | n/a / {r["total_started_after_deadline"]} |'
         )
     lines.append('')
-    lines.append('### Equal-Wall-Clock V7.0.0 vs V8.0a (Strictly Deadline-Admissible Incumbents/Fronts, 5 Seeds, AB/BA, F06)')
+    lines.append('### 7b. Warm-Screening Non-Vacuous Reactivity & Public-Limit Stress Cases (R2-A01, R2-A03, 3 Seeds)')
     lines.append('')
-    lines.append('| Engine / Bench | Budget | Delay | V7 Admissible Med Score (Comp Before DL) | V8.0a Admissible Med Score (Comp Before DL) | V7 / V8 Max Overshoot (ms) | V7 / V8 Post-Return Final Score |')
+    lines.append('GP snapshot is pre-fitted and ready BEFORE the timed window (`snapshot_size_before == M`, `delta_gp_fit_attempts == 0`), proving execution directly exercises Block TRSM screening, multi-GP acquisition (`K=64`, `M_obj=16`), `M=2048` 100 us budgets, and `q=256` Schur conditioning (`tiles_started = tiles_completed + tiles_cancelled > 0`).')
+    lines.append('')
+    lines.append('| Workload | Param | Budget (ms) | Snap M | V7 Med / Max Ov (ms) | V8.0a Med / Max Ov (ms) | V8 Tiles (St/Co/Ca) | V8 SurrQ / AbSteps | V7 / V8 SA |')
+    lines.append('|---|---:|---:|---:|---:|---:|---|---|---:|')
+    for r in res['warm_screening_ab']:
+        st_s = sum(x['opt']['delta_tiles_started'] for x in r['runs'])
+        co_s = sum(x['opt']['delta_tiles_completed'] for x in r['runs'])
+        ca_s = sum(x['opt']['delta_tiles_cancelled'] for x in r['runs'])
+        sq_s = sum(x['opt']['delta_surrogate_queries'] for x in r['runs'])
+        ab_s = sum(x['opt']['delta_abandoned_steps'] for x in r['runs'])
+        snap_m = r['runs'][0]['opt']['snapshot_size_before']
+        lines.append(
+            f'| `{r["kind"]}` | {r["param"]} | {r["budget_ms"]:.1f} | {snap_m} | '
+            f'{r["base_median_overshoot_ms"]:.2f} / {r["base_max_overshoot_ms"]:.2f} | '
+            f'{r["opt_median_overshoot_ms"]:.2f} / {r["opt_max_overshoot_ms"]:.2f} | '
+            f'{st_s}/{co_s}/{ca_s} | {sq_s} / {ab_s} | '
+            f'{r["base_total_started_after_deadline"]} / {r["opt_total_started_after_deadline"]} |'
+        )
+    lines.append('')
+    lines.append('| Schur Warm-Screen | q | Budget (ms) | Snap M | Med / Max Ov (ms) | Tiles (St/Co/Ca) | SelEntries / Slots / Upd(St/Co) / CondCa | SA |')
+    lines.append('|---|---:|---:|---:|---:|---|---|---:|')
+    for r in res['warm_screening_schur']:
+        st_s = sum(x['delta_tiles_started'] for x in r['runs'])
+        co_s = sum(x['delta_tiles_completed'] for x in r['runs'])
+        ca_s = sum(x['delta_tiles_cancelled'] for x in r['runs'])
+        se_s = sum(x['delta_schur_selection_entries'] for x in r['runs'])
+        sl_s = sum(x['delta_schur_slots_selected'] for x in r['runs'])
+        us_s = sum(x['delta_schur_updates_started'] for x in r['runs'])
+        uc_s = sum(x['delta_schur_updates_completed'] for x in r['runs'])
+        cc_s = sum(x['delta_schur_conditioning_cancellations'] for x in r['runs'])
+        snap_m = r['runs'][0]['snapshot_size_before']
+        lines.append(
+            f'| `batch_schur_q` | {r["param"]} | {r["budget_ms"]:.1f} | {snap_m} | '
+            f'{r["median_overshoot_ms"]:.2f} / {r["max_overshoot_ms"]:.2f} | '
+            f'{st_s}/{co_s}/{ca_s} | {se_s} / {sl_s} / {us_s}/{uc_s} / {cc_s} | '
+            f'{r["total_started_after_deadline"]} |'
+        )
+    lines.append('')
+    lines.append('### 7c. Equal-Wall-Clock V7.0.0 vs V8.0a (Strictly Deadline-Admissible & Post-Return Witnesses, 3 Engines x 3 Budgets x 2 Delays, 5 Seeds/Cell, F06/R2-D02/R2-E04)')
+    lines.append('')
+    lines.append('Reports feasible admissible run counts (`feas/5`) before conditional medians; both admissible and post-return witnesses are independently re-evaluated in pure Python with monotonicity and Pareto dominance checks (these 18 cells are conditioned on 3 specific engine/benchmark pairs, not a universal dominance claim).')
+    lines.append('')
+    lines.append('| Engine / Bench | Budget | Delay | V7 Adm Feas & Med (Comp Before DL) | V8.0a Adm Feas & Med (Comp Before DL) | V7 / V8 Max Overshoot (ms) | V7 / V8 Post-Return Final Score |')
     lines.append('|---|---:|---:|---|---|---:|---|')
     for r in res['equal_wallclock_ab']:
         def _fs(v: Optional[float]) -> str:
@@ -1132,8 +1554,8 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
                 bs_s = f'**{bs_s}**'
         lines.append(
             f'| `{r["engine"]}` / `{r["benchmark"]}` | {r["budget_ms"]:.0f} ms | {r["delay_us"]} us | '
-            f'{bs_s} ({r["base_median_completed_before"]:.0f} ev) | '
-            f'{os_s} ({r["opt_median_completed_before"]:.0f} ev) | '
+            f'{r["base_admissible_feasible_count"]}/5, {bs_s} ({r["base_median_completed_before"]:.0f} ev) | '
+            f'{r["opt_admissible_feasible_count"]}/5, {os_s} ({r["opt_median_completed_before"]:.0f} ev) | '
             f'{r["base_max_overshoot_ms"]:.2f} / {r["opt_max_overshoot_ms"]:.2f} | '
             f'{_fs(r["base_median_final_score"])} / {_fs(r["opt_median_final_score"])} |'
         )
@@ -1141,9 +1563,10 @@ def verify_and_render(repo: Path, res: Dict[str, Any], verify_git_ref: bool = Fa
 
     lines.append('## 8. Contracts, Numerical Accuracy & Scope Boundaries')
     lines.append('')
-    lines.append('- **Numerical accuracy (B02)**: `RankGpModel` shares a single `factor_cholesky_row()` helper between incremental and full paths; factorization residual $\\|L L^\\top - (K + \\sigma_n^2 I)\\|_\\infty < 10^{-12}$ and linear-system residual $\\|(K + \\sigma_n^2 I)\\alpha - y_{\\text{warped}}\\|_\\infty < 10^{-11}$ are verified against an independent dense Cholesky oracle, with `<= 4 ULP` enforced across all compilers in `audit_v8_0a_r1()` (0-ULP observed locally on identical-path AppleClang 21 and GCC 16 builds).')
-    lines.append('- **Escalated-nugget & cancellation contract (B03/B04/B05)**: incremental appends continue at `active_nugget()` (Cauchy interlacing) and fall back cleanly to full Cholesky restarting from `max(1e-9, cfg.nugget)` on instability; cancelling prior to full-Cholesky invalidation preserves every committed snapshot field and prediction bit-exactly; `fit_with_cancel()` returning `FitStatus::success` satisfies exact conservation `full_fits() + incremental_fits() + noop_fits() == gp_fits`.')
-    lines.append('- **API & migration contracts (C01/C02/D03/E03)**: `predict_block*` requires disjoint buffers, leaves stride padding `[fitted_size()..v_stride-1]` untouched, and performs zero clock reads under `Budget(work)`. `posterior_cov_from_v()` requires whitened vectors from the active committed snapshot. `BatchBayesOpt::run()` dispatches through `invoke_eval_const()` whenever `evaluate() const` is available (matching `run_parallel()`). `ConstrainedBayesOpt` falls back deterministically to `argmax sum_plateau_sd` (or mean finite log-PoF) if all candidates saturate to `-inf`.')
+    lines.append('- **Numerical accuracy (B02, R2-B02/B04)**: `RankGpModel` shares a single `factor_cholesky_row()` helper between incremental and full paths; factorization residual $\\|L L^\\top - (K + \\sigma_n^2 I)\\|_\\infty < 10^{-12}$ and linear-system residual $\\|(K + \\sigma_n^2 I)\\alpha - y_{\\text{warped}}\\|_\\infty < 10^{-11}$ are verified against an independent dense Cholesky oracle, with `<= 4 ULP` enforced across all compilers in `audit_v8_0a_r1()` (0-ULP observed locally on identical-path AppleClang 21 and GCC 16 builds). Canonical ordered `kernel_corr()` guarantees bit-exact symmetry `k(a,b) == k(b,a)` and exact `k(a,a) == 1.0`, while factorization uses materialized pre-scaled archive coordinates (cross-path differences bounded by covariance residual tests).')
+    lines.append('- **Escalated-nugget & cancellation contract (B03/B04/B05, R2-B03)**: incremental appends continue at `active_nugget()` (Cauchy interlacing) and fall back cleanly to full Cholesky restarting from `max(1e-9, cfg.nugget)` on instability; cancelling prior to full-Cholesky invalidation preserves every committed snapshot field and prediction bit-exactly; `fit_with_cancel()` returning `FitStatus::success` satisfies exact conservation `full_fits() + incremental_fits() + noop_fits() == gp_fits`. TRSM cancellation is swept across entry, kernel, TRSM, and finalization phases for all tile widths `1..16` with `BlockScratch` reuse and padding-sentinel verification in `audit_v8_0a_r2()`.')
+    lines.append('- **Batch Schur hybrid fallback & tie-break contracts (C04, R2-C02/C03, R2-A02)**: on Schur numerical anomaly at slot `s`, `select_batch_from_pool()` executes a deterministic hybrid fallback retaining Schur conditioning from already-committed slots `< s` and switching to `prior_kernel` penalization from failing slot `s` onward (Pass 2 is an indivisible atomic commit, verified against a hybrid reference oracle + premature-Pass-1 mutation detector in `audit_v8_0a_r2()`). Under timed budgets, `BatchBayesOpt` routes active candidates in history-filtered sparse tiles through interruptible `count = 1` block TRSM (`R2-A02`). Lexicographic LCB tie-breaking resolves all exact EI ties (both zero-EI and strictly positive-EI).')
+    lines.append('- **API & migration contracts (C01/C02/D03/E03)**: `predict_block*` requires disjoint buffers, leaves stride padding `[fitted_size()..v_stride-1]` untouched, and performs zero clock reads under `Budget(work)`. `posterior_cov_from_v()` requires whitened vectors from the active committed snapshot. `BatchBayesOpt::run()` dispatches through `invoke_eval_const()` whenever `evaluate() const` is available (matching `run_parallel()`). `ConstrainedBayesOpt` falls back deterministically to `argmax sum_plateau_sd` (or `0.5 / K` scaled mean finite log-PoF) if all candidates saturate to `-inf`.')
     lines.append('')
     return '\n'.join(lines) + '\n'
 

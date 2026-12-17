@@ -473,6 +473,9 @@ public:
     std::uint64_t gp_fit_failures_ = 0;
     std::uint64_t abandoned_steps = 0;
     std::uint64_t fallback_evals = 0;
+    std::uint64_t tiles_started = 0;
+    std::uint64_t tiles_completed = 0;
+    std::uint64_t tiles_cancelled = 0;
 
     ConstrainedBayesOpt(ConstrainedProblem& problem, std::uint64_t seed, ConstrainedBayesOptConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed),
@@ -690,13 +693,16 @@ public:
                                 return;
                             }
                             if (plateau_cons_[k]) {
+                                ++tiles_started;
                                 if (!gp_cons_[k].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
                                                                       {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
                                                                       block_q_, &budget)) {
+                                    ++tiles_cancelled;
                                     fallback_next_step_ = true;
                                     ++abandoned_steps;
                                     return;
                                 }
+                                ++tiles_completed;
                                 surrogate_queries += b_cnt;
                                 for (std::size_t b = 0; b < b_cnt; ++b) {
                                     const double sd_tmp = std::sqrt(var_tile_[b]);
@@ -708,13 +714,16 @@ public:
                                     surrogate_queries += b_cnt;
                                     for (std::size_t b = 0; b < b_cnt; ++b) acc_info_[b] += lp;
                                 } else {
+                                    ++tiles_started;
                                     if (!gp_cons_[k].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
                                                                           {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
                                                                           block_q_, &budget)) {
+                                        ++tiles_cancelled;
                                         fallback_next_step_ = true;
                                         ++abandoned_steps;
                                         return;
                                     }
+                                    ++tiles_completed;
                                     surrogate_queries += b_cnt;
                                     for (std::size_t b = 0; b < b_cnt; ++b) {
                                         acc_info_[b] += gp_cons_[k].log_prob_leq_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), 0.0);
@@ -764,13 +773,16 @@ public:
                                 acc_primary_[b] += lp_scaled;
                             }
                         } else {
+                            ++tiles_started;
                             if (!gp_cons_[k].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
                                                                   {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
                                                                   block_q_, &budget)) {
+                                ++tiles_cancelled;
                                 fallback_next_step_ = true;
                                 ++abandoned_steps;
                                 return;
                             }
+                            ++tiles_completed;
                             surrogate_queries += b_cnt;
                             for (std::size_t b = 0; b < b_cnt; ++b) {
                                 const double lp = gp_cons_[k].log_prob_leq_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), 0.0);
@@ -786,13 +798,16 @@ public:
                             ++abandoned_steps;
                             return;
                         }
+                        ++tiles_started;
                         if (!gp_obj_.predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
                                                           {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
                                                           block_q_, &budget)) {
+                            ++tiles_cancelled;
                             fallback_next_step_ = true;
                             ++abandoned_steps;
                             return;
                         }
+                        ++tiles_completed;
                         surrogate_queries += b_cnt;
                         for (std::size_t b = 0; b < b_cnt; ++b) {
                             const double log_pof = acc_info_[b];
@@ -898,6 +913,8 @@ public:
 
     bool has_best() const noexcept { return has_best_; }
     bool has_feasible() const noexcept { return has_feasible_; }
+    bool gp_ready() const noexcept { return gp_obj_.ready() && all_cons_ready(); }
+    std::size_t gp_fitted_size() const noexcept { return gp_obj_.fitted_size(); }
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept {
         std::uint64_t tot = gp_obj_.full_fits();

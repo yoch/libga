@@ -325,6 +325,8 @@ private:
             return solve_trsm_fixed<4, Interruptible>(var_out, v_out_rows, v_stride, bs, is_cancelled);
         } else if (count == 2) {
             return solve_trsm_fixed<2, Interruptible>(var_out, v_out_rows, v_stride, bs, is_cancelled);
+        } else if (count == 1) {
+            return solve_trsm_fixed<1, Interruptible>(var_out, v_out_rows, v_stride, bs, is_cancelled);
         } else {
             double v_norm2[block_width] = {};
             const double* inv_d = inv_L_diag_.data();
@@ -1268,7 +1270,9 @@ public:
             const double ua = (a[j] <= lo) ? 0.0 : ((a[j] >= hi) ? 1.0 : real::clamp_box((a[j] - lo) / sp, 0.0, 1.0));
             const double ub = (b[j] <= lo) ? 0.0 : ((b[j] >= hi) ? 1.0 : real::clamp_box((b[j] - lo) / sp, 0.0, 1.0));
             // Canonical ordered pre-scaled difference guarantees bit-exact symmetry k(a,b)==k(b,a)
-            // and exact k(a,a)==1.0 even under aggressive -O3 FMA contraction (C03).
+            // and exact k(a,a)==1.0 even under aggressive -O3 FMA contraction (C03). Note (R2-B04):
+            // factorization uses materialized pre-scaled archive rows u_fit_scaled_, so cross-path
+            // evaluations can still differ by a few ULPs under FMA (bounded by covariance residual tests).
             if (ua != ub) {
                 const double hi_u = (ua > ub) ? ua : ub;
                 const double lo_u = (ua > ub) ? ub : ua;
@@ -1363,6 +1367,9 @@ public:
     std::uint64_t gp_screen_steps = 0;
     std::uint64_t abandoned_steps = 0;
     std::uint64_t fallback_evals = 0; // Evaluation-level fallback count after an aborted timed GP/screening step
+    std::uint64_t tiles_started = 0;
+    std::uint64_t tiles_completed = 0;
+    std::uint64_t tiles_cancelled = 0;
 
     BayesOpt(ContinuousProblem& problem, std::uint64_t seed, BayesOptConfig cfg = {}) :
         problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()),
@@ -1499,13 +1506,16 @@ public:
                     }
                     const std::size_t b_cnt = std::min(tile_cap, n_cand - c0);
                     for (std::size_t b = 0; b < b_cnt; ++b) gen_cand(c0 + b, cand_tile_.data() + b * n_);
+                    ++tiles_started;
                     if (!gp_.predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
                                                   {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
                                                   block_q_, &budget)) {
+                        ++tiles_cancelled;
                         fallback_next_step_ = true;
                         ++abandoned_steps;
                         return;
                     }
+                    ++tiles_completed;
                     surrogate_queries += b_cnt;
                     for (std::size_t b = 0; b < b_cnt; ++b) {
                         const double sd = std::sqrt(var_tile_[b]);
@@ -1556,6 +1566,8 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
+    bool gp_ready() const noexcept { return gp_.ready(); }
+    std::size_t gp_fitted_size() const noexcept { return gp_.fitted_size(); }
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept { return gp_.full_fits(); }
     std::uint64_t gp_incremental_fits() const noexcept { return gp_.incremental_fits(); }
@@ -1990,6 +2002,8 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
+    bool gp_ready() const noexcept { return gp_.ready(); }
+    std::size_t gp_fitted_size() const noexcept { return gp_.fitted_size(); }
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept { return gp_.full_fits(); }
     std::uint64_t gp_incremental_fits() const noexcept { return gp_.incremental_fits(); }
@@ -2215,6 +2229,8 @@ public:
     }
 
     bool has_best() const noexcept { return has_best_; }
+    bool gp_ready() const noexcept { return gp_.ready(); }
+    std::size_t gp_fitted_size() const noexcept { return gp_.fitted_size(); }
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept { return gp_.full_fits(); }
     std::uint64_t gp_incremental_fits() const noexcept { return gp_.incremental_fits(); }
