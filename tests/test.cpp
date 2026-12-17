@@ -1481,11 +1481,66 @@ static void v7_tests() {
         ga::Budget b1(120), b2(120);
         b_seq.run(b1);
         CHECK(ga::alloc::current() == a0);
+        CHECK(!b_seq.has_active_pool() && b_seq.pool_spawns == 0);
         b_par.run_parallel(b2, 4);
+        CHECK(b_par.has_active_pool() && b_par.pool_spawns == 1 && b_par.pool_reuses == 0);
         CHECK(b_seq.evaluations == 120 && b_par.evaluations == 120);
         CHECK(b_seq.best_score() == b_par.best_score() && b_seq.surrogate_queries == b_par.surrogate_queries);
         for (std::size_t d = 0; d < 6; ++d) CHECK(b_seq.best()[d] == b_par.best()[d]);
         CHECK(b_seq.best_score() < -3.10);
+        // V8.0b: persistent pool reuse across sliced run_parallel() calls => zero thread spawns & zero heap allocations
+        const auto a_par = ga::alloc::current();
+        for (int s = 0; s < 5; ++s) {
+            ga::Budget bs(4);
+            b_par.run_parallel(bs, 4);
+        }
+        CHECK(ga::alloc::current() == a_par);
+        CHECK(b_par.pool_spawns == 1 && b_par.pool_reuses == 5 && b_par.evaluations == 140);
+        b_par.shutdown_pool();
+        CHECK(!b_par.has_active_pool() && b_par.pool_worker_count() == 0);
+
+        // V8.0b: Async token Ask/Tell with posterior_schur busy-point hallucination (zero allocs + convergence)
+        ga::surrogate::BatchBayesOptConfig acfg;
+        acfg.batch_size = 4;
+        acfg.max_in_flight = 4;
+        acfg.diversity_mode = ga::surrogate::BatchDiversityMode::posterior_schur;
+        ga::surrogate::BatchBayesOpt<const Hartmann6Const> b_async(h6, 42, acfg);
+        std::vector<double> ax(4 * 6, 0.0);
+        std::vector<ga::surrogate::ProposalToken> toks(4);
+        std::vector<double> x1(6, 0.0);
+        const auto a_async = ga::alloc::current();
+        const std::size_t g0 = b_async.ask_async_batch({ax.data(), ax.size()}, {toks.data(), toks.size()}, 4);
+        CHECK(g0 == 4 && b_async.async_in_flight() == 4);
+        std::size_t done = 0;
+        while (done < 120) {
+            // Complete out-of-order: reverse index pattern
+            const std::size_t pick = (done * 3 + 1) % 4;
+            if (!toks[pick].valid()) {
+                for (std::size_t j = 0; j < 4; ++j) {
+                    if (toks[j].valid()) {
+                        auto coords = b_async.active_token_coords(toks[j]);
+                        b_async.tell(toks[j], h6.evaluate(coords));
+                        toks[j] = {};
+                        ++done;
+                        break;
+                    }
+                }
+            } else {
+                auto coords = b_async.active_token_coords(toks[pick]);
+                CHECK(coords.size == 6);
+                b_async.tell(toks[pick], h6.evaluate(coords));
+                toks[pick] = {};
+                ++done;
+                if (done + b_async.async_in_flight() < 120) {
+                    toks[pick] = b_async.ask_async({x1.data(), 6});
+                    CHECK(toks[pick].valid());
+                }
+            }
+        }
+        CHECK(ga::alloc::current() == a_async);
+        CHECK(b_async.async_in_flight() == 0 && b_async.evaluations == 120 && b_async.async_completions == 120);
+        CHECK(b_async.async_busy_conditionings > 50 && b_async.busy_schur_updates_completed > 50);
+        CHECK(b_async.best_score() < -3.05);
     }
 
     // 3. SurrogateMoeaD (SA-MOEA/D) on ZDT1 10D at 150 real evaluations

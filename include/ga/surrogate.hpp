@@ -2,6 +2,7 @@
 #include "ga/real.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -1311,6 +1312,42 @@ struct GpTestAccessor {
     static View<const double> u_arch(RankGpModel const& gp, std::size_t i) noexcept { return {gp.u_arch_.data() + i * gp.d_, gp.d_}; }
     static View<const double> u_fit_scaled(RankGpModel const& gp, std::size_t i) noexcept { return {gp.u_fit_scaled_.data() + i * gp.d_, gp.d_}; }
     static std::size_t L_stride(RankGpModel const& gp) noexcept { return gp.cap_; }
+    // R2-C02: Full raw-archive fingerprint hashing every stored observation (u_arch_, y_oriented_, age_)
+    // plus box bounds and snapshot counters — catches un-refitted archive mutations invisible to posterior probes.
+    static std::uint64_t raw_archive_fingerprint(RankGpModel const& gp) noexcept {
+        auto fnv = [](std::uint64_t h, std::uint64_t v) noexcept -> std::uint64_t {
+            h ^= v;
+            h *= 1099511628211ULL;
+            return h;
+        };
+        auto dbl_bits = [](double x) noexcept -> std::uint64_t {
+            std::uint64_t u = 0;
+            std::memcpy(&u, &x, sizeof(u));
+            return u;
+        };
+        std::uint64_t h = 14695981039346656037ULL;
+        h = fnv(h, gp.d_);
+        h = fnv(h, gp.cap_);
+        h = fnv(h, gp.m_);
+        h = fnv(h, gp.m_fit_);
+        h = fnv(h, gp.fitted_ ? 1ULL : 0ULL);
+        h = fnv(h, gp.step_);
+        h = fnv(h, gp.samples_since_fit_);
+        h = fnv(h, gp.evicted_since_fit_ ? 1ULL : 0ULL);
+        for (std::size_t j = 0; j < gp.d_; ++j) {
+            h = fnv(h, dbl_bits(gp.lo_[j]));
+            h = fnv(h, dbl_bits(gp.hi_[j]));
+        }
+        for (std::size_t i = 0; i < gp.m_; ++i) {
+            h = fnv(h, gp.age_[i]);
+            h = fnv(h, dbl_bits(gp.y_oriented_[i]));
+            const double* ui = gp.u_arch_.data() + i * gp.d_;
+            for (std::size_t j = 0; j < gp.d_; ++j) {
+                h = fnv(h, dbl_bits(ui[j]));
+            }
+        }
+        return h;
+    }
 };
 
 } // namespace detail

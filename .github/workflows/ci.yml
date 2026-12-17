@@ -105,16 +105,15 @@ jobs:
           cmp -s codingame/travelling_salesman.cpp codingame/travelling_salesman_v5.cpp
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror codingame/travelling_salesman.cpp -o build/standalone_tsp
           python3 tests/validate.py --build build --standalone build/standalone_tsp --output build/validation.json
-          python3 benchmarks/v6/report.py --check > /dev/null
-          python3 -O benchmarks/v6/report.py --check > /dev/null
-          python3 -O benchmarks/v6_1/report.py --check > /dev/null
+          python3 tools/verify_frozen_reports.py
+          python3 -O tools/verify_frozen_reports.py
+          python3 benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md > /dev/null
+          python3 -O benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v6_1/qual.cpp -o build/v6_1_qual
-          python3 -O benchmarks/v6_2/report.py --verify-git-ref --check > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV62_OPT benchmarks/v6_2/qual.cpp -o build/v6_2_qual -pthread
-          python3 -O benchmarks/v7/report.py --check > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v7/qual.cpp -o build/v7_qual -pthread
-          python3 -O benchmarks/v8_0a/report.py --verify-git-ref --check --check-md > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV80A_OPT benchmarks/v8_0a/qual.cpp -o build/v8_0a_qual -pthread
+          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV80B_OPT benchmarks/v8_0b/qual.cpp -o build/v8_0b_qual -pthread
           python3 benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 tests/test_report_integrity.py
@@ -134,6 +133,9 @@ jobs:
           add_executable(legacy_app legacy.cpp)
           target_link_libraries(legacy_app PRIVATE libga::ga)
           target_compile_options(legacy_app PRIVATE -Werror)
+          add_executable(async_example ${CMAKE_CURRENT_SOURCE_DIR}/../../examples/async_coordinator.cpp)
+          target_link_libraries(async_example PRIVATE libga::libga)
+          target_compile_options(async_example PRIVATE -Wall -Wextra -Wpedantic -Werror)
           EOF
           cat > build/consumer/main.cpp <<'EOF'
           #include "ga/batch.hpp"
@@ -151,6 +153,11 @@ jobs:
               ga::surrogate::BatchBayesOpt<const P> opt(p, 1);
               ga::Budget b(12);
               opt.run_parallel(b, 2);
+              opt.shutdown_pool();
+              double x[2] = {};
+              auto tok = opt.ask_async({x, 2});
+              if (!tok.valid()) return 1;
+              opt.tell(tok, p.evaluate({x, 2}));
               return opt.has_best() ? 0 : 1;
           }
           EOF
@@ -171,6 +178,7 @@ jobs:
           cmake --build build/consumer-build
           ./build/consumer-build/app
           ./build/consumer-build/legacy_app
+          ./build/consumer-build/async_example
 
   macos-optional:
     name: macOS AppleClang Release (-Werror, optional)
