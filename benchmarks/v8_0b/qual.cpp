@@ -1,20 +1,21 @@
-// V8.0b Round-1 Consolidated Paired A/B Qualification Harness (schema v8_0b_v2):
+// V8.0b Round-2 Consolidated Paired A/B Qualification Harness (schema v8_0b_v3):
 // Compiles against BOTH pinned V8.0a baseline (-DV80B_BASELINE) and V8.0b (-DV80B_OPT).
 // Commands:
 //   1) pool_slice: persistent vs ephemeral vs sequential BatchBayesOpt across sliced run_parallel() calls
-//      with full trajectory fingerprints (D02) and decomposed lifecycle timings (D03).
+//      with per-commit ordered trajectory fingerprints (R2-B01), physical attempt/success/failure counts (R2-B02),
+//      and decomposed lifecycle timings (D03).
 //   2) bimodal_wallclock: real multi-threaded W-worker latency profiles (bimodal, constant, longtail, spatial, cheap)
 //      with non-tautological mutex-guarded enqueue timestamp (E01), untimed & timed ask (E02),
-//      physical/committed/final admissibility (E03), and compact per-job event trace (G01/G02/G03).
+//      physical/committed/final admissibility (E03), and per-job coordinate+score event trace (R2-C01/G01/G02/G03).
 //   3) discrete_async: zero-overhead scheduling model (E05) for equal-eval quality, makespan, diversity ablation (F01),
 //      and q=1 sync vs async control (F02).
 //   4) timed_busy_cancel: warm-screening timed ask_async cancellation across combined large limits (M up to 2048,
-//      B up to 255, C up to 4096) with granular phase deltas and state immutability proof (B03/B04).
+//      B up to 255, C up to 4096) with granular phase deltas and full raw-archive+active-token preservation (R2-C02/B03/B04).
 //   5) high_concurrency_cost: single-proposal ask_async latency, throughput, memory footprint, and prior_kernel
 //      saturation diagnostics across B = 1..255 (F03/C04).
 //   6) late_reply_stress: multi-threaded cancelled + duplicate + post-1024-FIFO-wrap stale reply isolation with
-//      per-reply archive/incumbent/TR fingerprint invariance checks (G04).
-//   7) v8_0b_nonregression: live targeted non-regression on affected V7/V8.0a BatchBayesOpt paths vs pinned V8.0a (H03).
+//      per-reply strict raw-archive+active-state fingerprint invariance checks (R2-C02/G04).
+//   7) v8_0b_nonregression: live targeted non-regression on affected V7/V8.0a BatchBayesOpt paths vs pinned V8.0a (H03/R2-B02).
 
 #define GA_ALLOC_TRACKER_IMPLEMENTATION
 #include "ga/alloc_tracker.hpp"
@@ -194,9 +195,13 @@ struct Sphere6Prob {
 };
 
 // Thread-safe order-independent multiset trajectory fingerprinter (works on BOTH V80B_BASELINE and V80B_OPT).
+// R2-B02: explicitly distinguishes real_eval_attempts, real_eval_successes (== real_eval_calls), and real_eval_failures.
 template<class Prob>
 struct FingerprintedProb {
     Prob inner;
+    mutable std::atomic<std::uint64_t> real_eval_attempts{0};
+    mutable std::atomic<std::uint64_t> real_eval_successes{0};
+    mutable std::atomic<std::uint64_t> real_eval_failures{0};
     mutable std::atomic<std::uint64_t> real_eval_calls{0};
     mutable std::atomic<std::uint64_t> x_xor{0};
     mutable std::atomic<std::uint64_t> x_sum{0};
@@ -209,15 +214,27 @@ struct FingerprintedProb {
     double lower(std::size_t i) const noexcept { return inner.lower(i); }
     double upper(std::size_t i) const noexcept { return inner.upper(i); }
     double evaluate(ga::View<const double> x) const {
+        real_eval_attempts.fetch_add(1, std::memory_order_relaxed);
         const int fm = fault_mode.load(std::memory_order_relaxed);
-        if (fm == 1 && x[0] > 0.5) throw std::runtime_error("injected transient worker error");
-        if (fm == 2 && x[0] <= 0.5) return std::numeric_limits<double>::quiet_NaN();
+        if (fm == 1 && x[0] > 0.5) {
+            real_eval_failures.fetch_add(1, std::memory_order_relaxed);
+            throw std::runtime_error("injected transient worker error");
+        }
+        if (fm == 2 && x[0] <= 0.5) {
+            real_eval_failures.fetch_add(1, std::memory_order_relaxed);
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         const double sc = inner.evaluate(x);
+        if (!std::isfinite(sc)) {
+            real_eval_failures.fetch_add(1, std::memory_order_relaxed);
+            return sc;
+        }
         std::uint64_t hx = 0x517cc1b727220a95ULL;
         for (std::size_t i = 0; i < x.size; ++i) {
             hx = splitmix64(hx ^ dbl_bits(x[i]) ^ (std::uint64_t(i + 1) * 0x9e3779b97f4a7c15ULL));
         }
         const std::uint64_t hy = splitmix64(dbl_bits(sc) ^ hx);
+        real_eval_successes.fetch_add(1, std::memory_order_relaxed);
         real_eval_calls.fetch_add(1, std::memory_order_relaxed);
         x_xor.fetch_xor(hx, std::memory_order_relaxed);
         x_sum.fetch_add(hx, std::memory_order_relaxed);
@@ -250,10 +267,12 @@ void run_pool_slice_impl(const std::string& bench, Prob const& base_prob, std::s
 
     std::size_t slices = 0;
     std::uint64_t post_warmup_allocs = 0;
-    std::uint64_t commit_seq_fp = 14695981039346656037ULL;
+    std::uint64_t slice_commit_count_fp = 14695981039346656037ULL;
     std::uint64_t inc_trace_fp = 14695981039346656037ULL;
     double build_ms = 0.0, first_call_ms = 0.0, post_warmup_ms = 0.0, search_ms = 0.0, shutdown_ms = 0.0, lifecycle_ms = 0.0;
-    std::uint64_t spawns = 0, reuses = 0, evaluations = 0, eval_attempts = 0, surrogate_queries = 0;
+    std::uint64_t spawns = 0, reuses = 0, evaluations = 0, eval_attempts = 0, eval_succeeded = 0, eval_failed = 0, surrogate_queries = 0;
+    bool has_commit_order = false;
+    std::uint64_t commit_order_fp = 0, commit_order_count = 0;
     double best_score = 0.0;
     std::vector<double> best_x(prob.size(), 0.0);
 
@@ -261,6 +280,9 @@ void run_pool_slice_impl(const std::string& bench, Prob const& base_prob, std::s
     {
         const auto t_build0 = t_life0;
         ga::surrogate::BatchBayesOpt<const FingerprintedProb<Prob>> opt(prob, seed, cfg);
+#ifdef V80B_OPT
+        ga::surrogate::detail::BatchTestAccessor::enable_commit_order_tracking(opt);
+#endif
         const auto t_build1 = Clock::now();
         build_ms = std::chrono::duration<double, std::milli>(t_build1 - t_build0).count();
 
@@ -286,8 +308,8 @@ void run_pool_slice_impl(const std::string& bench, Prob const& base_prob, std::s
                 post_warmup_ms += slice_dt;
                 post_warmup_allocs += (a_after - a_before);
             }
-            commit_seq_fp = fnv_step(commit_seq_fp, opt.evaluations - ev_before);
-            commit_seq_fp = fnv_step(commit_seq_fp, opt.evaluations);
+            slice_commit_count_fp = fnv_step(slice_commit_count_fp, opt.evaluations - ev_before);
+            slice_commit_count_fp = fnv_step(slice_commit_count_fp, opt.evaluations);
             inc_trace_fp = fnv_step(inc_trace_fp, dbl_bits(opt.best_score()));
             for (std::size_t j = 0; j < prob.size(); ++j) {
                 inc_trace_fp = fnv_step(inc_trace_fp, dbl_bits(opt.best()[j]));
@@ -300,11 +322,16 @@ void run_pool_slice_impl(const std::string& bench, Prob const& base_prob, std::s
 
         evaluations = opt.evaluations;
         eval_attempts = opt.eval_attempts;
+        eval_succeeded = opt.eval_succeeded;
+        eval_failed = opt.eval_failed;
         surrogate_queries = opt.surrogate_queries;
         best_score = opt.best_score();
         for (std::size_t j = 0; j < prob.size(); ++j) best_x[j] = opt.best()[j];
 
 #ifdef V80B_OPT
+        has_commit_order = true;
+        commit_order_fp = ga::surrogate::detail::BatchTestAccessor::commit_order_fp(opt);
+        commit_order_count = ga::surrogate::detail::BatchTestAccessor::commit_order_count(opt);
         spawns = opt.pool_spawns;
         reuses = opt.pool_reuses;
         const auto t_sd0 = Clock::now();
@@ -348,15 +375,26 @@ void run_pool_slice_impl(const std::string& bench, Prob const& base_prob, std::s
               << ",\"post_warmup_allocs\":" << post_warmup_allocs
               << ",\"evaluations\":" << evaluations
               << ",\"eval_attempts\":" << eval_attempts
+              << ",\"eval_succeeded\":" << eval_succeeded
+              << ",\"eval_failed\":" << eval_failed
+              << ",\"real_eval_attempts\":" << prob.real_eval_attempts.load()
+              << ",\"real_eval_successes\":" << prob.real_eval_successes.load()
+              << ",\"real_eval_failures\":" << prob.real_eval_failures.load()
               << ",\"real_eval_calls\":" << prob.real_eval_calls.load()
               << ",\"surrogate_queries\":" << surrogate_queries
               << ",\"x_multiset_xor\":\"" << fmt_hex64(prob.x_xor.load()) << "\""
               << ",\"x_multiset_sum\":\"" << fmt_hex64(prob.x_sum.load()) << "\""
               << ",\"y_multiset_xor\":\"" << fmt_hex64(prob.y_xor.load()) << "\""
               << ",\"y_multiset_sum\":\"" << fmt_hex64(prob.y_sum.load()) << "\""
-              << ",\"commit_seq_fp\":\"" << fmt_hex64(commit_seq_fp) << "\""
-              << ",\"incumbent_trace_fp\":\"" << fmt_hex64(inc_trace_fp) << "\""
-              << ",\"best_score\":" << best_score
+              << ",\"slice_commit_count_fp\":\"" << fmt_hex64(slice_commit_count_fp) << "\""
+              << ",\"incumbent_trace_fp\":\"" << fmt_hex64(inc_trace_fp) << "\"";
+    if (has_commit_order) {
+        std::cout << ",\"commit_order_fp\":\"" << fmt_hex64(commit_order_fp) << "\""
+                  << ",\"commit_order_count\":" << commit_order_count;
+    } else {
+        std::cout << ",\"commit_order_fp\":null,\"commit_order_count\":null";
+    }
+    std::cout << ",\"best_score\":" << best_score
               << ",\"best_x\":" << fmt_vec_std(best_x)
               << "}\n";
 }
@@ -441,6 +479,12 @@ void run_nonregression(const std::string& subtest, std::uint64_t seed) {
                   << ",\"caught_exc\":" << (c1 ? "true" : "false")
                   << ",\"caught_nan\":" << (c2 ? "true" : "false")
                   << ",\"evaluations\":" << opt.evaluations
+                  << ",\"eval_attempts\":" << opt.eval_attempts
+                  << ",\"eval_succeeded\":" << opt.eval_succeeded
+                  << ",\"eval_failed\":" << opt.eval_failed
+                  << ",\"real_eval_attempts\":" << prob.real_eval_attempts.load()
+                  << ",\"real_eval_successes\":" << prob.real_eval_successes.load()
+                  << ",\"real_eval_failures\":" << prob.real_eval_failures.load()
                   << ",\"real_eval_calls\":" << prob.real_eval_calls.load()
                   << ",\"surrogate_queries\":" << opt.surrogate_queries
                   << ",\"x_multiset_xor\":\"" << fmt_hex64(prob.x_xor.load()) << "\""
@@ -636,6 +680,7 @@ void run_bimodal_wallclock_impl(const std::string& bench, Prob const& prob, std:
         double commit_ms = 0.0;
         double score = 0.0;
         int cancelled = 0;
+        std::vector<double> x; // R2-C01: exact evaluated coordinates for per-event score & spatial latency auth
     };
 
     std::mutex mtx;
@@ -740,7 +785,7 @@ void run_bimodal_wallclock_impl(const std::string& bench, Prob const& prob, std:
                 comm_adm_x = dn.x;
             }
         }
-        events.push_back(EventRec{dn.seq, dn.is_slow, dn.delay_ms, enq_ms, st_ms, fin_ms, rcv_ms, cmt_ms, dn.score, 0});
+        events.push_back(EventRec{dn.seq, dn.is_slow, dn.delay_ms, enq_ms, st_ms, fin_ms, rcv_ms, cmt_ms, dn.score, 0, dn.x});
     };
 
     if (!is_async) {
@@ -1015,7 +1060,8 @@ void run_bimodal_wallclock_impl(const std::string& bench, Prob const& prob, std:
                   << std::fixed << std::setprecision(4)
                   << ev.assigned_ms << "," << ev.enqueue_ms << "," << ev.start_ms << ","
                   << ev.finish_ms << "," << ev.recv_ms << "," << ev.commit_ms << ","
-                  << std::defaultfloat << std::setprecision(17) << ev.score << "," << ev.cancelled << "]";
+                  << std::defaultfloat << std::setprecision(17) << ev.score << "," << ev.cancelled << ","
+                  << fmt_vec_std(ev.x) << "]";
     }
     std::cout << "]}\n";
 }
@@ -1194,7 +1240,7 @@ void run_timed_busy_cancel(std::size_t M, std::size_t B, std::size_t C,
     const bool ready0 = opt.gp_ready();
     const std::size_t fit_sz0 = opt.gp_fitted_size();
     const std::size_t active0 = opt.async_in_flight();
-    const std::uint64_t fp0 = ga::surrogate::detail::BatchTestAccessor::state_fingerprint(opt);
+    const std::uint64_t fp0 = ga::surrogate::detail::BatchTestAccessor::preserved_data_fingerprint(opt);
     const auto pm0 = ga::surrogate::detail::BatchTestAccessor::phase_metrics(opt);
     const std::uint64_t fits0 = opt.gp_fit_attempts;
     const std::uint64_t ts0 = opt.tiles_started, tc0 = opt.tiles_completed, tcan0 = opt.tiles_cancelled;
@@ -1216,11 +1262,20 @@ void run_timed_busy_cancel(std::size_t M, std::size_t B, std::size_t C,
     const std::size_t active_after_call = opt.async_in_flight();
     const bool ready1 = opt.gp_ready();
     const std::size_t fit_sz1 = opt.gp_fitted_size();
-    const std::uint64_t fp1 = ga::surrogate::detail::BatchTestAccessor::state_fingerprint(opt);
+    // R2-C02: preserved_data_fingerprint hashes the FULL raw GP archive, incumbent, TR, LHS cursor/retry,
+    // pending batches, and ALL preexisting active tokens & exact coordinates (ignoring only newly issued tok if produced).
+    const std::uint64_t fp1 = ga::surrogate::detail::BatchTestAccessor::preserved_data_fingerprint(
+        opt, produced ? tok : ga::surrogate::ProposalToken{});
     const auto pm1 = ga::surrogate::detail::BatchTestAccessor::phase_metrics(opt);
     bool all_busy_preserved = true;
     for (std::size_t i = 0; i < B; ++i) {
         if (!opt.is_token_active(bt[i])) { all_busy_preserved = false; break; }
+        auto cv = opt.active_token_coords(bt[i]);
+        if (cv.size != 6) { all_busy_preserved = false; break; }
+        for (std::size_t j = 0; j < 6; ++j) {
+            if (cv[j] != bx[i * 6 + j]) { all_busy_preserved = false; break; }
+        }
+        if (!all_busy_preserved) break;
     }
     if (produced) (void)opt.cancel(tok);
     (void)opt.cancel_all_async();
@@ -1440,13 +1495,13 @@ void run_late_reply_stress(std::size_t q, std::size_t total_evals, std::size_t n
     std::uint64_t fp_checks = 0, fp_mismatches = 0;
 
     auto inject_stale_checked = [&](ga::surrogate::ProposalToken tok, double sc, ga::surrogate::AsyncTellStatus expected_st) {
-        const std::uint64_t fp_before = ga::surrogate::detail::BatchTestAccessor::state_fingerprint(opt);
+        const std::uint64_t fp_before = ga::surrogate::detail::BatchTestAccessor::strict_state_fingerprint(opt);
         bool threw = false;
         try { opt.tell(tok, sc); } catch (std::invalid_argument const&) { threw = true; }
         if (threw) ++strict_rejects;
         const auto got_st = opt.try_tell(tok, sc);
         if (got_st != expected_st) throw std::runtime_error("unexpected stale try_tell status");
-        const std::uint64_t fp_after = ga::surrogate::detail::BatchTestAccessor::state_fingerprint(opt);
+        const std::uint64_t fp_after = ga::surrogate::detail::BatchTestAccessor::strict_state_fingerprint(opt);
         ++fp_checks;
         if (fp_before != fp_after) ++fp_mismatches;
     };

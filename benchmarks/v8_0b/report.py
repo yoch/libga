@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""V8.0b Round-1 Consolidated paired A/B qualification runner, pure-Python verifier,
-and English Markdown report generator (schema v8_0b_v2).
+"""V8.0b Round-2 Consolidated paired A/B qualification runner, pure-Python verifier,
+and English Markdown report generator (schema v8_0b_v3).
 
 Separates internal authenticity/integrity verification (`verify_results`, accepting authentic
 unfavorable runs while rejecting all tampering, physical violations, and trace inconsistencies)
-from qualification gates (`evaluate_qualification_gates`, enforced via `--strict-qual` / `--run`, G05).
+from qualification gates (`evaluate_qualification_gates`, enforced via `--strict-qual` / `--run`, G05/R2-D01).
 """
 import argparse
 import hashlib
@@ -25,7 +25,7 @@ V80B_DIR = REPO / 'benchmarks/v8_0b'
 REPORT_MD = REPO / 'docs/REPORT-V8-0b.md'
 
 V8_0B_MANIFEST: Dict[str, Any] = {
-    'schema_version': 'v8_0b_v2',
+    'schema_version': 'v8_0b_v3',
     'baseline_git_sha': '4c87f960ab144474514b8cbcf6631ab2d254bc85',
     'baseline_headers_digest': '25477d957b294ce087d071a8871b354e9c2846d81004147be41ad03285423308',
     'pool_cases': [
@@ -92,21 +92,23 @@ V8_0B_MANIFEST: Dict[str, Any] = {
     'discrete_q1_evals': 60,
     'discrete_q1_seeds': [8751, 8752, 8753, 8754, 8755],
     'timed_busy_cases': [
-        # (M, B, C, mode, budget_ms, targeted_busy_schur)
-        (64, 4, 256, 'posterior_schur', 0.1, False),
-        (64, 16, 256, 'posterior_schur', 0.1, False),
-        (64, 128, 256, 'posterior_schur', 0.5, True),
-        (64, 255, 256, 'posterior_schur', 1.0, True),
-        (64, 255, 256, 'prior_kernel', 1.0, False),
-        (256, 64, 256, 'posterior_schur', 1.0, False),
-        (256, 64, 256, 'posterior_schur', 2.0, True),
-        (512, 16, 256, 'posterior_schur', 1.0, False),
-        (512, 16, 256, 'prior_kernel', 1.0, False),
-        (1024, 64, 256, 'posterior_schur', 1.0, False),
-        (2048, 128, 256, 'posterior_schur', 1.0, False),
-        (2048, 255, 256, 'posterior_schur', 5.0, False),
-        (64, 32, 4096, 'posterior_schur', 1.0, False),
-        (64, 32, 4096, 'prior_kernel', 1.0, False),
+        # (M, B, C, mode, budget_ms, target_phase)
+        # R2-D01: explicit target_phase per cell (None, 'tile_cancel', 'screening_cancel', 'factor_cancel', 'projection_cancel', 'slot_select_cancel')
+        (64, 4, 256, 'posterior_schur', 0.1, 'tile_cancel'),
+        (64, 16, 256, 'posterior_schur', 0.1, 'tile_cancel'),
+        (64, 128, 256, 'posterior_schur', 0.5, 'factor_cancel'),
+        (64, 255, 256, 'posterior_schur', 1.0, 'factor_cancel'),
+        (64, 255, 256, 'prior_kernel', 1.0, None),
+        (256, 64, 256, 'posterior_schur', 1.0, 'tile_cancel'),
+        (256, 255, 256, 'posterior_schur', 1.3, 'screening_cancel'),
+        (256, 64, 256, 'posterior_schur', 2.0, 'projection_cancel'),
+        (512, 16, 256, 'posterior_schur', 1.0, 'tile_cancel'),
+        (512, 16, 256, 'prior_kernel', 1.0, 'tile_cancel'),
+        (1024, 64, 256, 'posterior_schur', 1.0, 'tile_cancel'),
+        (2048, 128, 256, 'posterior_schur', 1.0, 'tile_cancel'),
+        (2048, 255, 256, 'posterior_schur', 5.0, 'tile_cancel'),
+        (64, 32, 4096, 'posterior_schur', 1.0, 'tile_cancel'),
+        (64, 32, 4096, 'prior_kernel', 1.0, 'tile_cancel'),
     ],
     'timed_busy_seeds': [8761, 8762, 8763],
     'high_concurrency_bs': [1, 4, 16, 64, 128, 255],
@@ -233,6 +235,16 @@ def py_eval_rosenbrock10(x: List[float]) -> float:
     return s
 
 
+def bench_bounds0(bench: str) -> Tuple[float, float]:
+    if bench == 'hartmann6':
+        return (0.0, 1.0)
+    if bench == 'ackley10':
+        return (-5.0, 5.0)
+    if bench == 'rosenbrock10':
+        return (-2.0, 2.0)
+    raise ValueError(f'unknown benchmark: {bench}')
+
+
 def py_eval_bench(bench: str, x: List[float]) -> float:
     if bench == 'hartmann6':
         return py_eval_hartmann6(x)
@@ -270,15 +282,28 @@ def trajectory_parity(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return (
         a.get('evaluations') == b.get('evaluations') and
         a.get('real_eval_calls') == b.get('real_eval_calls') and
+        a.get('real_eval_attempts') == b.get('real_eval_attempts') and
+        a.get('real_eval_successes') == b.get('real_eval_successes') and
+        a.get('real_eval_failures') == b.get('real_eval_failures') and
         a.get('surrogate_queries') == b.get('surrogate_queries') and
         a.get('x_multiset_xor') == b.get('x_multiset_xor') and
         a.get('x_multiset_sum') == b.get('x_multiset_sum') and
         a.get('y_multiset_xor') == b.get('y_multiset_xor') and
         a.get('y_multiset_sum') == b.get('y_multiset_sum') and
-        a.get('commit_seq_fp') == b.get('commit_seq_fp') and
+        a.get('slice_commit_count_fp') == b.get('slice_commit_count_fp') and
         a.get('incumbent_trace_fp') == b.get('incumbent_trace_fp') and
         bit_equal_float(a.get('best_score'), b.get('best_score')) and
         bit_equal_vec(a.get('best_x'), b.get('best_x'))
+    )
+
+
+def ordered_commit_parity(a: Dict[str, Any], b: Dict[str, Any], expected_evals: int) -> bool:
+    return (
+        is_hex16(a.get('commit_order_fp')) and
+        is_hex16(b.get('commit_order_fp')) and
+        a.get('commit_order_fp') == b.get('commit_order_fp') and
+        a.get('commit_order_count') == expected_evals and
+        b.get('commit_order_count') == expected_evals
     )
 
 
@@ -476,6 +501,8 @@ def run_campaign(cxx: str) -> Dict[str, Any]:
                 rec['full_parity_pers_vs_base'] = trajectory_parity(rec['pers'], rec['base'])
                 rec['full_parity_ephem_vs_base'] = trajectory_parity(rec['ephem'], rec['base'])
                 rec['full_parity_seq_vs_base'] = trajectory_parity(rec['seq'], rec['base'])
+                rec['ordered_commit_parity_pers_vs_seq'] = ordered_commit_parity(rec['pers'], rec['seq'], total_evals)
+                rec['ordered_commit_parity_ephem_vs_seq'] = ordered_commit_parity(rec['ephem'], rec['seq'], total_evals)
                 runs.append(rec)
             b_search = med([r['base']['search_ms'] for r in runs])
             e_search = med([r['ephem']['search_ms'] for r in runs])
@@ -501,6 +528,7 @@ def run_campaign(cxx: str) -> Dict[str, Any]:
                 'lifecycle_speedup_vs_ephem': e_life / p_life,
                 'max_post_warmup_allocs_pers': max(r['pers']['post_warmup_allocs'] for r in runs),
                 'all_full_parity': all(r['full_parity_pers_vs_base'] and r['full_parity_ephem_vs_base'] and r['full_parity_seq_vs_base'] for r in runs),
+                'all_ordered_commit_parity': all(r['ordered_commit_parity_pers_vs_seq'] and r['ordered_commit_parity_ephem_vs_seq'] for r in runs),
             })
 
         # 2a. Real Multi-Threaded Bimodal Wall-Clock + Event Traces (E01/E03/G01/G02/G03)
@@ -627,17 +655,17 @@ def run_campaign(cxx: str) -> Dict[str, Any]:
                 'async_batches_completed': pairs[0]['async']['batches_completed'],
             })
 
-        # 5a. Warm-Screening Timed Busy-Point Cancellation at Combined Large Limits (B03/B04)
-        print('Running Exp 5a: Warm-Screening Timed Busy Cancellation (B03/B04)...', flush=True)
+        # 5a. Warm-Screening Timed Busy-Point Cancellation at Combined Large Limits (B03/B04/R2-D01)
+        print('Running Exp 5a: Warm-Screening Timed Busy Cancellation (B03/B04/R2-D01)...', flush=True)
         timed_busy: List[Dict[str, Any]] = []
-        for M, B, C, mode, bud_ms, targeted in V8_0B_MANIFEST['timed_busy_cases']:
+        for M, B, C, mode, bud_ms, target_phase in V8_0B_MANIFEST['timed_busy_cases']:
             truns = [
                 run_json(opt_bin, ['timed_busy_cancel', str(M), str(B), str(C), mode, str(bud_ms), str(seed)])
                 for seed in V8_0B_MANIFEST['timed_busy_seeds']
             ]
             timed_busy.append({
                 'M': M, 'B': B, 'C': C, 'mode': mode, 'budget_ms': bud_ms,
-                'targeted_busy_schur': targeted,
+                'target_phase': target_phase,
                 'runs': truns,
                 'median_overshoot_ms': med([r['overshoot_ms'] for r in truns]),
                 'max_overshoot_ms': max(r['overshoot_ms'] for r in truns),
@@ -714,6 +742,13 @@ def run_campaign(cxx: str) -> Dict[str, Any]:
                         bit_equal_float(rb['best_score'], ro['best_score']) and
                         bit_equal_vec(rb['best_x'], ro['best_x'])
                     )
+                    if sub == 'exc_recovery':
+                        par = par and all(
+                            rb[k] == ro[k] for k in (
+                                'eval_attempts', 'eval_succeeded', 'eval_failed',
+                                'real_eval_attempts', 'real_eval_successes', 'real_eval_failures',
+                            )
+                        )
                     nruns.append({'seed': seed, 'base': rb, 'opt': ro, 'bit_exact': par})
                 else:
                     nruns.append({'seed': seed, 'base': rb, 'opt': ro})
@@ -763,8 +798,8 @@ def splitmix64(z: int) -> int:
     return (z ^ (z >> 31)) & ((1 << 64) - 1)
 
 
-def expected_profile_latency(profile: str, seq: int, seed: int) -> Optional[Tuple[float, int]]:
-    """Reconstructs exact (assigned_ms, is_slow) for all coordinate-independent latency profiles (Codex #4)."""
+def expected_profile_latency(profile: str, seq: int, seed: int, bench: str, x: List[float]) -> Tuple[float, int]:
+    """Reconstructs exact (assigned_ms, is_slow) for ALL latency profiles including spatial_x0_1_20 (R2-C01/Codex #4)."""
     if profile == 'bimodal_det_25_1_20':
         slow = ((seq & 3) == 0)
         return (20.0 if slow else 1.0, 1 if slow else 0)
@@ -773,7 +808,10 @@ def expected_profile_latency(profile: str, seq: int, seed: int) -> Optional[Tupl
     if profile == 'cheap_50us':
         return (0.05, 0)
     if profile == 'spatial_x0_1_20':
-        return None  # Coordinate-dependent: validated against {(1.0, 0), (20.0, 1)}
+        lo0, hi0 = bench_bounds0(bench)
+        u0 = (float(x[0]) - lo0) / (hi0 - lo0)
+        slow = (u0 >= 0.75)
+        return (20.0 if slow else 1.0, 1 if slow else 0)
     h = splitmix64(seq ^ ((seed * 0x9e3779b97f4a7c15) & ((1 << 64) - 1)))
     u = float(h >> 11) * (1.0 / float(1 << 53))
     if profile == 'bimodal_prng_5_1_20':
@@ -837,36 +875,41 @@ def verify_wallclock_run(r: Dict[str, Any], bench: str, q: int, mode: str,
     assigned_sum = 0.0
     fast_c = slow_c = 0
     sweep: List[Tuple[float, int]] = []
+    inflight_sweep: List[Tuple[float, int]] = []
+    prev_enq_ms = -eps_t
     phys_sure_scores: List[float] = []
     phys_maybe_scores: List[float] = []
     comm_sure_scores: List[float] = []
     comm_maybe_scores: List[float] = []
     all_scores: List[float] = []
+    all_ev_pts: List[Tuple[List[float], float]] = []
+    phys_maybe_pts: List[Tuple[List[float], float]] = []
+    comm_maybe_pts: List[Tuple[List[float], float]] = []
 
     for idx, ev in enumerate(events):
-        require(isinstance(ev, list) and len(ev) == 10, f'{ctx}: malformed event {idx}')
-        seq, is_slow, assigned_ms, enq_ms, st_ms, fin_ms, rcv_ms, cmt_ms, score, cancelled = ev
+        require(isinstance(ev, list) and len(ev) == 11, f'{ctx}: malformed event {idx}')
+        seq, is_slow, assigned_ms, enq_ms, st_ms, fin_ms, rcv_ms, cmt_ms, score, cancelled, ev_x = ev
         require(seq == idx, f'{ctx}: non-sequential event id {seq} != {idx}')
         require(is_slow in (0, 1) and cancelled == 0, f'{ctx}: invalid flags/cancelled in event {idx}')
         for v in (assigned_ms, enq_ms, st_ms, fin_ms, rcv_ms, cmt_ms, score):
             require(finite_num(v), f'{ctx}: non-finite value in event {idx}')
         assigned_ms = float(assigned_ms)
         require(assigned_ms > 0.0, f'{ctx}: non-positive assigned_ms in event {idx}')
-        # Authenticate assigned_ms & is_slow against exact deterministic latency profile (Codex #4)
-        exp_lp = expected_profile_latency(profile, seq, seed)
-        if exp_lp is not None:
-            require(close(assigned_ms, exp_lp[0], 1e-6) and is_slow == exp_lp[1],
-                    f'{ctx}: event {idx} latency/slow ({assigned_ms},{is_slow}) != profile {exp_lp}')
-        else:
-            require((close(assigned_ms, 1.0, 1e-6) and is_slow == 0) or
-                    (close(assigned_ms, 20.0, 1e-6) and is_slow == 1),
-                    f'{ctx}: event {idx} invalid spatial latency/slow ({assigned_ms},{is_slow})')
-        enq_ms, st_ms, fin_ms, rcv_ms, cmt_ms = float(enq_ms), float(st_ms), float(fin_ms), float(rcv_ms), float(cmt_ms)
+        # R2-C01: Authenticate coordinates (dimension, bounds), recomputed objective score, and exact latency profile
+        recomp_sc = py_eval_bench(bench, ev_x)
         score = float(score)
-        # Strict causal timestamp monotonicity (G02)
-        require(-eps_t <= enq_ms and enq_ms <= st_ms + eps_t and st_ms <= fin_ms + eps_t and
+        require(abs(score - recomp_sc) <= 1e-9 * max(1.0, abs(recomp_sc)),
+                f'{ctx}: event {idx} score {score} != recomputed {recomp_sc} from coordinates')
+        exp_lp = expected_profile_latency(profile, seq, seed, bench, ev_x)
+        require(close(assigned_ms, exp_lp[0], 1e-6) and is_slow == exp_lp[1],
+                f'{ctx}: event {idx} latency/slow ({assigned_ms},{is_slow}) != profile {exp_lp}')
+        enq_ms, st_ms, fin_ms, rcv_ms, cmt_ms = float(enq_ms), float(st_ms), float(fin_ms), float(rcv_ms), float(cmt_ms)
+        # Strict causal timestamp monotonicity & non-decreasing dispatch order (G02/Codex #3)
+        require(-eps_t <= enq_ms and enq_ms + eps_t >= prev_enq_ms and
+                enq_ms <= st_ms + eps_t and st_ms <= fin_ms + eps_t and
                 fin_ms <= rcv_ms + eps_t and rcv_ms <= cmt_ms + eps_t,
-                f'{ctx}: timestamp monotonicity violated in event {idx}: {ev}')
+                f'{ctx}: timestamp monotonicity or dispatch order violated in event {idx}: {ev}')
+        prev_enq_ms = enq_ms
         require(cmt_ms <= float(r['wall_ms']) + 0.05, f'{ctx}: event commit_ms exceeds wall_ms')
         # Physical per-job latency lower bound (proportional slack so cheap_50us cannot have 0 duration, Codex #4)
         dur = max(0.0, fin_ms - st_ms)
@@ -897,15 +940,22 @@ def verify_wallclock_run(r: Dict[str, Any], bench: str, q: int, mode: str,
         if fin_ms <= budget_ms + eps_t:
             cb_hi += 1
             phys_maybe_scores.append(score)
+            phys_maybe_pts.append((ev_x, score))
         if cmt_ms <= budget_ms - eps_t:
             cmb_lo += 1
             comm_sure_scores.append(score)
         if cmt_ms <= budget_ms + eps_t:
             cmb_hi += 1
             comm_maybe_scores.append(score)
+            comm_maybe_pts.append((ev_x, score))
         all_scores.append(score)
+        all_ev_pts.append((ev_x, score))
         sweep.append((st_ms, +1))
         sweep.append((fin_ms, -1))
+        # Codex #3: strict outstanding in-flight interval (shrunk by eps_t to absorb 4-decimal rounding without false positives)
+        if cmt_ms - eps_t > enq_ms + eps_t:
+            inflight_sweep.append((enq_ms + eps_t, +1))
+            inflight_sweep.append((cmt_ms - eps_t, -1))
 
     # Synchronous barrier ordering check (Codex #5): batches of size q share enqueue/commit and never overlap!
     if mode.startswith('sync_') and len(events) > 0:
@@ -946,6 +996,15 @@ def verify_wallclock_run(r: Dict[str, Any], bench: str, q: int, mode: str,
         require(r['max_observed_concurrency'] >= 1, f'{ctx}: forged 0 concurrency on non-empty trace')
     require(abs(r['max_observed_concurrency'] - max_c) <= 1,
             f'{ctx}: reported max_observed_concurrency {r["max_observed_concurrency"]} disagrees with reconstructed {max_c}')
+    # Codex #3: Coordinator max_in_flight = q capacity invariant over outstanding [enqueue, commit] intervals!
+    inflight_sweep.sort(key=lambda pair: (pair[0], pair[1]))
+    cur_if = max_if = 0
+    for _, delta in inflight_sweep:
+        cur_if += delta
+        if cur_if > max_if:
+            max_if = cur_if
+    require(max_if <= q,
+            f'{ctx}: coordinator in-flight concurrency {max_if} exceeds max_in_flight={q} (impossible refill schedule)')
 
     # Tight physical utilization bounds & tight 4-decimal busy-time sum check (Codex #5)
     sum_tol = 0.001 * max(1, len(events))
@@ -976,26 +1035,34 @@ def verify_wallclock_run(r: Dict[str, Any], bench: str, q: int, mode: str,
     if mode != 'async_schur':
         require(r['busy_schur_updates_completed'] == 0, f'{ctx}: unexpected busy_schur in {mode}')
 
-    # Witnesses & exact double-sided admissible incumbent sandwich (Codex #1 + E03 + G01)
+    # Witnesses, exact double-sided admissible incumbent sandwich, AND witness-in-events identity (R2-C01/Codex #1)
+    def witness_present_in(pts: List[Tuple[List[float], float]], wx: Any, wsc: Any) -> bool:
+        return any(bit_equal_vec(ex, wx) and bit_equal_float(esc, wsc) for ex, esc in pts)
+
     if len(all_scores) > 0:
         check_witness(bench, r.get('final_score'), r.get('final_x'), f'{ctx}:final')
-        require(abs(float(r['final_score']) - min(all_scores)) <= 1e-10 * max(1.0, abs(float(r['final_score']))),
-                f'{ctx}: final_score inconsistent with events')
+        # Codex #4: exact serialized score equality against min(all_scores) (no tolerance gap allowing inferior incumbent!)
+        require(bit_equal_float(r['final_score'], min(all_scores)),
+                f'{ctx}: final_score ({r["final_score"]}) != exact min(events) ({min(all_scores)})')
+        require(witness_present_in(all_ev_pts, r.get('final_x'), r.get('final_score')),
+                f'{ctx}: final witness (final_x, final_score) not present in recorded events')
     has_pa = r.get('has_phys_admissible')
     has_ca = r.get('has_committed_admissible')
     require(isinstance(has_pa, bool) and isinstance(has_ca, bool), f'{ctx}: invalid admissibility flags')
     if has_pa:
         require(r['completed_before_deadline'] > 0 and len(phys_maybe_scores) > 0, f'{ctx}: has_phys_admissible with 0 completed_before')
         check_witness(bench, r.get('phys_admissible_score'), r.get('phys_admissible_x'), f'{ctx}:phys_adm')
+        require(witness_present_in(phys_maybe_pts, r.get('phys_admissible_x'), r.get('phys_admissible_score')),
+                f'{ctx}: phys_admissible witness not present in physically admissible events')
         pa_sc = float(r['phys_admissible_score'])
-        require(float(r['final_score']) <= pa_sc + 1e-11,
+        require(float(r['final_score']) <= pa_sc,
                 f'{ctx}: final_score worse than phys_admissible_score')
         lo_pa = min(phys_maybe_scores)
-        require(pa_sc >= lo_pa - 1e-10 * max(1.0, abs(lo_pa)),
+        require(pa_sc >= lo_pa,
                 f'{ctx}: forged phys_admissible_score better than any admissible event')
         if phys_sure_scores:
             hi_pa = min(phys_sure_scores)
-            require(pa_sc <= hi_pa + 1e-10 * max(1.0, abs(hi_pa)),
+            require(pa_sc <= hi_pa,
                     f'{ctx}: phys_admissible_score ({pa_sc}) worse than unambiguously admissible event ({hi_pa})')
     else:
         require(r['completed_before_deadline'] == 0 and len(phys_sure_scores) == 0 and r.get('phys_admissible_score') is None,
@@ -1003,15 +1070,17 @@ def verify_wallclock_run(r: Dict[str, Any], bench: str, q: int, mode: str,
     if has_ca:
         require(has_pa and r['committed_before_deadline'] > 0 and len(comm_maybe_scores) > 0, f'{ctx}: committed_admissible without phys_admissible')
         check_witness(bench, r.get('committed_admissible_score'), r.get('committed_admissible_x'), f'{ctx}:comm_adm')
+        require(witness_present_in(comm_maybe_pts, r.get('committed_admissible_x'), r.get('committed_admissible_score')),
+                f'{ctx}: committed_admissible witness not present in committed admissible events')
         ca_sc = float(r['committed_admissible_score'])
-        require(float(r['phys_admissible_score']) <= ca_sc + 1e-11,
+        require(float(r['phys_admissible_score']) <= ca_sc,
                 f'{ctx}: phys_admissible_score worse than committed_admissible_score')
         lo_ca = min(comm_maybe_scores)
-        require(ca_sc >= lo_ca - 1e-10 * max(1.0, abs(lo_ca)),
+        require(ca_sc >= lo_ca,
                 f'{ctx}: forged committed_admissible_score better than any committed event')
         if comm_sure_scores:
             hi_ca = min(comm_sure_scores)
-            require(ca_sc <= hi_ca + 1e-10 * max(1.0, abs(hi_ca)),
+            require(ca_sc <= hi_ca,
                     f'{ctx}: committed_admissible_score ({ca_sc}) worse than unambiguously committed event ({hi_ca})')
     else:
         require(r['committed_before_deadline'] == 0 and len(comm_sure_scores) == 0 and r.get('committed_admissible_score') is None,
@@ -1102,12 +1171,21 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_git_ref: bool = Fals
                         sub.get('persist') == exp_p and sub.get('slices') == exp_slices,
                         f'{ctx}: nested identity mismatch')
                 require(sub.get('evaluations') == total_evals and sub.get('eval_attempts') == total_evals and
-                        sub.get('real_eval_calls') == total_evals, f'{ctx}: eval conservation violation')
+                        sub.get('eval_succeeded') == total_evals and sub.get('eval_failed') == 0 and
+                        sub.get('real_eval_attempts') == total_evals and sub.get('real_eval_successes') == total_evals and
+                        sub.get('real_eval_failures') == 0 and sub.get('real_eval_calls') == total_evals,
+                        f'{ctx}: eval conservation violation')
                 require(nonneg_int(sub.get('surrogate_queries')) and nonneg_int(sub.get('post_warmup_allocs')),
                         f'{ctx}: invalid integer counters')
                 for hk in ('x_multiset_xor', 'x_multiset_sum', 'y_multiset_xor', 'y_multiset_sum',
-                           'commit_seq_fp', 'incumbent_trace_fp'):
+                           'slice_commit_count_fp', 'incumbent_trace_fp'):
                     require(is_hex16(sub.get(hk)), f'{ctx}: invalid hex64 {hk}')
+                if tag == 'base':
+                    require(sub.get('commit_order_fp') is None and sub.get('commit_order_count') is None,
+                            f'{ctx}: baseline unexpectedly reported commit_order_fp')
+                else:
+                    require(is_hex16(sub.get('commit_order_fp')) and sub.get('commit_order_count') == total_evals,
+                            f'{ctx}: missing/invalid commit_order_fp or commit_order_count')
                 for tk in ('build_ms', 'first_call_ms', 'post_warmup_slices_ms', 'search_ms', 'shutdown_ms', 'lifecycle_total_ms'):
                     require(finite_num(sub.get(tk)) and float(sub[tk]) >= 0.0, f'{ctx}: invalid {tk}')
                 require(float(sub['search_ms']) > 0.0 and float(sub['lifecycle_total_ms']) >= float(sub['search_ms']) - 1e-6,
@@ -1119,6 +1197,10 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_git_ref: bool = Fals
             require(r.get('full_parity_pers_vs_base') is trajectory_parity(r['pers'], r['base']), f'pool_ab:{label}/s{seed} pers parity flag mismatch')
             require(r.get('full_parity_ephem_vs_base') is trajectory_parity(r['ephem'], r['base']), f'pool_ab:{label}/s{seed} ephem parity flag mismatch')
             require(r.get('full_parity_seq_vs_base') is trajectory_parity(r['seq'], r['base']), f'pool_ab:{label}/s{seed} seq parity flag mismatch')
+            require(r.get('ordered_commit_parity_pers_vs_seq') is ordered_commit_parity(r['pers'], r['seq'], total_evals),
+                    f'pool_ab:{label}/s{seed} pers ordered_commit_parity flag mismatch')
+            require(r.get('ordered_commit_parity_ephem_vs_seq') is ordered_commit_parity(r['ephem'], r['seq'], total_evals),
+                    f'pool_ab:{label}/s{seed} ephem ordered_commit_parity flag mismatch')
         bs = med([float(r['base']['search_ms']) for r in runs])
         es = med([float(r['ephem']['search_ms']) for r in runs])
         ps = med([float(r['pers']['search_ms']) for r in runs])
@@ -1137,6 +1219,8 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_git_ref: bool = Fals
                 f'pool_ab:{label} alloc aggregate mismatch')
         exp_all_par = all(r['full_parity_pers_vs_base'] and r['full_parity_ephem_vs_base'] and r['full_parity_seq_vs_base'] for r in runs)
         require(row.get('all_full_parity') is exp_all_par, f'pool_ab:{label} all_full_parity flag mismatch')
+        exp_ord_par = all(r['ordered_commit_parity_pers_vs_seq'] and r['ordered_commit_parity_ephem_vs_seq'] for r in runs)
+        require(row.get('all_ordered_commit_parity') is exp_ord_par, f'pool_ab:{label} all_ordered_commit_parity flag mismatch')
 
     # 2a. bimodal_wallclock_ab
     bimodal_ab = data.get('bimodal_wallclock_ab')
@@ -1250,12 +1334,12 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_git_ref: bool = Fals
                 id_cnt += 1
         require(row.get('identical_count') == id_cnt, 'discrete_q1 identical_count mismatch')
 
-    # 5a. timed_busy_cancel (B03/B04)
+    # 5a. timed_busy_cancel (B03/B04/R2-D01)
     timed_busy = data.get('timed_busy_cancel')
     require(isinstance(timed_busy, list) and len(timed_busy) == len(V8_0B_MANIFEST['timed_busy_cases']), 'timed_busy_cancel count mismatch')
-    for row, (M, B, C, mode, bud_ms, targeted) in zip(timed_busy, V8_0B_MANIFEST['timed_busy_cases']):
+    for row, (M, B, C, mode, bud_ms, target_phase) in zip(timed_busy, V8_0B_MANIFEST['timed_busy_cases']):
         require(row.get('M') == M and row.get('B') == B and row.get('C') == C and row.get('mode') == mode and
-                close(float(row.get('budget_ms', -1)), bud_ms) and row.get('targeted_busy_schur') is targeted,
+                close(float(row.get('budget_ms', -1)), bud_ms) and row.get('target_phase') == target_phase,
                 f'timed_busy cell identity mismatch on M={M} B={B}')
         truns = row.get('runs')
         require(isinstance(truns, list) and len(truns) == len(V8_0B_MANIFEST['timed_busy_seeds']), 'timed_busy seed count mismatch')
@@ -1287,11 +1371,13 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_git_ref: bool = Fals
                     f'{ctx}: busy_proj conservation violation')
             require(r['delta_slot_select_cancelled'] <= r['delta_slot_select_started'],
                     f'{ctx}: slot_select conservation violation')
-            # Phase ordering & commit conservation (Codex #2)
+            # Phase ordering, commit conservation, & cross-counter Schur cancellation implications (Codex #2 & #6)
             require(r['delta_busy_commit_completed'] == r['delta_busy_schur_completed'] and
                     r['delta_busy_commit_completed'] <= r['delta_busy_proj_completed'] <= r['delta_busy_proj_started'] <=
                     r['delta_busy_factor_completed'] <= r['delta_busy_factor_started'] <= r['delta_busy_schur_started'],
                     f'{ctx}: busy-Schur phase ordering/commit conservation violation')
+            require(r['delta_busy_factor_cancelled'] + r['delta_busy_proj_cancelled'] <= r['delta_schur_cancellations'],
+                    f'{ctx}: missing Schur cancellation accounting for factor/projection cancel')
             require(finite_num(r.get('elapsed_ms')) and finite_num(r.get('overshoot_ms')), f'{ctx}: invalid timing')
             require(close(float(r['overshoot_ms']), max(0.0, float(r['elapsed_ms']) - bud_ms), 1e-8),
                     f'{ctx}: overshoot formula mismatch')
@@ -1301,6 +1387,7 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_git_ref: bool = Fals
             require(r['active_after'] == B + (1 if prod else 0), f'{ctx}: active_after conservation violation')
             if prod:
                 require(r['delta_abandoned_steps'] == 0 and r['delta_tiles_cancelled'] == 0 and
+                        r['delta_busy_screening_cancelled'] == 0 and
                         r['delta_schur_cancellations'] == 0 and r['delta_busy_factor_cancelled'] == 0 and
                         r['delta_busy_proj_cancelled'] == 0 and r['delta_slot_select_cancelled'] == 0,
                         f'{ctx}: produced_token=true contradicts cancellation counters')
@@ -1377,18 +1464,47 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_git_ref: bool = Fals
                 s = r[side]
                 if sub != 'timed_15ms':
                     check_witness('hartmann6', s['best_score'], s['best_x'], f'nonreg:{sub}/{side}/s{seed}')
+                    if sub == 'exc_recovery':
+                        # R2-B02 + Codex #2: verify physical attempt/success/failure conservation and engine agreement
+                        for fk in ('eval_attempts', 'eval_succeeded', 'eval_failed',
+                                   'real_eval_attempts', 'real_eval_successes', 'real_eval_failures', 'real_eval_calls'):
+                            require(nonneg_int(s.get(fk)), f'nonreg:exc_recovery/{side}/s{seed}: invalid {fk}')
+                        require(s['real_eval_attempts'] == s['real_eval_successes'] + s['real_eval_failures'],
+                                f'nonreg:exc_recovery/{side}/s{seed}: physical attempt conservation mismatch')
+                        require(s['real_eval_attempts'] == s['eval_attempts'] and
+                                s['real_eval_calls'] == s['real_eval_successes'] == s['eval_succeeded'] == s['evaluations'] == 32 and
+                                s['real_eval_failures'] == s['eval_failed'],
+                                f'nonreg:exc_recovery/{side}/s{seed}: physical vs engine failure counters mismatch')
+                        require(s['caught_exc'] is True and s['caught_nan'] is True and s['real_eval_failures'] >= 2,
+                                f'nonreg:exc_recovery/{side}/s{seed}: missing injected exception/NaN failures')
                 else:
                     check_witness('hartmann6', s['final_score'], s['final_x'], f'nonreg:{sub}/{side}/s{seed}:final')
                     if s['has_admissible']:
                         check_witness('hartmann6', s['admissible_score'], s['admissible_x'], f'nonreg:{sub}/{side}/s{seed}:adm')
-                        require(float(s['final_score']) <= float(s['admissible_score']) + 1e-11, f'nonreg: final > adm')
+                        require(float(s['final_score']) <= float(s['admissible_score']), f'nonreg: final > adm')
             if sub != 'timed_15ms':
                 rb, ro = r['base'], r['opt']
                 par = (rb['evaluations'] == ro['evaluations'] and rb['real_eval_calls'] == ro['real_eval_calls'] and
                        rb['surrogate_queries'] == ro['surrogate_queries'] and
                        rb['x_multiset_xor'] == ro['x_multiset_xor'] and rb['y_multiset_xor'] == ro['y_multiset_xor'] and
                        bit_equal_float(rb['best_score'], ro['best_score']) and bit_equal_vec(rb['best_x'], ro['best_x']))
+                if sub == 'exc_recovery':
+                    par = par and all(
+                        rb[k] == ro[k] for k in (
+                            'eval_attempts', 'eval_succeeded', 'eval_failed',
+                            'real_eval_attempts', 'real_eval_successes', 'real_eval_failures',
+                        )
+                    )
                 require(r.get('bit_exact') is par, f'nonreg:{sub}/s{seed} bit_exact flag mismatch')
+        # Codex #2: independently authenticate row-level nonregression aggregates!
+        if sub != 'timed_15ms':
+            require(row.get('all_bit_exact') is all(r['bit_exact'] for r in nruns),
+                    f'nonreg:{sub} all_bit_exact aggregate mismatch')
+        else:
+            require(close(float(row['base_median_overshoot_ms']), med([float(r['base']['overshoot_ms']) for r in nruns])) and
+                    close(float(row['opt_median_overshoot_ms']), med([float(r['opt']['overshoot_ms']) for r in nruns])) and
+                    row.get('opt_total_started_after') == sum(r['opt']['started_after_deadline'] for r in nruns),
+                    f'nonreg:timed_15ms aggregate mismatch')
 
 
 # ============================================================================
@@ -1399,7 +1515,9 @@ def evaluate_qualification_gates(data: Dict[str, Any]) -> List[str]:
     failures: List[str] = []
     for row in data['pool_ab']:
         if not row['all_full_parity']:
-            failures.append(f"pool_ab:{row['label']} failed full trajectory parity")
+            failures.append(f"pool_ab:{row['label']} failed multiset/slice parity vs V8.0a")
+        if not row['all_ordered_commit_parity']:
+            failures.append(f"pool_ab:{row['label']} failed per-commit ordered trajectory parity (pers/ephem vs seq)")
         if row['threads_b'] == 0 and row['max_post_warmup_allocs_pers'] != 0:
             failures.append(f"pool_ab:{row['label']} had non-zero persistent post-warmup allocs")
     for grp_name in ('bimodal_wallclock_ab', 'timed_ask_ab', 'latency_regimes_ab'):
@@ -1415,6 +1533,13 @@ def evaluate_qualification_gates(data: Dict[str, Any]) -> List[str]:
     for row in data['discrete_q1_control']:
         if row['aligned_mod4'] and row['identical_count'] != len(row['pairs']):
             failures.append(f"discrete_q1:{row['bench']} aligned init_samples={row['init_samples']} not 100% bit-identical")
+    phase_field_map = {
+        'tile_cancel': 'total_tiles_cancelled',
+        'screening_cancel': 'total_busy_screening_cancelled',
+        'factor_cancel': 'total_busy_factor_cancelled',
+        'projection_cancel': 'total_busy_proj_cancelled',
+        'slot_select_cancel': 'total_slot_select_cancelled',
+    }
     for row in data['timed_busy_cancel']:
         if row['total_gp_fit_attempts'] != 0:
             failures.append(f"timed_busy:M{row['M']}/B{row['B']} performed GP refits inside warm-screening")
@@ -1422,8 +1547,12 @@ def evaluate_qualification_gates(data: Dict[str, Any]) -> List[str]:
             failures.append(f"timed_busy:M{row['M']}/B{row['B']} allocated inside timed ask_async")
         if not row['all_state_preserved']:
             failures.append(f"timed_busy:M{row['M']}/B{row['B']} mutated active tokens or state on abort")
-        if row['targeted_busy_schur'] and row['total_busy_schur_started'] == 0:
-            failures.append(f"timed_busy:M{row['M']}/B{row['B']} vacuous: busy_schur never started")
+        tp = row.get('target_phase')
+        if tp is not None:
+            if tp not in phase_field_map:
+                failures.append(f"timed_busy:M{row['M']}/B{row['B']} unknown target_phase {tp}")
+            elif row[phase_field_map[tp]] == 0:
+                failures.append(f"timed_busy:M{row['M']}/B{row['B']} missed targeted phase cancellation '{tp}' ({phase_field_map[tp]}==0)")
     for r in data['high_concurrency_cost']:
         if r['loop_allocs'] != 0:
             failures.append(f"high_concurrency:B{r['B']}/{r['mode']} allocated in hot loop")
@@ -1460,25 +1589,26 @@ def render_markdown(data: Dict[str, Any]) -> str:
         f"- **Distinct Executables**: baseline `{p['baseline_binary_sha256'][:16]}...` vs V8.0b `{p['opt_binary_sha256'][:16]}...`",
         f"- **Toolchain / Platform**: `{p['compiler']}` on `{p['platform']}`",
         f"- **Qualification Gates**: `{'ALL PASS (0 failures)' if not gate_fails else f'FAIL ({len(gate_fails)})'}` — separated explicitly from internal authenticity verification (`verify_results` accepts authentic unfavorable outcomes while rejecting tampering, physical violations, and trace inconsistencies).",
-        '- **Event-Trace Verification**: every real multi-threaded run records a per-job event trace `[seq, is_slow, assigned_ms, enqueue_ms, start_ms, finish_ms, recv_ms, commit_ms, score, cancelled]` reconstructed independently in pure Python (`enqueue <= start <= finish <= recv <= commit`, per-job latency lower bounds, sweep-line `max_concurrency <= W`, windowed `[0, T]` and full-drain utilization `<= 1.0 + 1e-4`, 3-level admissibility, and token conservation).',
+        '- **Event-Trace Verification**: every real multi-threaded run records a per-job event trace `[seq, is_slow, assigned_ms, enqueue_ms, start_ms, finish_ms, recv_ms, commit_ms, score, cancelled, x]` reconstructed independently in pure Python (coordinate bounds, objective score recomputation, exact latency profile including `spatial_x0_1_20` from `x[0]`, `enqueue <= start <= finish <= recv <= commit`, per-job latency lower bounds, sweep-line `max_concurrency <= W`, windowed `[0, T]` and full-drain utilization `<= 1.0 + 1e-4`, 3-level admissibility with witness-in-events identity, and token conservation).',
         '',
         '---',
         '',
-        '## 2. Persistent vs Ephemeral vs Sequential `BatchWorkerPool` (Full Trajectory Parity & Lifecycle Timings)',
+        '## 2. Persistent vs Ephemeral vs Sequential `BatchWorkerPool` (Ordered Commit Parity & Lifecycle Timings)',
         '',
-        'Compares sequential `run()` (`seq`), pinned V8.0a (`base`), V8.0b ephemeral (`ephem`), and V8.0b persistent (`pers`, default) in balanced AB/BA order across 5 seeds. Full trajectory parity verifies exact bit-identity of `real_eval_calls`, order-independent coordinate/score multisets (`x_xor/sum`, `y_xor/sum`), per-slice commit & incumbent traces, `surrogate_queries`, `best_score`, and `best_x`. Lifecycle totals explicitly include construction (`build_ms`), first slice (`first_call_ms`), reused slices (`post_warmup_ms`), and teardown (`shutdown_ms`).',
+        'Compares sequential `run()` (`seq`), pinned V8.0a (`base`), V8.0b ephemeral (`ephem`), and V8.0b persistent (`pers`, default) in balanced AB/BA order across 5 seeds. Across V8.0b (`seq`, `ephem`, `pers`), exact per-commit logical order parity is verified directly inside `commit_sample_validated()` via `commit_order_fp` (hashing commit index, coordinates, score, and post-commit incumbent for every observation); pinned V8.0a (`base`) is compared via order-independent coordinate/score multisets (`x_xor/sum`, `y_xor/sum`), per-slice commit counts (`slice_commit_count_fp`), slice-boundary incumbents, `surrogate_queries`, `best_score`, and `best_x`. Lifecycle totals explicitly include construction (`build_ms`), first slice (`first_call_ms`), reused slices (`post_warmup_ms`), and teardown (`shutdown_ms`).',
         '',
-        '| Case | `q` | Threads | Slice / Total | Delay (µs) | Base Life (ms) | Ephem Life (ms) | Pers Life (ms) | Pers 1st / Reuse / Shutdown (ms) | Search Speedup | Life Speedup vs Base | Post-Warmup Allocs | Full Parity |',
+        '| Case | `q` | Threads | Slice / Total | Delay (µs) | Base Life (ms) | Ephem Life (ms) | Pers Life (ms) | Pers 1st / Reuse / Shutdown (ms) | Search Speedup | Life Speedup vs Base | Post-Warmup Allocs | Ordered / Base Parity |',
         '|---|---:|---|---:|---:|---:|---:|---:|---|---:|---:|---:|:---:|',
     ]
     for r in data['pool_ab']:
         th_s = f"{r['threads']}" if r['threads_b'] == 0 else f"{r['threads']}<->{r['threads_b']}"
+        par_s = f"{'YES' if r['all_ordered_commit_parity'] else 'NO'} / {'YES' if r['all_full_parity'] else 'NO'}"
         lines.append(
             f"| `{r['label']}` | {r['q']} | {th_s} | {r['slice_work']}/{r['total_evals']} | {r['delay_us']} "
             f"| {r['base_median_lifecycle_ms']:.3f} | {r['ephem_median_lifecycle_ms']:.3f} | {r['pers_median_lifecycle_ms']:.3f} "
             f"| {r['pers_median_first_call_ms']:.2f} / {r['pers_median_post_warmup_ms']:.2f} / {r['pers_median_shutdown_ms']:.2f} "
             f"| {r['search_speedup_vs_base']:.2f}x | **{r['lifecycle_speedup_vs_base']:.2f}x** "
-            f"| {r['max_post_warmup_allocs_pers']} | {'YES' if r['all_full_parity'] else 'NO'} |"
+            f"| {r['max_post_warmup_allocs_pers']} | {par_s} |"
         )
 
     lines += [
@@ -1608,18 +1738,19 @@ def render_markdown(data: Dict[str, Any]) -> str:
         '',
         '---',
         '',
-        '## 5. Warm-Screening Timed Busy Cancellation (Combined Large Limits & Phase Deltas)',
+        '## 5. Warm-Screening Timed Busy Cancellation (Combined Large Limits & Targeted Phase Gates)',
         '',
-        'Verifies zero GP refits, zero timed heap allocations, active-token & state-fingerprint immutability on abort, and granular phase cancellation deltas (`tiles`, `busy_screen`, `busy_factor`, `busy_proj`, `slot_select`) up to `M=2048, B=255, C=4096`.',
+        'Verifies zero GP refits, zero timed heap allocations, full raw-archive + active-token-coordinate preservation on abort (`preserved_data_fingerprint`), and explicit per-cell phase cancellation gates (`target_phase`: `tile_cancel`, `screening_cancel`, `factor_cancel`, `projection_cancel`) up to `M=2048, B=255, C=4096`. Deterministic `M=2048, B=64` mid-row `busy_factor` and mid-projection `busy_proj` internal loop cancellations are additionally verified via `BasicBudget<StepClock>` in `tests/audit_test.cpp`.',
         '',
-        '| `M` | `B` | `C` | Mode | Budget (ms) | Busy-Schur Started | Tiles / BScr / BFac / BProj / Slot Cancels | Med Overshoot (ms) | Max Overshoot (ms) | State Preserved |',
-        '|---:|---:|---:|---|---:|---:|:---:|---:|---:|:---:|',
+        '| `M` | `B` | `C` | Mode | Budget (ms) | Target Phase | Busy-Schur Started | Tiles / BScr / BFac / BProj / Slot Cancels | Med Overshoot (ms) | Max Overshoot (ms) | Data Preserved |',
+        '|---:|---:|---:|---|---:|---|---:|:---:|---:|---:|:---:|',
     ]
     for r in data['timed_busy_cancel']:
         c_str = (f"{r['total_tiles_cancelled']}/{r['total_busy_screening_cancelled']}/"
                  f"{r['total_busy_factor_cancelled']}/{r['total_busy_proj_cancelled']}/{r['total_slot_select_cancelled']}")
+        tp_s = f"`{r['target_phase']}`" if r['target_phase'] else '-'
         lines.append(
-            f"| {r['M']} | {r['B']} | {r['C']} | `{r['mode']}` | {r['budget_ms']:.2f} | {r['total_busy_schur_started']} "
+            f"| {r['M']} | {r['B']} | {r['C']} | `{r['mode']}` | {r['budget_ms']:.2f} | {tp_s} | {r['total_busy_schur_started']} "
             f"| {c_str} | {r['median_overshoot_ms']:.3f} | {r['max_overshoot_ms']:.3f} "
             f"| {'YES' if r['all_state_preserved'] else 'NO'} |"
         )
@@ -1644,7 +1775,7 @@ def render_markdown(data: Dict[str, Any]) -> str:
         '',
         '## 6. Mixed Late-Reply Isolation Stress & Fingerprint Invariance (5 Seeds × 60 Evals)',
         '',
-        'Mixes mid-run cancelled replies, replayed duplicate completed replies, and post-1024-FIFO-wrap retired replies; checks archive/incumbent/TR `state_fingerprint` before and after EVERY stale reply.',
+        'Mixes mid-run cancelled replies, replayed duplicate completed replies, and post-1024-FIFO-wrap retired replies; checks full raw-archive + active-token + LHS-retry + pending-batch + retired-ring `strict_state_fingerprint` (excluding only `async_stale_ignored`) before and after EVERY stale reply.',
         '',
         '| `q` | Target Cancels | Stale (Canc / Dup / Wrap) | Strict `tell()` Rejects | `try_tell()` Ignored | State FP Checks / Mismatches | Med Best Score |',
         '|---:|---:|:---:|---:|---:|:---:|---:|',
@@ -1666,7 +1797,12 @@ def render_markdown(data: Dict[str, Any]) -> str:
         '|---|:---:|---|',
     ]
     for r in data['v8_0b_nonregression']:
-        if r['subtest'] != 'timed_15ms':
+        if r['subtest'] == 'exc_recovery':
+            att = sum(x['opt']['real_eval_attempts'] for x in r['runs'])
+            suc = sum(x['opt']['real_eval_successes'] for x in r['runs'])
+            fail = sum(x['opt']['real_eval_failures'] for x in r['runs'])
+            lines.append(f"| `exc_recovery` | {'YES (3/3)' if r['all_bit_exact'] else 'NO'} | Exact parity; physical `attempts={att}` == `successes={suc}` + `failures={fail}` == engine counters |")
+        elif r['subtest'] != 'timed_15ms':
             lines.append(f"| `{r['subtest']}` | {'YES (3/3)' if r['all_bit_exact'] else 'NO'} | Exact multiset x/y, `best_score`, `best_x`, `surrogate_queries` |")
         else:
             lines.append(
@@ -1681,9 +1817,10 @@ def render_markdown(data: Dict[str, Any]) -> str:
         '',
         '- **Process-local tokens**: `ProposalToken` is a process-local, non-persistent, non-secret correlation handle (not valid across restarts; beyond 1,024 FIFO retirements, structural monotonicity bounds guarantee zero archive mutation without proving exact historical tuple issuance).',
         '- **Borrowed view lifetime**: `active_token_coords(tok)` is valid ONLY while `tok` remains active and no concurrent optimizer call runs; coordinators must copy coordinates into job-owned memory before dispatching to workers.',
-        '- **Mode transitions**: `try_tell()` classifies tokens before mode-conflict checks so genuine late replies (`cancelled`, `already_completed`, `retired`) are safely ignored even after switching to sync `ask()` or internal `run()`; entering `run()`, `run_parallel()`, or opening a sync `ask()` batch resets any leftover partial async TuRBO TR window.',
+        '- **Mode transitions & zero-work no-ops**: `try_tell()` classifies tokens before mode-conflict checks so genuine late replies (`cancelled`, `already_completed`, `retired`) are safely ignored even after switching to sync `ask()` or internal `run()`; a leftover partial async TuRBO TR window is reset ONLY when another protocol actually produces a batch or executes/commits internal work (zero-work no-ops such as `run(Budget(0))`, `run_parallel(Budget(0))`, or `ask(k=0)` preserve it).',
+        '- **Prior-kernel saturation recovery**: log-space recovery runs ONLY when all active candidates underflow to zero, reconstructs strictly the factors tracked in `cand_pen` (excluding busy points and earlier slots already Schur-conditioned in hybrid fallbacks), preserves exact log-order for strictly positive product underflows (`zero_factors == 0`), ranks strictly positive products above exact zero kernel factors (`1 - k^2 <= 0`), and uses a regularized `1e-300` floor plateau escape only when all remaining candidates have exact zero factors.',
         '- **Cooperative deadlines & anti-starvation**: timed `ask_async()` performs a final pre-publication deadline check with exact LHS retry/cursor rollback; async anti-starvation guarantees one fallback proposal attempt (not completion). Cooperative deadlines remain non-real-time under OS preemption.',
-        '- **Pool vs external async**: the internal persistent `BatchWorkerPool` (`run_parallel`) and external asynchronous token protocol (`ask_async` / `try_tell`) are independent features; libga does not bundle a distributed scheduler.',
+        '- **Pool vs external async & defaults**: the internal persistent `BatchWorkerPool` (`run_parallel`) and external asynchronous token protocol (`ask_async` / `try_tell`) are independent features; libga does not bundle a distributed scheduler. Defaults remain `BatchDiversityMode::prior_kernel` (`posterior_schur` opt-in) and `persistent_worker_pool = true` (opt-out available).',
         '',
     ]
     return '\n'.join(lines)

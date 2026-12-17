@@ -3,30 +3,30 @@
 ## 1. Provenance, Authenticity & Qualification Gates
 
 - **Baseline (pinned Git commit)**: `4c87f960ab144474514b8cbcf6631ab2d254bc85` (V8.0a `main`, headers SHA-256 `25477d957b294ce0...`)
-- **Candidate (V8.0b)**: headers SHA-256 `aed57062d46457bd...`
-- **Harness**: `benchmarks/v8_0b/qual.cpp` (SHA-256 `395bdc0ea492db5f...`)
-- **Distinct Executables**: baseline `721938996f736c91...` vs V8.0b `48afcfbcc5e62519...`
+- **Candidate (V8.0b)**: headers SHA-256 `a581db99ee451ce3...`
+- **Harness**: `benchmarks/v8_0b/qual.cpp` (SHA-256 `2bf5729763f0e60c...`)
+- **Distinct Executables**: baseline `b153025c282a022f...` vs V8.0b `a91690bab6bfb12f...`
 - **Toolchain / Platform**: `Apple clang version 21.0.0 (clang-2100.5.3.3)` on `Darwin arm64`
 - **Qualification Gates**: `ALL PASS (0 failures)` — separated explicitly from internal authenticity verification (`verify_results` accepts authentic unfavorable outcomes while rejecting tampering, physical violations, and trace inconsistencies).
-- **Event-Trace Verification**: every real multi-threaded run records a per-job event trace `[seq, is_slow, assigned_ms, enqueue_ms, start_ms, finish_ms, recv_ms, commit_ms, score, cancelled]` reconstructed independently in pure Python (`enqueue <= start <= finish <= recv <= commit`, per-job latency lower bounds, sweep-line `max_concurrency <= W`, windowed `[0, T]` and full-drain utilization `<= 1.0 + 1e-4`, 3-level admissibility, and token conservation).
+- **Event-Trace Verification**: every real multi-threaded run records a per-job event trace `[seq, is_slow, assigned_ms, enqueue_ms, start_ms, finish_ms, recv_ms, commit_ms, score, cancelled, x]` reconstructed independently in pure Python (coordinate bounds, objective score recomputation, exact latency profile including `spatial_x0_1_20` from `x[0]`, `enqueue <= start <= finish <= recv <= commit`, per-job latency lower bounds, sweep-line `max_concurrency <= W`, windowed `[0, T]` and full-drain utilization `<= 1.0 + 1e-4`, 3-level admissibility with witness-in-events identity, and token conservation).
 
 ---
 
-## 2. Persistent vs Ephemeral vs Sequential `BatchWorkerPool` (Full Trajectory Parity & Lifecycle Timings)
+## 2. Persistent vs Ephemeral vs Sequential `BatchWorkerPool` (Ordered Commit Parity & Lifecycle Timings)
 
-Compares sequential `run()` (`seq`), pinned V8.0a (`base`), V8.0b ephemeral (`ephem`), and V8.0b persistent (`pers`, default) in balanced AB/BA order across 5 seeds. Full trajectory parity verifies exact bit-identity of `real_eval_calls`, order-independent coordinate/score multisets (`x_xor/sum`, `y_xor/sum`), per-slice commit & incumbent traces, `surrogate_queries`, `best_score`, and `best_x`. Lifecycle totals explicitly include construction (`build_ms`), first slice (`first_call_ms`), reused slices (`post_warmup_ms`), and teardown (`shutdown_ms`).
+Compares sequential `run()` (`seq`), pinned V8.0a (`base`), V8.0b ephemeral (`ephem`), and V8.0b persistent (`pers`, default) in balanced AB/BA order across 5 seeds. Across V8.0b (`seq`, `ephem`, `pers`), exact per-commit logical order parity is verified directly inside `commit_sample_validated()` via `commit_order_fp` (hashing commit index, coordinates, score, and post-commit incumbent for every observation); pinned V8.0a (`base`) is compared via order-independent coordinate/score multisets (`x_xor/sum`, `y_xor/sum`), per-slice commit counts (`slice_commit_count_fp`), slice-boundary incumbents, `surrogate_queries`, `best_score`, and `best_x`. Lifecycle totals explicitly include construction (`build_ms`), first slice (`first_call_ms`), reused slices (`post_warmup_ms`), and teardown (`shutdown_ms`).
 
-| Case | `q` | Threads | Slice / Total | Delay (µs) | Base Life (ms) | Ephem Life (ms) | Pers Life (ms) | Pers 1st / Reuse / Shutdown (ms) | Search Speedup | Life Speedup vs Base | Post-Warmup Allocs | Full Parity |
+| Case | `q` | Threads | Slice / Total | Delay (µs) | Base Life (ms) | Ephem Life (ms) | Pers Life (ms) | Pers 1st / Reuse / Shutdown (ms) | Search Speedup | Life Speedup vs Base | Post-Warmup Allocs | Ordered / Base Parity |
 |---|---:|---|---:|---:|---:|---:|---:|---|---:|---:|---:|:---:|
-| `single_call_4` | 4 | 4 | 4/4 | 0 | 0.079 | 0.097 | 0.090 | 0.04 / 0.00 / 0.03 | 1.51x | **0.87x** | 0 | YES |
-| `two_calls_8` | 4 | 4 | 4/8 | 0 | 0.131 | 0.148 | 0.092 | 0.04 / 0.01 / 0.02 | 2.38x | **1.42x** | 0 | YES |
-| `single_large_120` | 4 | 4 | 120/120 | 0 | 2.222 | 2.209 | 2.232 | 2.19 / 0.00 / 0.03 | 1.01x | **1.00x** | 0 | YES |
-| `sliced_30x4_0us` | 4 | 4 | 4/120 | 0 | 3.514 | 3.591 | 2.248 | 0.04 / 2.15 / 0.03 | 1.59x | **1.56x** | 0 | YES |
-| `sliced_30x4_100us` | 4 | 4 | 4/120 | 100 | 6.731 | 6.743 | 5.358 | 0.14 / 5.17 / 0.02 | 1.26x | **1.26x** | 0 | YES |
-| `sliced_16x8_0us` | 8 | 8 | 8/128 | 0 | 3.267 | 3.309 | 1.875 | 0.06 / 1.73 / 0.06 | 1.81x | **1.74x** | 0 | YES |
-| `sliced_16x8_100us` | 8 | 8 | 8/128 | 100 | 4.860 | 4.919 | 3.558 | 0.18 / 3.27 / 0.06 | 1.39x | **1.37x** | 0 | YES |
-| `sliced_48x2_10d` | 4 | 4 | 2/96 | 0 | 3.996 | 3.990 | 1.969 | 0.03 / 1.89 / 0.02 | 2.07x | **2.03x** | 0 | YES |
-| `variable_width_4_2` | 4 | 4<->2 | 4/64 | 0 | 1.252 | 1.262 | 0.849 | 0.04 / 0.77 / 0.02 | 1.53x | **1.48x** | 21 | YES |
+| `single_call_4` | 4 | 4 | 4/4 | 0 | 0.083 | 0.090 | 0.089 | 0.04 / 0.00 / 0.03 | 1.46x | **0.93x** | 0 | YES / YES |
+| `two_calls_8` | 4 | 4 | 4/8 | 0 | 0.139 | 0.137 | 0.098 | 0.04 / 0.01 / 0.03 | 2.29x | **1.42x** | 0 | YES / YES |
+| `single_large_120` | 4 | 4 | 120/120 | 0 | 2.236 | 2.266 | 2.221 | 2.18 / 0.00 / 0.02 | 1.02x | **1.01x** | 0 | YES / YES |
+| `sliced_30x4_0us` | 4 | 4 | 4/120 | 0 | 3.548 | 3.521 | 2.218 | 0.04 / 2.14 / 0.03 | 1.62x | **1.60x** | 0 | YES / YES |
+| `sliced_30x4_100us` | 4 | 4 | 4/120 | 100 | 6.727 | 6.668 | 5.359 | 0.15 / 5.17 / 0.03 | 1.26x | **1.26x** | 0 | YES / YES |
+| `sliced_16x8_0us` | 8 | 8 | 8/128 | 0 | 3.289 | 3.308 | 1.961 | 0.08 / 1.79 / 0.06 | 1.75x | **1.68x** | 0 | YES / YES |
+| `sliced_16x8_100us` | 8 | 8 | 8/128 | 100 | 4.823 | 4.840 | 3.558 | 0.19 / 3.29 / 0.06 | 1.38x | **1.36x** | 0 | YES / YES |
+| `sliced_48x2_10d` | 4 | 4 | 2/96 | 0 | 3.997 | 4.006 | 1.965 | 0.04 / 1.88 / 0.02 | 2.07x | **2.03x** | 0 | YES / YES |
+| `variable_width_4_2` | 4 | 4<->2 | 4/64 | 0 | 1.259 | 1.245 | 0.844 | 0.04 / 0.77 / 0.02 | 1.53x | **1.49x** | 21 | YES / YES |
 
 > Break-even summary: a single `run_parallel()` call (`single_call_4` / `single_large_120`) pays the full pool creation + teardown cost with zero reuse (`~1.0x` lifecycle), whereas >= 2 sliced calls already amortize spawns and high-slice workloads (`sliced_30x4_0us`, `sliced_48x2_10d`) achieve substantial full-lifecycle speedups with `0` post-warmup heap allocations.
 
@@ -38,39 +38,39 @@ Uses non-tautological mutex-guarded enqueue timestamps (`dispatch_delay_probe` w
 
 | Benchmark | `q` | Mode | Med Done <= T | Med Commit <= T | Win [0,T] Util | Full-Drain Util | Med Phys Adm Score | Med Commit Adm Score | Mean Busy Dist | Throughput vs Sync |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `hartmann6` | 4 | `sync_prior` | 23.0 | 20.0 | 28.7% | 28.1% | -2.0209 | -1.8171 | 0.5763 | - |
-| `hartmann6` | 4 | `sync_schur` | 23.0 | 20.0 | 28.7% | 28.1% | -2.0553 | -1.7639 | 0.3405 | - |
-| `hartmann6` | 4 | `async_prior` | 73.0 | 73.0 | 99.3% | 94.1% | -3.0631 | -3.0631 | 0.5154 | **3.17x** |
-| `hartmann6` | 4 | `async_schur` | 73.0 | 73.0 | 99.1% | 94.1% | -3.0927 | -3.0927 | 0.3825 | **3.17x** |
-| `hartmann6` | 4 | `async_none` | 73.0 | 73.0 | 99.4% | 95.0% | -3.1323 | -3.1323 | 0.3305 | - |
-| `hartmann6` | 8 | `sync_prior` | 43.0 | 40.0 | 27.9% | 27.5% | -1.6236 | -1.2629 | 0.5446 | - |
-| `hartmann6` | 8 | `sync_schur` | 42.5 | 36.0 | 27.8% | 27.5% | -2.0166 | -1.5221 | 0.2955 | - |
-| `hartmann6` | 8 | `async_prior` | 149.0 | 149.0 | 98.2% | 90.9% | -3.0906 | -3.0906 | 0.5786 | **3.47x** |
-| `hartmann6` | 8 | `async_schur` | 149.0 | 149.0 | 97.7% | 91.2% | -3.1673 | -3.1673 | 0.4232 | **3.51x** |
-| `hartmann6` | 8 | `async_none` | 149.0 | 149.0 | 98.6% | 92.0% | -3.1308 | -3.1308 | 0.3962 | - |
-| `ackley10` | 4 | `sync_prior` | 23.0 | 20.0 | 28.7% | 28.1% | 8.0740 | 8.6717 | 0.7960 | - |
-| `ackley10` | 4 | `sync_schur` | 20.0 | 20.0 | 28.6% | 28.1% | 8.3196 | 8.7287 | 0.4703 | - |
-| `ackley10` | 4 | `async_prior` | 73.0 | 73.0 | 99.1% | 94.6% | 4.8047 | 4.8047 | 0.5177 | **3.17x** |
-| `ackley10` | 4 | `async_schur` | 73.0 | 73.0 | 98.9% | 93.9% | 3.9124 | 3.9124 | 0.3546 | **3.65x** |
-| `ackley10` | 4 | `async_none` | 73.0 | 73.0 | 99.2% | 95.3% | 3.6659 | 3.6659 | 0.3253 | - |
-| `ackley10` | 8 | `sync_prior` | 38.5 | 32.0 | 27.6% | 27.4% | 6.9753 | 7.2443 | 0.7956 | - |
-| `ackley10` | 8 | `sync_schur` | 40.0 | 40.0 | 27.8% | 27.5% | 5.5605 | 6.1280 | 0.3583 | - |
-| `ackley10` | 8 | `async_prior` | 139.5 | 139.5 | 91.2% | 83.7% | 3.4372 | 3.4372 | 0.6830 | **3.62x** |
-| `ackley10` | 8 | `async_schur` | 140.5 | 140.0 | 90.8% | 84.7% | 2.9387 | 2.9387 | 0.4332 | **3.51x** |
-| `ackley10` | 8 | `async_none` | 143.0 | 143.0 | 93.3% | 86.4% | 2.3494 | 2.3494 | 0.3755 | - |
+| `hartmann6` | 4 | `sync_prior` | 19.0 | 16.0 | 28.5% | 28.1% | -1.6170 | -0.8795 | 0.6534 | - |
+| `hartmann6` | 4 | `sync_schur` | 19.0 | 16.0 | 28.5% | 28.2% | -1.9240 | -1.3836 | 0.3630 | - |
+| `hartmann6` | 4 | `async_prior` | 68.0 | 68.0 | 99.2% | 92.3% | -3.0430 | -3.0430 | 0.5102 | **3.58x** |
+| `hartmann6` | 4 | `async_schur` | 65.5 | 65.5 | 99.2% | 92.2% | -3.0316 | -3.0316 | 0.3603 | **3.45x** |
+| `hartmann6` | 4 | `async_none` | 67.5 | 67.5 | 99.4% | 93.5% | -3.1543 | -3.1543 | 0.3676 | - |
+| `hartmann6` | 8 | `sync_prior` | 38.0 | 32.0 | 27.6% | 27.2% | -1.6236 | -1.2629 | 0.5972 | - |
+| `hartmann6` | 8 | `sync_schur` | 38.0 | 32.0 | 27.3% | 26.9% | -1.8892 | -1.5221 | 0.2858 | - |
+| `hartmann6` | 8 | `async_prior` | 130.0 | 129.0 | 96.0% | 87.3% | -3.1342 | -3.1342 | 0.5388 | **3.42x** |
+| `hartmann6` | 8 | `async_schur` | 129.5 | 129.0 | 94.7% | 86.6% | -3.1527 | -3.1527 | 0.4419 | **3.41x** |
+| `hartmann6` | 8 | `async_none` | 132.0 | 132.0 | 96.4% | 88.6% | -3.0870 | -3.0870 | 0.3630 | - |
+| `ackley10` | 4 | `sync_prior` | 19.0 | 16.0 | 28.4% | 28.2% | 8.3739 | 8.7944 | 0.8473 | - |
+| `ackley10` | 4 | `sync_schur` | 19.0 | 16.0 | 28.5% | 28.4% | 8.3254 | 8.6976 | 0.4836 | - |
+| `ackley10` | 4 | `async_prior` | 67.5 | 67.5 | 99.1% | 91.7% | 4.4002 | 4.4002 | 0.5718 | **3.55x** |
+| `ackley10` | 4 | `async_schur` | 66.0 | 66.0 | 98.9% | 91.8% | 4.4208 | 4.4208 | 0.4242 | **3.47x** |
+| `ackley10` | 4 | `async_none` | 66.5 | 66.5 | 99.2% | 92.8% | 4.2297 | 4.2297 | 0.3734 | - |
+| `ackley10` | 8 | `sync_prior` | 38.0 | 32.0 | 26.6% | 26.3% | 6.6245 | 7.4986 | 0.8032 | - |
+| `ackley10` | 8 | `sync_schur` | 38.0 | 32.0 | 27.2% | 26.7% | 6.2372 | 6.7759 | 0.3539 | - |
+| `ackley10` | 8 | `async_prior` | 137.5 | 137.5 | 97.9% | 88.4% | 3.4375 | 3.4375 | 0.6645 | **3.62x** |
+| `ackley10` | 8 | `async_schur` | 136.0 | 136.0 | 97.4% | 88.9% | 3.1223 | 3.1223 | 0.4815 | **3.58x** |
+| `ackley10` | 8 | `async_none` | 139.0 | 139.0 | 98.4% | 91.1% | 2.4855 | 2.4855 | 0.4370 | - |
 
 ### 3b. Timed-Ask Cooperative Acquisition (`Budget` Passed to `ask()` / `ask_async()`, 5 Seeds)
 
 | Benchmark | `q` | Mode | Med Done <= T | Med Commit <= T | Med Acq Time (ms) | Med Abandoned Acq (ms) | Max Coord Overshoot (ms) | Pre-Dispatch Abandoned | Med Commit Adm Score |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| `hartmann6` | 4 | `sync_prior` | 23.0 | 20.0 | 0.48 | 0.000 | 0.000 | 0 | -1.6652 |
-| `hartmann6` | 4 | `sync_schur` | 23.0 | 20.0 | 0.62 | 0.000 | 0.000 | 0 | -2.6819 |
-| `hartmann6` | 4 | `async_prior` | 73.0 | 73.0 | 11.95 | 0.000 | 0.000 | 0 | -3.0711 |
-| `hartmann6` | 4 | `async_schur` | 73.0 | 73.0 | 14.20 | 0.000 | 0.000 | 0 | -3.0993 |
-| `ackley10` | 8 | `sync_prior` | 46.0 | 40.0 | 1.18 | 0.000 | 0.000 | 0 | 6.2587 |
-| `ackley10` | 8 | `sync_schur` | 38.0 | 32.0 | 0.56 | 0.000 | 0.000 | 0 | 6.1657 |
-| `ackley10` | 8 | `async_prior` | 146.0 | 146.0 | 35.25 | 0.000 | 0.012 | 0 | 3.4016 |
-| `ackley10` | 8 | `async_schur` | 146.0 | 146.0 | 35.15 | 0.000 | 0.000 | 0 | 2.8097 |
+| `hartmann6` | 4 | `sync_prior` | 19.0 | 16.0 | 0.11 | 0.000 | 0.000 | 0 | -0.9375 |
+| `hartmann6` | 4 | `sync_schur` | 19.0 | 16.0 | 0.13 | 0.000 | 0.000 | 0 | -1.5424 |
+| `hartmann6` | 4 | `async_prior` | 67.0 | 67.0 | 3.41 | 0.000 | 0.000 | 0 | -3.1089 |
+| `hartmann6` | 4 | `async_schur` | 68.0 | 68.0 | 3.45 | 0.000 | 0.001 | 0 | -2.9896 |
+| `ackley10` | 8 | `sync_prior` | 38.0 | 32.0 | 0.22 | 0.000 | 0.000 | 0 | 7.2685 |
+| `ackley10` | 8 | `sync_schur` | 38.0 | 32.0 | 0.25 | 0.000 | 0.000 | 0 | 6.2654 |
+| `ackley10` | 8 | `async_prior` | 138.0 | 138.0 | 14.34 | 0.000 | 0.003 | 0 | 3.2221 |
+| `ackley10` | 8 | `async_schur` | 137.0 | 137.0 | 18.06 | 0.157 | 0.023 | 0 | 3.1359 |
 
 ### 3c. Latency Regime Controls (`hartmann6`, `q=4`, Timed-Ask, 5 Seeds)
 
@@ -78,13 +78,13 @@ Shows where async helps (skewed/bimodal/long-tail/spatial latencies), where it i
 
 | Latency Profile | Budget (ms) | `sync_prior` Done<=T | `async_prior` Done<=T | `async_schur` Done<=T | `async_prior` vs Sync | `async_schur` vs Sync | `async_prior` Win Util |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `constant_5ms` | 120 | 76.0 | 79.0 | 79.0 | 1.04x | 1.04x | 96.3% |
-| `bimodal_prng_5_1_20` | 120 | 99.0 | 200.0 | 192.0 | 2.02x | 1.94x | 87.3% |
-| `bimodal_prng_25_1_5` | 120 | 111.0 | 192.0 | 194.0 | 1.73x | 1.75x | 85.5% |
-| `bimodal_prng_50_1_20` | 120 | 23.0 | 36.0 | 34.0 | 1.57x | 1.48x | 99.1% |
-| `longtail_1_40` | 120 | 52.0 | 141.0 | 136.0 | 2.71x | 2.62x | 91.2% |
-| `spatial_x0_1_20` | 120 | 55.0 | 130.0 | 135.0 | 2.36x | 2.45x | 91.2% |
-| `cheap_50us` | 60 | 568.0 | 264.0 | 255.0 | 0.46x | 0.45x | 5.5% |
+| `constant_5ms` | 120 | 64.0 | 72.0 | 71.0 | 1.12x | 1.11x | 98.5% |
+| `bimodal_prng_5_1_20` | 120 | 75.0 | 180.0 | 185.0 | 2.40x | 2.47x | 92.9% |
+| `bimodal_prng_25_1_5` | 120 | 94.0 | 189.0 | 184.0 | 2.01x | 1.96x | 90.8% |
+| `bimodal_prng_50_1_20` | 120 | 18.0 | 33.0 | 33.0 | 1.83x | 1.83x | 99.5% |
+| `longtail_1_40` | 120 | 49.0 | 134.0 | 134.0 | 2.73x | 2.73x | 96.4% |
+| `spatial_x0_1_20` | 120 | 51.0 | 132.0 | 154.0 | 2.59x | 3.02x | 96.9% |
+| `cheap_50us` | 60 | 544.0 | 255.0 | 255.0 | 0.47x | 0.47x | 5.3% |
 
 ---
 
@@ -149,60 +149,61 @@ Sync `ask()/tell_batch()` increments `batches_completed` during LHS batches whil
 
 ---
 
-## 5. Warm-Screening Timed Busy Cancellation (Combined Large Limits & Phase Deltas)
+## 5. Warm-Screening Timed Busy Cancellation (Combined Large Limits & Targeted Phase Gates)
 
-Verifies zero GP refits, zero timed heap allocations, active-token & state-fingerprint immutability on abort, and granular phase cancellation deltas (`tiles`, `busy_screen`, `busy_factor`, `busy_proj`, `slot_select`) up to `M=2048, B=255, C=4096`.
+Verifies zero GP refits, zero timed heap allocations, full raw-archive + active-token-coordinate preservation on abort (`preserved_data_fingerprint`), and explicit per-cell phase cancellation gates (`target_phase`: `tile_cancel`, `screening_cancel`, `factor_cancel`, `projection_cancel`) up to `M=2048, B=255, C=4096`. Deterministic `M=2048, B=64` mid-row `busy_factor` and mid-projection `busy_proj` internal loop cancellations are additionally verified via `BasicBudget<StepClock>` in `tests/audit_test.cpp`.
 
-| `M` | `B` | `C` | Mode | Budget (ms) | Busy-Schur Started | Tiles / BScr / BFac / BProj / Slot Cancels | Med Overshoot (ms) | Max Overshoot (ms) | State Preserved |
-|---:|---:|---:|---|---:|---:|:---:|---:|---:|:---:|
-| 64 | 4 | 256 | `posterior_schur` | 0.10 | 0 | 3/0/0/0/0 | 0.000 | 0.001 | YES |
-| 64 | 16 | 256 | `posterior_schur` | 0.10 | 0 | 3/0/0/0/0 | 0.003 | 0.003 | YES |
-| 64 | 128 | 256 | `posterior_schur` | 0.50 | 3 | 0/0/3/0/0 | 0.000 | 0.001 | YES |
-| 64 | 255 | 256 | `posterior_schur` | 1.00 | 3 | 0/0/3/0/0 | 0.000 | 0.001 | YES |
-| 64 | 255 | 256 | `prior_kernel` | 1.00 | 0 | 0/0/0/0/0 | 0.000 | 0.000 | YES |
-| 256 | 64 | 256 | `posterior_schur` | 1.00 | 0 | 3/0/0/0/0 | 0.001 | 0.010 | YES |
-| 256 | 64 | 256 | `posterior_schur` | 2.00 | 3 | 0/0/0/3/0 | 0.000 | 0.000 | YES |
-| 512 | 16 | 256 | `posterior_schur` | 1.00 | 0 | 3/0/0/0/0 | 0.002 | 0.004 | YES |
-| 512 | 16 | 256 | `prior_kernel` | 1.00 | 0 | 3/0/0/0/0 | 0.000 | 0.004 | YES |
-| 1024 | 64 | 256 | `posterior_schur` | 1.00 | 0 | 3/0/0/0/0 | 0.003 | 0.005 | YES |
-| 2048 | 128 | 256 | `posterior_schur` | 1.00 | 0 | 3/0/0/0/0 | 0.008 | 0.009 | YES |
-| 2048 | 255 | 256 | `posterior_schur` | 5.00 | 0 | 3/0/0/0/0 | 0.006 | 0.015 | YES |
-| 64 | 32 | 4096 | `posterior_schur` | 1.00 | 0 | 3/0/0/0/0 | 0.000 | 0.002 | YES |
-| 64 | 32 | 4096 | `prior_kernel` | 1.00 | 0 | 2/0/0/0/0 | 0.002 | 0.002 | YES |
+| `M` | `B` | `C` | Mode | Budget (ms) | Target Phase | Busy-Schur Started | Tiles / BScr / BFac / BProj / Slot Cancels | Med Overshoot (ms) | Max Overshoot (ms) | Data Preserved |
+|---:|---:|---:|---|---:|---|---:|:---:|---:|---:|:---:|
+| 64 | 4 | 256 | `posterior_schur` | 0.10 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.001 | 0.003 | YES |
+| 64 | 16 | 256 | `posterior_schur` | 0.10 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.001 | 0.002 | YES |
+| 64 | 128 | 256 | `posterior_schur` | 0.50 | `factor_cancel` | 3 | 0/0/3/0/0 | 0.000 | 0.001 | YES |
+| 64 | 255 | 256 | `posterior_schur` | 1.00 | `factor_cancel` | 3 | 0/0/3/0/0 | 0.001 | 0.001 | YES |
+| 64 | 255 | 256 | `prior_kernel` | 1.00 | - | 0 | 0/0/0/0/0 | 0.000 | 0.000 | YES |
+| 256 | 64 | 256 | `posterior_schur` | 1.00 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.001 | 0.006 | YES |
+| 256 | 255 | 256 | `posterior_schur` | 1.30 | `screening_cancel` | 0 | 3/3/0/0/0 | 0.006 | 0.007 | YES |
+| 256 | 64 | 256 | `posterior_schur` | 2.00 | `projection_cancel` | 3 | 0/0/0/3/0 | 0.000 | 0.000 | YES |
+| 512 | 16 | 256 | `posterior_schur` | 1.00 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.002 | 0.005 | YES |
+| 512 | 16 | 256 | `prior_kernel` | 1.00 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.001 | 0.004 | YES |
+| 1024 | 64 | 256 | `posterior_schur` | 1.00 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.001 | 0.004 | YES |
+| 2048 | 128 | 256 | `posterior_schur` | 1.00 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.012 | 0.014 | YES |
+| 2048 | 255 | 256 | `posterior_schur` | 5.00 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.005 | 0.006 | YES |
+| 64 | 32 | 4096 | `posterior_schur` | 1.00 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.001 | 0.002 | YES |
+| 64 | 32 | 4096 | `prior_kernel` | 1.00 | `tile_cancel` | 0 | 3/0/0/0/0 | 0.005 | 0.005 | YES |
 
 ### 5b. High-Concurrency Coordination Cost & `prior_kernel` Saturation (`M=64, C=256, d=6`)
 
 | `B` (Busy) | Mode | Med `ask_async` (ms) | Proposals / sec | Est Buffer (KiB) | Mean Busy Dist | Prior Saturations | Hot-Loop Allocs |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 1 | `prior_kernel` | 0.0934 | 10704.7 | 61.8 | 0.2092 | 0 | 0 |
-| 1 | `posterior_schur` | 0.1003 | 9966.8 | 216.4 | 0.1421 | 0 | 0 |
-| 1 | `none` | 0.0882 | 11342.1 | 61.8 | 0.1421 | 0 | 0 |
-| 4 | `prior_kernel` | 0.1054 | 9489.9 | 61.8 | 0.2681 | 0 | 0 |
-| 4 | `posterior_schur` | 0.1238 | 8078.1 | 216.4 | 0.0969 | 0 | 0 |
-| 4 | `none` | 0.0909 | 10999.0 | 61.8 | 0.0969 | 0 | 0 |
-| 16 | `prior_kernel` | 0.1557 | 6420.5 | 62.6 | 0.4871 | 0 | 0 |
-| 16 | `posterior_schur` | 0.2291 | 4365.2 | 241.6 | 0.0927 | 0 | 0 |
+| 1 | `prior_kernel` | 0.0955 | 10466.6 | 61.8 | 0.2092 | 0 | 0 |
+| 1 | `posterior_schur` | 0.1028 | 9724.4 | 216.4 | 0.1421 | 0 | 0 |
+| 1 | `none` | 0.0902 | 11090.5 | 61.8 | 0.1421 | 0 | 0 |
+| 4 | `prior_kernel` | 0.1077 | 9284.4 | 61.8 | 0.2681 | 0 | 0 |
+| 4 | `posterior_schur` | 0.1251 | 7994.7 | 216.4 | 0.0969 | 0 | 0 |
+| 4 | `none` | 0.0899 | 11121.4 | 61.8 | 0.0969 | 0 | 0 |
+| 16 | `prior_kernel` | 0.1582 | 6320.8 | 62.6 | 0.4871 | 0 | 0 |
+| 16 | `posterior_schur` | 0.2313 | 4322.8 | 241.6 | 0.0927 | 0 | 0 |
 | 16 | `none` | 0.0907 | 11019.3 | 62.6 | 0.0924 | 0 | 0 |
-| 64 | `prior_kernel` | 0.3593 | 2782.9 | 67.1 | 0.4559 | 0 | 0 |
-| 64 | `posterior_schur` | 0.8092 | 1235.8 | 397.6 | 0.0910 | 0 | 0 |
-| 64 | `none` | 0.0983 | 10169.5 | 67.1 | 0.0910 | 0 | 0 |
-| 128 | `prior_kernel` | 0.6409 | 1560.3 | 73.1 | 0.4681 | 0 | 0 |
-| 128 | `posterior_schur` | 2.1240 | 470.8 | 661.6 | 0.0910 | 0 | 0 |
-| 128 | `none` | 0.1185 | 8435.8 | 73.1 | 0.0910 | 0 | 0 |
-| 255 | `prior_kernel` | 1.1829 | 845.4 | 85.0 | 0.4730 | 0 | 0 |
-| 255 | `posterior_schur` | 6.8139 | 146.8 | 1375.0 | 0.0910 | 0 | 0 |
-| 255 | `none` | 0.1458 | 6857.2 | 85.0 | 0.0910 | 0 | 0 |
+| 64 | `prior_kernel` | 0.3636 | 2750.1 | 67.1 | 0.4559 | 0 | 0 |
+| 64 | `posterior_schur` | 0.8703 | 1149.0 | 397.6 | 0.0910 | 0 | 0 |
+| 64 | `none` | 0.1032 | 9685.2 | 67.1 | 0.0910 | 0 | 0 |
+| 128 | `prior_kernel` | 0.6407 | 1560.8 | 73.1 | 0.4681 | 0 | 0 |
+| 128 | `posterior_schur` | 2.1407 | 467.1 | 661.6 | 0.0910 | 0 | 0 |
+| 128 | `none` | 0.1197 | 8350.7 | 73.1 | 0.0910 | 0 | 0 |
+| 255 | `prior_kernel` | 1.1887 | 841.3 | 85.0 | 0.4730 | 0 | 0 |
+| 255 | `posterior_schur` | 6.8889 | 145.2 | 1375.0 | 0.0910 | 0 | 0 |
+| 255 | `none` | 0.1472 | 6793.1 | 85.0 | 0.0910 | 0 | 0 |
 
 ---
 
 ## 6. Mixed Late-Reply Isolation Stress & Fingerprint Invariance (5 Seeds × 60 Evals)
 
-Mixes mid-run cancelled replies, replayed duplicate completed replies, and post-1024-FIFO-wrap retired replies; checks archive/incumbent/TR `state_fingerprint` before and after EVERY stale reply.
+Mixes mid-run cancelled replies, replayed duplicate completed replies, and post-1024-FIFO-wrap retired replies; checks full raw-archive + active-token + LHS-retry + pending-batch + retired-ring `strict_state_fingerprint` (excluding only `async_stale_ignored`) before and after EVERY stale reply.
 
 | `q` | Target Cancels | Stale (Canc / Dup / Wrap) | Strict `tell()` Rejects | `try_tell()` Ignored | State FP Checks / Mismatches | Med Best Score |
 |---:|---:|:---:|---:|---:|:---:|---:|
-| 4 | 12 | 60 / 30 / 20 | 110 | 110 | 110 / 0 | -3.1199 |
-| 8 | 12 | 60 / 30 / 20 | 110 | 110 | 110 / 0 | -3.0815 |
+| 4 | 12 | 60 / 30 / 20 | 110 | 110 | 110 / 0 | -3.1273 |
+| 8 | 12 | 60 / 30 / 20 | 110 | 110 | 110 / 0 | -2.9890 |
 
 ---
 
@@ -213,8 +214,8 @@ Mixes mid-run cancelled replies, replayed duplicate completed replies, and post-
 | `fixed_prior` | YES (3/3) | Exact multiset x/y, `best_score`, `best_x`, `surrogate_queries` |
 | `fixed_schur` | YES (3/3) | Exact multiset x/y, `best_score`, `best_x`, `surrogate_queries` |
 | `sync_ask_tell` | YES (3/3) | Exact multiset x/y, `best_score`, `best_x`, `surrogate_queries` |
-| `exc_recovery` | YES (3/3) | Exact multiset x/y, `best_score`, `best_x`, `surrogate_queries` |
-| `timed_15ms` | N/A (wall-clock) | V8.0a med overshoot 0.043 ms vs V8.0b 0.086 ms (`started_after=0`) |
+| `exc_recovery` | YES (3/3) | Exact parity; physical `attempts=109` == `successes=96` + `failures=13` == engine counters |
+| `timed_15ms` | N/A (wall-clock) | V8.0a med overshoot 0.005 ms vs V8.0b 0.037 ms (`started_after=0`) |
 
 ---
 
@@ -222,6 +223,7 @@ Mixes mid-run cancelled replies, replayed duplicate completed replies, and post-
 
 - **Process-local tokens**: `ProposalToken` is a process-local, non-persistent, non-secret correlation handle (not valid across restarts; beyond 1,024 FIFO retirements, structural monotonicity bounds guarantee zero archive mutation without proving exact historical tuple issuance).
 - **Borrowed view lifetime**: `active_token_coords(tok)` is valid ONLY while `tok` remains active and no concurrent optimizer call runs; coordinators must copy coordinates into job-owned memory before dispatching to workers.
-- **Mode transitions**: `try_tell()` classifies tokens before mode-conflict checks so genuine late replies (`cancelled`, `already_completed`, `retired`) are safely ignored even after switching to sync `ask()` or internal `run()`; entering `run()`, `run_parallel()`, or opening a sync `ask()` batch resets any leftover partial async TuRBO TR window.
+- **Mode transitions & zero-work no-ops**: `try_tell()` classifies tokens before mode-conflict checks so genuine late replies (`cancelled`, `already_completed`, `retired`) are safely ignored even after switching to sync `ask()` or internal `run()`; a leftover partial async TuRBO TR window is reset ONLY when another protocol actually produces a batch or executes/commits internal work (zero-work no-ops such as `run(Budget(0))`, `run_parallel(Budget(0))`, or `ask(k=0)` preserve it).
+- **Prior-kernel saturation recovery**: log-space recovery runs ONLY when all active candidates underflow to zero, reconstructs strictly the factors tracked in `cand_pen` (excluding busy points and earlier slots already Schur-conditioned in hybrid fallbacks), preserves exact log-order for strictly positive product underflows (`zero_factors == 0`), ranks strictly positive products above exact zero kernel factors (`1 - k^2 <= 0`), and uses a regularized `1e-300` floor plateau escape only when all remaining candidates have exact zero factors.
 - **Cooperative deadlines & anti-starvation**: timed `ask_async()` performs a final pre-publication deadline check with exact LHS retry/cursor rollback; async anti-starvation guarantees one fallback proposal attempt (not completion). Cooperative deadlines remain non-real-time under OS preemption.
-- **Pool vs external async**: the internal persistent `BatchWorkerPool` (`run_parallel`) and external asynchronous token protocol (`ask_async` / `try_tell`) are independent features; libga does not bundle a distributed scheduler.
+- **Pool vs external async & defaults**: the internal persistent `BatchWorkerPool` (`run_parallel`) and external asynchronous token protocol (`ask_async` / `try_tell`) are independent features; libga does not bundle a distributed scheduler. Defaults remain `BatchDiversityMode::prior_kernel` (`posterior_schur` opt-in) and `persistent_worker_pool = true` (opt-out available).

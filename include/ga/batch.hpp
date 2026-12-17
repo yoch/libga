@@ -143,7 +143,7 @@ struct BatchSelectTrace {
     std::uint8_t* picked_used_lcb = nullptr;  // [k_req]
     double* post_slot_var_snap = nullptr;     // [k_req * n_cand]
     int inject_schur_anomaly_slot = -1;       // >= 0 triggers deterministic C04 Schur fallback at slot
-    int mutate_mode = 0;                      // 1..3 Schur formula bugs (A02); 4 premature Pass-1 write (R2-C02); 5 omit busy col; 6 wrong busy col offset; 7 omit busy pt in fallback (C03)
+    int mutate_mode = 0;                      // 1..3 Schur formula bugs (A02); 4 premature Pass-1 write (R2-C02); 5 omit busy col; 6 wrong busy col offset; 7 omit busy pt in fallback (C03); 8 double-count busy/Schur slots in log rescore (R2-A01)
     double* post_busy_var_snap = nullptr;     // [n_cand] snapshot of cand_var after busy-point Schur conditioning (V8.0b)
     int inject_busy_anomaly_slot = -1;        // >= 0 triggers deterministic Schur fallback during busy point r (V8.0b)
 };
@@ -154,8 +154,8 @@ struct BatchSelectTrace {
 // already-committed slots < s and switching to prior_kernel penalization from failing slot s onward, C04/R2-C02).
 // When lexicographic_lcb_tiebreak is true, exact EI ties (both zero-EI and strictly positive-EI ties) are broken
 // lexicographically by larger -LCB (R2-C03).
-template<bool WithTrace = false>
-inline BatchSelectResult select_batch_from_pool(
+template<bool WithTrace = false, class BudgetT = Budget>
+inline BatchSelectResult select_batch_from_pool_budget(
     RankGpModel const& gp,
     BatchDiversityMode div_mode,
     bool use_ei,
@@ -170,7 +170,7 @@ inline BatchSelectResult select_batch_from_pool(
     double min_raw_nlcb,
     BatchSelectBuffers& buf,
     double* batch_x_out,
-    Budget* budget,
+    BudgetT* budget,
     [[maybe_unused]] BatchSelectTrace* trace = nullptr) {
 
     BatchSelectResult res{};
@@ -181,6 +181,11 @@ inline BatchSelectResult select_batch_from_pool(
 
     bool schur_active = (div_mode == BatchDiversityMode::posterior_schur);
     bool apply_prior_pen = (div_mode == BatchDiversityMode::prior_kernel);
+    // R2-A01: Track exact provenance of buf.cand_pen so log-space saturation recovery reconstructs ONLY
+    // the factors actually multiplied into cand_pen (never double-counting busy points or slots already
+    // conditioned by Schur).
+    bool prior_penalizes_busy = apply_prior_pen && (buf.n_busy > 0 && buf.busy_x != nullptr);
+    std::size_t prior_first_selected_slot = 0;
     double* tie_nlcb_buf = buf.cand_mu; // Holds shifted -LCB for prior_kernel/none when lexicographic_lcb_tiebreak
     bool use_prior_tie = false;
 
@@ -412,6 +417,8 @@ inline BatchSelectResult select_batch_from_pool(
                 ++res.schur_numerical_fallbacks;
                 schur_active = false;
                 apply_prior_pen = true;
+                prior_penalizes_busy = true;
+                prior_first_selected_slot = 0;
                 min_raw_acq = std::numeric_limits<double>::infinity();
                 min_raw_nlcb = std::numeric_limits<double>::infinity();
                 const std::size_t busy_defl_c_mask = (n_busy >= 64) ? 1 : ((n_busy >= 16 || n >= 16) ? 7 : 31);
@@ -665,6 +672,8 @@ inline BatchSelectResult select_batch_from_pool(
                     ++res.schur_numerical_fallbacks;
                     schur_active = false;
                     apply_prior_pen = true;
+                    prior_penalizes_busy = false;
+                    prior_first_selected_slot = s;
                     min_raw_acq = std::numeric_limits<double>::infinity();
                     min_raw_nlcb = std::numeric_limits<double>::infinity();
                     for (std::size_t c = 0; c < n_cand; ++c) {
@@ -740,17 +749,39 @@ inline BatchSelectResult select_batch_from_pool(
                     if (v > best_val) { best_val = v; best_c = c; }
                 }
             }
-            // C04: Deterministic log-space tie-break ONLY when all active candidates completely underflowed
+            // C04 / R2-A01: Deterministic log-space recovery ONLY when all active candidates underflowed
             // to zero under prior_kernel product penalization (preserves 100% bit-identity on non-saturated steps).
+            // Reconstructs strictly the factors represented in buf.cand_pen (controlled by prior_penalizes_busy and
+            // prior_first_selected_slot so hybrid Schur->prior_kernel fallbacks never double-count Schur-conditioned
+            // busy points or earlier Schur-committed slots).
+            // Three numerical regimes are explicitly separated:
+            //   1) Positive product underflow (zero_factors == 0): exact log-order reconstruction via std::log(1 - k^2).
+            //   2) Exact zero kernel factor (1 - k^2 <= 0): tracked via zero_factors and ranked strictly below any
+            //      candidate with a strictly positive mathematical product (zero_factors == 0).
+            //   3) Regularized plateau escape (all remaining candidates have zero_factors > 0): ranks by fewest
+            //      zero factors, then regularized 1e-300 floor log-score, then deterministic lowest candidate index.
             const bool total_prior_sat = apply_prior_pen && best_c != n_cand &&
                 ((use_prior_tie && !best_pos_ei && best_tie == 0.0) || (!use_prior_tie && best_val == 0.0));
             if (total_prior_sat) {
                 ++res.prior_pen_saturations;
+                bool log_inc_busy = prior_penalizes_busy;
+                std::size_t log_first_slot = prior_first_selected_slot;
+                if constexpr (WithTrace) {
+                    // Deliberate negative-test mutation (R2-A01): wrongly re-introduces busy points and earlier Schur slots
+                    if (trace && trace->mutate_mode == 8) {
+                        log_inc_busy = (buf.n_busy > 0 && buf.busy_x != nullptr);
+                        log_first_slot = 0;
+                    }
+                }
                 std::size_t log_best_c = n_cand;
+                int log_best_tier = -1; // tie mode: 2=strictly pos EI*pen, 1=zero EI & pos -LCB*pen, 0=regularized zero-factor
+                std::size_t log_best_zeros = std::numeric_limits<std::size_t>::max();
                 bool log_best_pos_ei = false;
                 double log_best_val = -std::numeric_limits<double>::infinity();
                 double log_best_tie = -std::numeric_limits<double>::infinity();
-                const std::size_t log_c_mask = (buf.n_busy >= 32) ? 1 : 7;
+                const std::size_t n_pen_terms = (log_inc_busy ? buf.n_busy : 0) +
+                                                (res.selected > log_first_slot ? (res.selected - log_first_slot) : 0);
+                const std::size_t log_c_mask = (n_pen_terms >= 32) ? 1 : 7;
                 for (std::size_t c = 0; c < n_cand; ++c) {
                     if (timed && (c & log_c_mask) == log_c_mask && budget->deadline_expired()) {
                         ++res.slot_select_cancelled;
@@ -760,43 +791,90 @@ inline BatchSelectResult select_batch_from_pool(
                     if (buf.cand_picked[c]) continue;
                     const double* xc = buf.cand_pool + c * n;
                     double log_pen = 0.0;
-                    for (std::size_t r = 0; r < buf.n_busy; ++r) {
-                        if (timed && buf.n_busy >= 32 && (r & busy_pen_r_mask) == busy_pen_r_mask && budget->deadline_expired()) {
+                    std::size_t zero_factors = 0;
+                    auto accum_log_factor = [&](const double* other) noexcept {
+                        const double k_val = gp.kernel_corr({xc, n}, {other, n});
+                        const double one_m_k2 = 1.0 - k_val * k_val;
+                        if (!(one_m_k2 > 0.0)) {
+                            ++zero_factors;
+                            log_pen += 0.5 * std::log(1e-300);
+                        } else {
+                            log_pen += 0.5 * std::log(one_m_k2);
+                        }
+                    };
+                    if (log_inc_busy) {
+                        for (std::size_t r = 0; r < buf.n_busy; ++r) {
+                            if (timed && buf.n_busy >= 32 && (r & busy_pen_r_mask) == busy_pen_r_mask && budget->deadline_expired()) {
+                                ++res.slot_select_cancelled;
+                                res.aborted = true;
+                                return res;
+                            }
+                            accum_log_factor(buf.busy_x + r * n);
+                        }
+                    }
+                    for (std::size_t ps = log_first_slot; ps < res.selected; ++ps) {
+                        if (timed && res.selected - log_first_slot >= 32 &&
+                            ((ps - log_first_slot) & busy_pen_r_mask) == busy_pen_r_mask && budget->deadline_expired()) {
                             ++res.slot_select_cancelled;
                             res.aborted = true;
                             return res;
                         }
-                        const double k_val = gp.kernel_corr({xc, n}, {buf.busy_x + r * n, n});
-                        log_pen += 0.5 * std::log(std::max(1e-300, 1.0 - k_val * k_val));
-                    }
-                    for (std::size_t ps = 0; ps < res.selected; ++ps) {
-                        const double k_val = gp.kernel_corr({xc, n}, {batch_x_out + ps * n, n});
-                        log_pen += 0.5 * std::log(std::max(1e-300, 1.0 - k_val * k_val));
+                        accum_log_factor(batch_x_out + ps * n);
                     }
                     if (use_prior_tie) {
                         const bool pos_ei = (buf.cand_acq[c] > 0.0);
                         // Preserve exact ordering even for subnormal positive EI values (< 1e-300, Codex #7)
                         const double lv = pos_ei ? (std::log(buf.cand_acq[c]) + log_pen)
                                                  : -std::numeric_limits<double>::infinity();
-                        const double lvt = std::log(std::max(1e-300, tie_nlcb_buf[c])) + log_pen;
+                        const double lvt = (tie_nlcb_buf[c] > 0.0 ? std::log(tie_nlcb_buf[c]) : std::log(1e-300)) + log_pen;
+                        const int tier = (zero_factors == 0) ? (pos_ei ? 2 : 1) : 0;
                         bool take = false;
-                        if (log_best_c == n_cand) {
+                        if (log_best_c == n_cand || tier > log_best_tier) {
                             take = true;
-                        } else if (pos_ei) {
-                            take = !log_best_pos_ei || (lv > log_best_val) || (lv == log_best_val && lvt > log_best_tie);
-                        } else if (!log_best_pos_ei) {
-                            take = (lvt > log_best_tie);
+                        } else if (tier == log_best_tier) {
+                            if (tier == 2) {
+                                take = (lv > log_best_val) || (lv == log_best_val && lvt > log_best_tie);
+                            } else if (tier == 1) {
+                                take = (lvt > log_best_tie);
+                            } else {
+                                // Tier 0 (regularized plateau escape when all candidates have exact zero kernel factors)
+                                if (zero_factors < log_best_zeros) {
+                                    take = true;
+                                } else if (zero_factors == log_best_zeros) {
+                                    if (pos_ei) {
+                                        take = !log_best_pos_ei || (lv > log_best_val) || (lv == log_best_val && lvt > log_best_tie);
+                                    } else if (!log_best_pos_ei) {
+                                        take = (lvt > log_best_tie);
+                                    }
+                                }
+                            }
                         }
                         if (take) {
                             log_best_c = c;
+                            log_best_tier = tier;
+                            log_best_zeros = zero_factors;
                             log_best_pos_ei = pos_ei;
                             log_best_val = lv;
                             log_best_tie = lvt;
                         }
                     } else {
-                        const double lv = std::log(std::max(1e-300, buf.cand_acq[c])) + log_pen;
-                        if (log_best_c == n_cand || lv > log_best_val) {
+                        const double lv = (buf.cand_acq[c] > 0.0 ? std::log(buf.cand_acq[c]) : std::log(1e-300)) + log_pen;
+                        const int tier = (zero_factors == 0) ? 1 : 0;
+                        bool take = false;
+                        if (log_best_c == n_cand || tier > log_best_tier) {
+                            take = true;
+                        } else if (tier == log_best_tier) {
+                            if (tier == 1) {
+                                take = (lv > log_best_val);
+                            } else {
+                                take = (zero_factors < log_best_zeros) ||
+                                       (zero_factors == log_best_zeros && lv > log_best_val);
+                            }
+                        }
+                        if (take) {
                             log_best_c = c;
+                            log_best_tier = tier;
+                            log_best_zeros = zero_factors;
                             log_best_val = lv;
                         }
                     }
@@ -846,6 +924,60 @@ inline BatchSelectResult select_batch_from_pool(
     }
     return res;
 }
+
+template<bool WithTrace = false>
+inline BatchSelectResult select_batch_from_pool(
+    RankGpModel const& gp,
+    BatchDiversityMode div_mode,
+    bool use_ei,
+    bool lexicographic_lcb_tiebreak,
+    double y_min_w,
+    double kappa,
+    std::size_t n,
+    std::size_t q,
+    std::size_t n_cand,
+    std::size_t k_req,
+    double min_raw_acq,
+    double min_raw_nlcb,
+    BatchSelectBuffers& buf,
+    double* batch_x_out,
+    Budget* budget,
+    BatchSelectTrace* trace = nullptr) {
+    return select_batch_from_pool_budget<WithTrace, Budget>(
+        gp, div_mode, use_ei, lexicographic_lcb_tiebreak, y_min_w, kappa, n, q, n_cand, k_req,
+        min_raw_acq, min_raw_nlcb, buf, batch_x_out, budget, trace);
+}
+
+// Preallocated, zero-allocation, non-throwing diagnostic buffer for R2-B01 per-commit ordered trace verification (Codex #7).
+struct CommitTraceBuffer {
+    std::size_t dim = 0;
+    std::size_t capacity = 0;
+    std::size_t count = 0;
+    bool overflowed = false;
+    std::vector<std::uint64_t> seqs;
+    std::vector<double> coords;     // [capacity * dim]
+    std::vector<double> scores;     // [capacity]
+    std::vector<double> best_after; // [capacity]
+
+    CommitTraceBuffer(std::size_t d, std::size_t cap) :
+        dim(d), capacity(cap), seqs(cap, 0), coords(checked_mul(cap, d), 0.0), scores(cap, 0.0), best_after(cap, 0.0) {}
+
+    void reset() noexcept {
+        count = 0;
+        overflowed = false;
+    }
+    void record(std::uint64_t seq, const double* x, std::size_t n, double score, double best) noexcept {
+        if (count >= capacity || n != dim) {
+            overflowed = true;
+            return;
+        }
+        seqs[count] = seq;
+        std::memcpy(coords.data() + count * dim, x, dim * sizeof(double));
+        scores[count] = score;
+        best_after[count] = best;
+        ++count;
+    }
+};
 
 struct BatchTestAccessor;
 
@@ -971,6 +1103,12 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     bool lhs_built_ = false, has_best_ = false, improved_since_fit_ = false, fallback_next_step_ = false;
     bool force_pre_publish_abort_once_ = false; // White-box deterministic test hook for B01 rollback verification
     int lcb_tiebreak_override_ = -1; // -1 => auto (true for posterior_schur, false for prior_kernel/none); 0/1 => D02/R2-C03 ablation
+    // R2-B01: Opt-in per-commit ordered trajectory tracking (disabled by default: 0 allocs, 0 overhead in production;
+    // when attached, CommitTraceBuffer is preallocated and strictly noexcept so tracing can never abort a commit, Codex #7).
+    bool track_commit_order_ = false;
+    std::uint64_t commit_order_fp_ = 14695981039346656037ULL;
+    std::uint64_t commit_order_count_ = 0;
+    detail::CommitTraceBuffer* commit_trace_sink_ = nullptr;
 
     // Fine-grained internal phase counters for B03/C04 qualification (exposed via detail::BatchTestAccessor)
     std::uint64_t busy_screening_started_ = 0;
@@ -1083,6 +1221,26 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             has_best_ = true;
             improved_since_fit_ = true;
         }
+        if (track_commit_order_) {
+            auto fnv = [](std::uint64_t h, std::uint64_t v) noexcept -> std::uint64_t {
+                h ^= v;
+                h *= 1099511628211ULL;
+                return h;
+            };
+            auto dbl_bits = [](double v) noexcept -> std::uint64_t {
+                std::uint64_t u = 0;
+                std::memcpy(&u, &v, sizeof(u));
+                return u;
+            };
+            commit_order_fp_ = fnv(commit_order_fp_, commit_order_count_);
+            for (std::size_t d = 0; d < n_; ++d) commit_order_fp_ = fnv(commit_order_fp_, dbl_bits(x[d]));
+            commit_order_fp_ = fnv(commit_order_fp_, dbl_bits(score));
+            commit_order_fp_ = fnv(commit_order_fp_, dbl_bits(best_score_));
+            if (commit_trace_sink_) {
+                commit_trace_sink_->record(commit_order_count_, x.data, n_, score, best_score_);
+            }
+            ++commit_order_count_;
+        }
     }
 
     // LHS retry queue conservation invariant (A04):
@@ -1152,7 +1310,12 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
 
     void drain_valid_internal_prefix() {
         if (pending_k_ == 0) return;
+        bool drained_any = false;
         while (pending_done_ < pending_k_ && batch_valid_[pending_done_]) {
+            if (!drained_any) {
+                reset_async_tr_window(); // R2-E01: internal commit work actually undertaken
+                drained_any = true;
+            }
             commit_sample_validated(View<const double>{batch_x_.data() + pending_done_ * n_, n_},
                                     batch_scores_[pending_done_]);
             ++internal_evaluations;
@@ -1824,6 +1987,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                 bool from_lhs = false;
                 const std::size_t k = ask_internal({batch_x_.data(), q_ * n_}, q_, (evaluations > 0) ? &budget : nullptr, from_lhs);
                 if (k == 0) return;
+                reset_async_tr_window(); // R2-E01: genuine transition once internal batch is produced
                 pending_k_ = k;
                 pending_done_ = 0;
                 pending_had_best_ = has_best_;
@@ -1835,6 +1999,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             while (pending_done_ < pending_k_) {
                 // Commit any contiguous prefix of slots already evaluated successfully in a prior wave
                 while (pending_done_ < pending_k_ && batch_valid_[pending_done_]) {
+                    reset_async_tr_window();
                     commit_sample_validated(View<const double>{batch_x_.data() + pending_done_ * n_, n_},
                                             batch_scores_[pending_done_]);
                     ++internal_evaluations;
@@ -1859,6 +2024,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                     }
                 }
                 if (wave_cnt == 0) return;
+                reset_async_tr_window(); // R2-E01: genuine transition once internal evaluation wave is dispatched
 
                 pool.eval_wave(problem_, batch_x_.data(), batch_scores_.data(), batch_valid_.data(),
                                wave_slots_.data(), wave_cnt, n_,
@@ -2452,13 +2618,13 @@ public:
 
     // Single-threaded deterministic run (creates/wakes zero worker threads, zero hot-loop allocations;
     // bit-exact across split work budgets; drains any already-evaluated valid prefix slots without consuming
-    // new budget ticks; resets any leftover partial async TR window on protocol transition, A02).
+    // new budget ticks; resets any leftover partial async TR window ONLY when internal work is actually
+    // undertaken — zero-work no-op calls such as run(Budget(0)) with evaluations > 0 preserve it, A02/R2-E01).
     void run(Budget& budget) {
         if (ext_active_)
             throw std::logic_error("BatchBayesOpt::run cannot be called while an external ask() batch is active");
         if (has_active_async())
             throw std::logic_error("BatchBayesOpt::run cannot be called while asynchronous proposals are in-flight");
-        reset_async_tr_window();
         budget.reset_poll();
         ensure_lhs();
         drain_valid_internal_prefix();
@@ -2467,6 +2633,7 @@ public:
                 bool from_lhs = false;
                 const std::size_t k = ask_internal({batch_x_.data(), q_ * n_}, q_, (evaluations > 0) ? &budget : nullptr, from_lhs);
                 if (k == 0) return;
+                reset_async_tr_window(); // R2-E01: genuine transition once internal batch is produced
                 pending_k_ = k;
                 pending_done_ = 0;
                 pending_had_best_ = has_best_;
@@ -2478,6 +2645,7 @@ public:
             while (pending_done_ < pending_k_) {
                 View<const double> xi{batch_x_.data() + pending_done_ * n_, n_};
                 if (batch_valid_[pending_done_]) {
+                    reset_async_tr_window();
                     // Already evaluated successfully in an earlier interrupted wave: commit without re-evaluating!
                     commit_sample_validated(xi, batch_scores_[pending_done_]);
                     ++internal_evaluations;
@@ -2487,6 +2655,7 @@ public:
                 }
                 if (evaluations == 0 && pending_done_ == 0) (void)budget.evaluation_tick();
                 else if (!budget.evaluation_tick()) return;
+                reset_async_tr_window(); // R2-E01: genuine transition once internal evaluation starts
                 ++eval_attempts;
                 double sc = 0.0;
                 try {
@@ -2540,11 +2709,10 @@ public:
             run(budget);
             return;
         }
-        reset_async_tr_window();
         budget.reset_poll();
         ensure_lhs();
         drain_valid_internal_prefix();
-        if (budget.stopped() && evaluations > 0) return;
+        if (budget.stopped() && evaluations > 0) return; // R2-E01: zero-work no-op preserves partial async TR window & spawns no pool
         const std::size_t effective_threads = std::min(num_threads, q_);
         const std::size_t n_workers = effective_threads - 1;
         if (cfg_.persistent_worker_pool) {
@@ -2656,7 +2824,28 @@ struct BatchTestAccessor {
     template<class Opt>
     static std::size_t lhs_retry_capacity(const Opt& opt) noexcept { return opt.lhs_retry_.capacity(); }
     template<class Opt>
-    static std::uint64_t state_fingerprint(Opt& opt) {
+    static void enable_commit_order_tracking(Opt& opt, CommitTraceBuffer* sink = nullptr) noexcept {
+        opt.track_commit_order_ = true;
+        opt.commit_order_fp_ = 14695981039346656037ULL;
+        opt.commit_order_count_ = 0;
+        opt.commit_trace_sink_ = sink;
+    }
+    template<class Opt>
+    static std::uint64_t commit_order_fp(const Opt& opt) noexcept { return opt.commit_order_fp_; }
+    template<class Opt>
+    static std::uint64_t commit_order_count(const Opt& opt) noexcept { return opt.commit_order_count_; }
+    template<class Opt>
+    static std::uint64_t raw_archive_fingerprint(const Opt& opt) noexcept {
+        return GpTestAccessor::raw_archive_fingerprint(opt.gp_);
+    }
+    // R2-C02: Preserved-data fingerprint for interrupted timed ask_async() verification.
+    // Hashes the FULL raw GP archive (every observation & age), GP snapshot metadata + 3 posterior probes,
+    // incumbent, TR radius/streaks, async TR window, LHS cursor & retry queue, pending internal/sync batches
+    // & coordinates, and ALL active async tokens & coordinates (optionally excluding one newly issued token
+    // when checking preexisting state preservation on a successful call). Legitimately excludes RNG state,
+    // diagnostic phase counters, scratch buffers, fallback_next_step_, and async_stale_ignored.
+    template<class Opt>
+    static std::uint64_t preserved_data_fingerprint(Opt& opt, ProposalToken ignore_tok = {}) {
         auto fnv = [](std::uint64_t h, std::uint64_t v) noexcept -> std::uint64_t {
             h ^= v;
             h *= 1099511628211ULL;
@@ -2668,13 +2857,11 @@ struct BatchTestAccessor {
             return u;
         };
         std::uint64_t h = 14695981039346656037ULL;
+        h = fnv(h, GpTestAccessor::raw_archive_fingerprint(opt.gp_));
         h = fnv(h, opt.evaluations);
         h = fnv(h, opt.internal_evaluations);
         h = fnv(h, opt.external_observations);
         h = fnv(h, opt.batches_completed);
-        h = fnv(h, opt.gp_.size());
-        h = fnv(h, opt.gp_.fitted_size());
-        h = fnv(h, opt.gp_.ready() ? 1ULL : 0ULL);
         h = fnv(h, opt.has_best_ ? 1ULL : 0ULL);
         h = fnv(h, dbl_bits(opt.best_score_));
         h = fnv(h, dbl_bits(opt.tr_radius_));
@@ -2683,6 +2870,56 @@ struct BatchTestAccessor {
         h = fnv(h, opt.async_tr_window_count_);
         h = fnv(h, opt.async_tr_window_improved_ ? 1ULL : 0ULL);
         for (std::size_t d = 0; d < opt.n_; ++d) h = fnv(h, dbl_bits(opt.best_[d]));
+        // LHS cursor & retry queue
+        h = fnv(h, opt.lhs_built_ ? 1ULL : 0ULL);
+        h = fnv(h, opt.init_asked_);
+        h = fnv(h, opt.lhs_retry_.size());
+        for (std::size_t idx : opt.lhs_retry_) h = fnv(h, idx);
+        // Pending internal batch state & coordinates
+        h = fnv(h, opt.pending_k_);
+        h = fnv(h, opt.pending_done_);
+        h = fnv(h, opt.pending_from_lhs_ ? 1ULL : 0ULL);
+        h = fnv(h, opt.pending_had_best_ ? 1ULL : 0ULL);
+        h = fnv(h, dbl_bits(opt.pending_prev_best_));
+        for (std::size_t s = 0; s < opt.pending_k_; ++s) {
+            h = fnv(h, opt.batch_valid_[s]);
+            if (opt.batch_valid_[s]) h = fnv(h, dbl_bits(opt.batch_scores_[s]));
+            for (std::size_t d = 0; d < opt.n_; ++d) h = fnv(h, dbl_bits(opt.batch_x_[s * opt.n_ + d]));
+        }
+        // Pending synchronous external ask() batch state & coordinates (Codex #5: include ext_had_best_/ext_prev_best_)
+        h = fnv(h, opt.ext_active_ ? 1ULL : 0ULL);
+        if (opt.ext_active_) {
+            h = fnv(h, opt.ext_k_);
+            h = fnv(h, opt.ext_received_);
+            h = fnv(h, opt.ext_from_lhs_ ? 1ULL : 0ULL);
+            h = fnv(h, opt.ext_had_best_ ? 1ULL : 0ULL);
+            h = fnv(h, dbl_bits(opt.ext_prev_best_));
+            h = fnv(h, opt.ext_prev_init_asked_);
+            h = fnv(h, opt.ext_lhs_from_retry_cnt_);
+            for (std::size_t s = 0; s < opt.ext_k_; ++s) {
+                if (opt.ext_from_lhs_) h = fnv(h, opt.ext_lhs_slot_start_[s]);
+                for (std::size_t d = 0; d < opt.n_; ++d) h = fnv(h, dbl_bits(opt.ext_batch_x_[s * opt.n_ + d]));
+            }
+        }
+        // Active async slots, tokens (including owner_id validity relative to instance_id_), flags (is_fallback), and exact coordinates
+        std::size_t counted_active = 0;
+        for (std::size_t s = 0; s < opt.async_slots_.size(); ++s) {
+            const auto& sl = opt.async_slots_[s];
+            if (!sl.active) continue;
+            if (ignore_tok.valid() && sl.token == ignore_tok) continue;
+            ++counted_active;
+            h = fnv(h, s);
+            h = fnv(h, sl.token.batch_id);
+            h = fnv(h, sl.token.slot);
+            h = fnv(h, sl.token.generation);
+            h = fnv(h, (sl.token.owner_id == opt.instance_id_) ? 1ULL : 0ULL);
+            h = fnv(h, sl.from_lhs ? 1ULL : 0ULL);
+            h = fnv(h, sl.is_fallback ? 1ULL : 0ULL);
+            h = fnv(h, sl.lhs_raw_idx);
+            const double* sx = opt.async_slot_x_.data() + s * opt.n_;
+            for (std::size_t d = 0; d < opt.n_; ++d) h = fnv(h, dbl_bits(sx[d]));
+        }
+        h = fnv(h, counted_active);
         if (opt.gp_.ready()) {
             std::vector<double> probe(opt.n_, 0.0);
             for (std::size_t p = 0; p < 3; ++p) {
@@ -2697,6 +2934,47 @@ struct BatchTestAccessor {
             }
         }
         return h;
+    }
+    // R2-C02: Strict state fingerprint for stale/late reply invariance (G04/A01).
+    // Covers everything in preserved_data_fingerprint() PLUS evaluation-attempt counters, fallback flags,
+    // monotonic token counters, and retired token FIFO contents — explicitly EXCLUDING async_stale_ignored.
+    template<class Opt>
+    static std::uint64_t strict_state_fingerprint(Opt& opt) {
+        auto fnv = [](std::uint64_t h, std::uint64_t v) noexcept -> std::uint64_t {
+            h ^= v;
+            h *= 1099511628211ULL;
+            return h;
+        };
+        std::uint64_t h = preserved_data_fingerprint(opt);
+        h = fnv(h, opt.eval_attempts);
+        h = fnv(h, opt.eval_succeeded);
+        h = fnv(h, opt.eval_failed);
+        h = fnv(h, opt.fallback_next_step_ ? 1ULL : 0ULL);
+        h = fnv(h, opt.fallback_pending_);
+        h = fnv(h, opt.fallback_evals);
+        h = fnv(h, opt.improved_since_fit_ ? 1ULL : 0ULL);
+        h = fnv(h, opt.async_in_flight_);
+        h = fnv(h, opt.async_proposals_issued);
+        h = fnv(h, opt.async_completions);
+        h = fnv(h, opt.async_cancellations);
+        h = fnv(h, opt.async_next_batch_id_);
+        h = fnv(h, opt.async_next_gen_);
+        h = fnv(h, opt.async_retire_seq_);
+        for (const auto& re : opt.async_retired_) {
+            h = fnv(h, re.token.valid() ? 1ULL : 0ULL);
+            if (re.token.valid()) {
+                h = fnv(h, re.token.batch_id);
+                h = fnv(h, re.token.slot);
+                h = fnv(h, re.token.generation);
+                h = fnv(h, (re.token.owner_id == opt.instance_id_) ? 1ULL : 0ULL);
+                h = fnv(h, static_cast<std::uint64_t>(re.state));
+            }
+        }
+        return h;
+    }
+    template<class Opt>
+    static std::uint64_t state_fingerprint(Opt& opt) {
+        return strict_state_fingerprint(opt);
     }
     template<class Opt>
     static void set_token_counters_for_test(Opt& opt, std::uint64_t next_batch_id, std::uint64_t next_gen) noexcept {

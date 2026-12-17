@@ -15,9 +15,12 @@
 //   8. Safe late-reply ignoring (AsyncTellStatus::cancelled) with zero archive corruption.
 //   9. Deadlock-free refill recovery after timed ask_async() aborts, plus clean drain & shutdown.
 //
-// Scope note: libga does NOT bundle a distributed asynchronous scheduler; the internal
-// persistent BatchWorkerPool (used by run_parallel()) and the external asynchronous
-// ProposalToken protocol shown here are independent, orthogonal features.
+// Scope note (R2-E02): libga does NOT bundle a general-purpose production or distributed
+// asynchronous scheduler; the internal persistent BatchWorkerPool (used by run_parallel())
+// and the external asynchronous ProposalToken protocol shown here are independent,
+// orthogonal features. The demonstration objective `Quadratic4D::evaluate()` below is
+// `noexcept`; production coordinators calling throwing user objectives should catch and
+// propagate worker exceptions (e.g. via std::exception_ptr) and cancel the corresponding token.
 
 #include "ga/batch.hpp"
 #include <chrono>

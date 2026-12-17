@@ -1733,7 +1733,7 @@ def main() -> None:
             raise SystemExit(f'Authentic V8.0a missing-admissible wallclock row was wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v8a_authentic_missing_admissible_wallclock: PASS (F06)')
 
-    # === PART 7: 39 V8.0b LIVE MUTATIONS + 2 FROZEN-TREE GUARDS + 6 POSITIVE ACCEPTANCE TESTS ===
+    # === PART 7: 51 V8.0b LIVE MUTATIONS + 2 FROZEN-TREE GUARDS + 7 POSITIVE ACCEPTANCE TESTS ===
     def expect_live_v8b_rejected(name: str, mutate_fn, check_md: bool = False, strict_qual: bool = False) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
             sb = make_live_sandbox(Path(td_raw))
@@ -2094,6 +2094,175 @@ def main() -> None:
         p.write_text(json.dumps(d))
     expect_live_v8b_rejected('v8b_sync_barrier_overlap_codex5', mut_v8b_sync_barrier_overlap)
 
+    # 40. Ordered commit sequence drift between persistent pool and sequential run (R2-B01)
+    def mut_v8b_ordered_commit_drift(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['pool_ab'][3]['runs'][0]
+        r0['pers']['commit_order_fp'] = 'deadbeef01234567'
+        r0['ordered_commit_parity_pers_vs_seq'] = False
+        d['pool_ab'][3]['all_ordered_commit_parity'] = False
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_pool_ordered_commit_drift_r2b01', mut_v8b_ordered_commit_drift, strict_qual=True)
+
+    # 41. Physical attempt/success/failure conservation violation in exc_recovery (R2-B02)
+    def mut_v8b_exc_fail_cons(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        exc_row = [row for row in d['v8_0b_nonregression'] if row['subtest'] == 'exc_recovery'][0]
+        exc_row['runs'][0]['opt']['real_eval_attempts'] -= 1
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_nonreg_exc_failure_conservation_r2b02', mut_v8b_exc_fail_cons)
+
+    # 42. Score tampering on a non-winning event (R2-C01)
+    def mut_v8b_nonwinner_score(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['bimodal_wallclock_ab'][0]['modes']['async_prior']['runs'][0]
+        # Pick an event whose score is strictly worse than final_score
+        for ev in r0['events']:
+            if float(ev[8]) > float(r0['final_score']) + 1e-3:
+                ev[8] = float(ev[8]) + 0.01
+                break
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_event_nonwinner_score_tamper_r2c01', mut_v8b_nonwinner_score)
+
+    # 43. Single coordinate tampering on an event (R2-C01)
+    def mut_v8b_event_coord_tamper(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['bimodal_wallclock_ab'][0]['modes']['async_prior']['runs'][0]
+        x0 = float(r0['events'][0][10][0])
+        r0['events'][0][10][0] = x0 + 0.05 if x0 < 0.9 else x0 - 0.05
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_event_coord_tamper_r2c01', mut_v8b_event_coord_tamper)
+
+    # 44. Coordinate permutation between two events with distinct scores (R2-C01)
+    def mut_v8b_event_coord_perm(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['bimodal_wallclock_ab'][0]['modes']['async_prior']['runs'][0]
+        evs = r0['events']
+        for j in range(1, len(evs)):
+            if abs(float(evs[0][8]) - float(evs[j][8])) > 1e-4:
+                evs[0][10], evs[j][10] = evs[j][10], evs[0][10]
+                break
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_event_coord_permutation_r2c01', mut_v8b_event_coord_perm)
+
+    # 45. Fast/slow inversion on spatial_x0_1_20 profile despite matching timing sums (R2-C01)
+    def mut_v8b_spatial_invert(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        sp_row = [row for row in d['latency_regimes_ab'] if row['profile'] == 'spatial_x0_1_20'][0]
+        r0 = sp_row['modes']['async_prior']['runs'][0]
+        # Pick a fast event (x[0] < 0.75) and invert it to slow (assigned_ms=20, is_slow=1) with consistent durations!
+        for ev in r0['events']:
+            if ev[1] == 0:
+                ev[1] = 1
+                ev[2] = 20.0
+                ev[5] = max(float(ev[5]), float(ev[4]) + 20.1)
+                ev[6] = max(float(ev[6]), float(ev[5]) + 0.05)
+                ev[7] = max(float(ev[7]), float(ev[6]) + 0.05)
+                r0['fast_jobs'] -= 1
+                r0['slow_jobs'] += 1
+                r0['wall_ms'] = max(float(r0['wall_ms']), float(ev[7]) + 0.5)
+                r0['worker_busy_ms_sum'] = sum(float(e[5]) - float(e[4]) for e in r0['events'])
+                r0['window_busy_ms_sum'] = sum(max(0.0, min(float(e[5]), 120.0) - min(float(e[4]), 120.0)) for e in r0['events'])
+                r0['full_drain_utilization'] = r0['worker_busy_ms_sum'] / (r0['q'] * r0['wall_ms'])
+                r0['window_utilization'] = r0['window_busy_ms_sum'] / (r0['q'] * 120.0)
+                break
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_spatial_profile_fast_slow_invert_r2c01', mut_v8b_spatial_invert)
+
+    # 46. Valid out-of-trace witness achieving exact same Ackley10 score via coordinate permutation (R2-C01)
+    def mut_v8b_out_of_trace_witness(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        ack_row = [row for row in d['bimodal_wallclock_ab'] if row['bench'] == 'ackley10'][0]
+        r0 = ack_row['modes']['async_prior']['runs'][0]
+        # Ackley10 is symmetric in all 10 coordinates: reversing final_x gives an EXACT bit-identical score
+        # that passes py_eval_ackley10() and min(all_scores), yet is NOT in events!
+        perm_x = list(reversed(r0['final_x']))
+        assert perm_x != r0['final_x']
+        r0['final_x'] = perm_x
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_out_of_trace_valid_witness_r2c01', mut_v8b_out_of_trace_witness)
+
+    # 47. Forged target_phase label in timed_busy_cancel metadata (R2-D01)
+    def mut_v8b_wrong_target_phase(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        d['timed_busy_cancel'][2]['target_phase'] = None
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_timed_busy_wrong_target_phase_r2d01', mut_v8b_wrong_target_phase)
+
+    # 48. Divergent opt physical/engine failure counts in exc_recovery masked by all_bit_exact=True (Codex R2 #2)
+    def mut_v8b_exc_count_drift_codex2(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        exc_row = [row for row in d['v8_0b_nonregression'] if row['subtest'] == 'exc_recovery'][0]
+        ro = exc_row['runs'][0]['opt']
+        ro['eval_attempts'] += 100
+        ro['eval_failed'] += 100
+        ro['real_eval_attempts'] += 100
+        ro['real_eval_failures'] += 100
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_nonreg_exc_count_drift_codex2', mut_v8b_exc_count_drift_codex2)
+
+    # 49. Impossible async coordinator refill schedule (q+1 proposals concurrently in-flight, Codex R2 #3)
+    def mut_v8b_impossible_inflight_codex3(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        r0 = d['bimodal_wallclock_ab'][0]['modes']['async_prior']['runs'][0]
+        # Shift event 4 enqueue timestamp earlier than event 0 commit so 5 proposals overlap [enq, cmt] with q=4!
+        r0['events'][4][3] = float(r0['events'][3][3]) + 0.001
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_async_impossible_in_flight_refill_codex3', mut_v8b_impossible_inflight_codex3)
+
+    # 50. Strictly inferior serialized final incumbent within old 1e-10 tolerance (Codex R2 #4)
+    def mut_v8b_inferior_incumbent_codex4(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        import importlib.util as _ilu2
+        _sp2 = _ilu2.spec_from_file_location('v8b_rep_c4', str(REPO / 'benchmarks/v8_0b/report.py'))
+        _m2 = _ilu2.module_from_spec(_sp2)
+        assert _sp2.loader is not None
+        _sp2.loader.exec_module(_m2)
+        r0 = d['bimodal_wallclock_ab'][0]['modes']['async_prior']['runs'][0]
+        # Pick a post-deadline event (or any event) and set its coords to a tiny 1e-12 perturbation of final_x
+        # that achieves a strictly better score by ~1e-12 while leaving final_score unchanged!
+        ev_t = r0['events'][-1]
+        fx = list(r0['final_x'])
+        fsc = float(r0['final_score'])
+        cand_best = None
+        for step in (1e-12, -1e-12, 5e-12, -5e-12):
+            for dim in range(6):
+                px = list(fx)
+                px[dim] = min(1.0, max(0.0, px[dim] + step))
+                psc = _m2.py_eval_hartmann6(px)
+                if psc < fsc and abs(psc - fsc) < 1e-10:
+                    cand_best = (px, psc)
+                    break
+            if cand_best is not None:
+                break
+        assert cand_best is not None
+        ev_t[10] = cand_best[0]
+        ev_t[8] = cand_best[1]
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_inferior_serialized_incumbent_codex4', mut_v8b_inferior_incumbent_codex4)
+
+    # 51. Contradictory timed_busy_cancel: factor_cancelled > 0 with delta_schur_cancellations == 0 (Codex R2 #6)
+    def mut_v8b_missing_schur_cancel_codex6(sb: Path):
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        row = d['timed_busy_cancel'][2]
+        for r in row['runs']:
+            r['delta_schur_cancellations'] = 0
+        row['total_schur_cancellations'] = 0
+        p.write_text(json.dumps(d))
+    expect_live_v8b_rejected('v8b_timed_busy_missing_schur_cancel_codex6', mut_v8b_missing_schur_cancel_codex6)
+
     # 40. Frozen-tree guard catches tampering of frozen historical docs/REPORT-V8-0a.md against 4c87f96
     with tempfile.TemporaryDirectory() as td_raw:
         sb = Path(td_raw) / 'repo'
@@ -2142,7 +2311,7 @@ def main() -> None:
             for i in range(q_val):
                 ass = 20.0 if i == 0 else 1.0
                 fin = 119.5 + ass + 0.1
-                evs.append([i, 1 if i == 0 else 0, ass, 119.0, 119.5, fin, fin + 0.05, 140.0, fsc, 0])
+                evs.append([i, 1 if i == 0 else 0, ass, 119.0, 119.5, fin, fin + 0.05, 140.0, fsc, 0, list(fx)])
             x['events'] = evs
             x['wall_ms'] = 140.5
             x['worker_busy_ms_sum'] = sum(e[5] - e[4] for e in evs)
@@ -2293,7 +2462,35 @@ def main() -> None:
             raise SystemExit(f'H02 frozen verifier leaked dependency on live working-tree tools/:\n{r_h02.stderr}')
         print('[ACCEPTED] h02_frozen_verifier_autonomous_from_live_tree: PASS')
 
-    print('All 197 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 39 V8.0b live + 2 frozen-tree guards) killed + 14 positive acceptance tests passed under python3 -O.')
+    # Positive integrity check 15 (V8.0b, R2-D01/G05): authentic timed_busy_cancel cell that starts busy_schur
+    # but misses its explicit target_phase ('factor_cancel' -> 0 factor cancels, cancelled in busy_proj instead)
+    # MUST BE ACCEPTED by authenticity verifier (--check) AND FLAGGED by qualification gate (--strict-qual)!
+    with tempfile.TemporaryDirectory() as td_raw:
+        sb = make_live_sandbox(Path(td_raw))
+        p = sb / 'benchmarks/v8_0b/results.json'
+        d = json.loads(p.read_text())
+        row = d['timed_busy_cancel'][2]  # M=64, B=128, target_phase='factor_cancel'
+        assert row['target_phase'] == 'factor_cancel'
+        for r in row['runs']:
+            r['delta_busy_factor_completed'] = r['delta_busy_factor_started']
+            r['delta_busy_factor_cancelled'] = 0
+            r['delta_busy_proj_started'] = r['delta_busy_factor_completed']
+            r['delta_busy_proj_completed'] = 0
+            r['delta_busy_proj_cancelled'] = r['delta_busy_proj_started']
+            r['delta_schur_cancellations'] = r['delta_busy_proj_cancelled']
+        row['total_busy_factor_cancelled'] = 0
+        row['total_busy_proj_cancelled'] = sum(r['delta_busy_proj_cancelled'] for r in row['runs'])
+        row['total_schur_cancellations'] = sum(r['delta_schur_cancellations'] for r in row['runs'])
+        p.write_text(json.dumps(d))
+        r_auth = run_v8_0b_check(sb, optimize=True, strict_qual=False)
+        r_qual = run_v8_0b_check(sb, optimize=True, strict_qual=True)
+        if r_auth.returncode != 0:
+            raise SystemExit(f'R2-D01/G05 authentic missed-target-phase run wrongly rejected by authenticity verifier:\n{r_auth.stderr}')
+        if r_qual.returncode == 0:
+            raise SystemExit('R2-D01 strict qualification gate failed to flag missed target_phase factor_cancel!')
+        print('[ACCEPTED] v8b_authentic_missed_target_phase_r2d01_g05_separation: PASS (auth=ACCEPT, strict_qual=FLAG)')
+
+    print('All 209 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b live + 2 frozen-tree guards) killed + 15 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':
