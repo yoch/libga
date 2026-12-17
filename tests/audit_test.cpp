@@ -9919,13 +9919,19 @@ static int audit_v8_0a_r2() {
             std::vector<double> ref_mu(B, 0.0), ref_var(B, 0.0), ref_v(B * v_stride, -777.25);
             gp.predict_block_with_v({qx.data(), B * d}, B, {ref_mu.data(), B}, {ref_var.data(), B},
                                     {ref_v.data(), B * v_stride}, v_stride, bs_ref);
-            // Reference from the SAME interruptible (<true>) instantiation to test bit-exact BlockScratch reuse
-            // independently of cross-template FMA contraction differences between <false> and <true> under GCC -O3.
-            std::size_t total_chk = 0;
+            // Reference from the SAME non-cancelling callback type used after cancellation so bit-exact
+            // BlockScratch reuse is verified independently of cross-template FMA scheduling under GCC -O3.
+            bool never_stop = false;
+            auto non_cancelling = [&]() noexcept { return never_stop; };
             std::vector<double> ref_c_mu(B, 0.0), ref_c_var(B, 0.0), ref_c_v(B * v_stride, -777.25);
             CHECK(gp.predict_block_with_v_with_cancel(
                 {qx.data(), B * d}, B, {ref_c_mu.data(), B}, {ref_c_var.data(), B},
-                {ref_c_v.data(), B * v_stride}, v_stride, bs,
+                {ref_c_v.data(), B * v_stride}, v_stride, bs, non_cancelling));
+            std::size_t total_chk = 0;
+            std::vector<double> mu(B, 0.0), var(B, 0.0), vbuf(B * v_stride, -777.25);
+            CHECK(gp.predict_block_with_v_with_cancel(
+                {qx.data(), B * d}, B, {mu.data(), B}, {var.data(), B},
+                {vbuf.data(), B * v_stride}, v_stride, bs,
                 [&]() noexcept { ++total_chk; return false; }));
             // M=140, mask=63 => 1 entry + 2 kernel (i=63,127) + 2 TRSM (i=63,127) + 1 final = 6 checkpoints
             CHECK(total_chk >= 6);
@@ -9936,7 +9942,6 @@ static int audit_v8_0a_r2() {
                 for (std::size_t i = M; i < v_stride; ++i) CHECK(ref_c_v[b * v_stride + i] == -777.25);
             }
 
-            std::vector<double> mu(B, 0.0), var(B, 0.0), vbuf(B * v_stride, -777.25);
             // Sweep cancellation at EVERY checkpoint for both predict_block and predict_block_with_v
             for (std::size_t stop_at = 1; stop_at <= total_chk; ++stop_at) {
                 std::size_t hits = 0;
@@ -9952,15 +9957,14 @@ static int audit_v8_0a_r2() {
                     [&]() noexcept { return (++hits) >= stop_at; }));
                 CHECK(hits == stop_at);
 
-                // Immediately reuse the SAME BlockScratch after cancellation and verify BIT-EXACT recovery vs <true>
-                // reference + numerical parity vs <false> fast path + intact padding sentinels!
+                // Immediately reuse the SAME BlockScratch after cancellation and verify BIT-EXACT recovery vs
+                // identical callback instantiation + numerical parity vs <false> fast path + intact padding sentinels!
                 std::fill(mu.begin(), mu.end(), -999.0);
                 std::fill(var.begin(), var.end(), -999.0);
                 std::fill(vbuf.begin(), vbuf.end(), -777.25);
                 CHECK(gp.predict_block_with_v_with_cancel(
                     {qx.data(), B * d}, B, {mu.data(), B}, {var.data(), B},
-                    {vbuf.data(), B * v_stride}, v_stride, bs,
-                    []() noexcept { return false; }));
+                    {vbuf.data(), B * v_stride}, v_stride, bs, non_cancelling));
                 for (std::size_t b = 0; b < B; ++b) {
                     CHECK(mu[b] == ref_c_mu[b] && std::abs(mu[b] - ref_mu[b]) <= 1e-13);
                     CHECK(var[b] == ref_c_var[b] && std::abs(var[b] - ref_var[b]) <= 1e-13);

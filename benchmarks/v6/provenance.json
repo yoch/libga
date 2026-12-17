@@ -67,12 +67,12 @@
     "tests/validate.py": "98d4abe073d26d970c2db4a80037ad582a9905ba57ba04c6f0a30b961d1bc50f",
     "tools/export_codingame.py": "877099a703f0c84ca051f9d2752ec90483246018bcb4b98e503bbd7082e44a61"
   },
-  "tests_digest": "7accdff53bbf1ec99889835c8e4da9d6c110f2cae87bce56588f45f43fe59fb7",
+  "tests_digest": "930759baacf605145e5ac3cf62a961c28a80648bc4e7196cf12d821dede00e99",
   "tests_sha256": {
     "tests/test.cpp": "2caadcca2efaf542dcc4c3ea096aeddd23bfcfc49298e9bc371275bf65716cfe",
-    "tests/audit_test.cpp": "b0d5f6954fca9e9a5abdfb5a15d6f8b1cc3d1fdd2f3208942591cc564a99e026",
+    "tests/audit_test.cpp": "d823c2c61ef2691721109edf5109dc483eae286b6ae15a47d07fd07f9fb38214",
     "tests/multitu_a.cpp": "fee692cc4a660abcb59059276b9528f68e7638234f68717c2fb38d7f14b35911",
     "tests/multitu_b.cpp": "adca5e7b7628a03a1f58299fda9b004f8e975971c3e842ba14993cf4eed2b3e0"
   },
-  "sources_digest": "dad7687a1987b67c8832f0d5f6dbdfd0f9ee5bac40d2ac22085f9e0734fbac8d"
+  "sources_digest": "090aa00cddc40042c7f4ee95e3fa2d50c4c6c9efbefccc7dd5a5ba2a0b37f715"
 }
