@@ -32,6 +32,8 @@ struct SurrogateConfig {
 
 namespace detail {
 
+struct GpTestAccessor;
+
 // Peter J. Acklam's rational approximation to the standard normal inverse CDF Phi^{-1}(p) for p in (0, 1).
 // Max relative error < 1.15e-9; pure arithmetic, zero allocations.
 inline double norm_inv_cdf(double p) noexcept {
@@ -141,9 +143,11 @@ public:
     };
 
 private:
+    friend struct detail::GpTestAccessor;
+
     std::size_t d_, cap_, m_ = 0, m_fit_ = 0;
     std::uint64_t step_ = 0, samples_since_fit_ = 0, samples_since_ard_fit_ = 0;
-    std::uint64_t full_fits_ = 0, incremental_fits_ = 0;
+    std::uint64_t full_fits_ = 0, incremental_fits_ = 0, noop_fits_ = 0, ard_refits_ = 0;
     SurrogateConfig cfg_;
     bool fitted_ = false, evicted_since_fit_ = false, ard_fitted_ = false, ard_from_data_ = false;
     FitStatus last_fit_status_ = FitStatus::numerical_failure;
@@ -203,13 +207,36 @@ private:
         }
     }
 
-    template<std::size_t B_STATIC>
-    void solve_trsm_fixed(double* var_out, double* v_out_rows, std::size_t v_stride, BlockScratch& bs) const noexcept {
+    bool factor_cholesky_row(std::size_t i, double nug) noexcept {
+        const double* si = u_fit_scaled_.data() + i * d_;
+        double* Li = L_.data() + i * cap_;
+        for (std::size_t j = 0; j < i; ++j) {
+            const double* Lj = L_.data() + j * cap_;
+            double sum = matern52_scaled(si, u_fit_scaled_.data() + j * d_);
+            for (std::size_t k = 0; k < j; ++k) sum -= Li[k] * Lj[k];
+            Li[j] = sum * inv_L_diag_[j];
+        }
+        double diag_s = 1.0 + nug;
+        for (std::size_t k = 0; k < i; ++k) diag_s -= Li[k] * Li[k];
+        if (diag_s <= 1e-13 || !std::isfinite(diag_s)) return false;
+        const double diag = std::sqrt(diag_s);
+        Li[i] = diag;
+        inv_L_diag_[i] = 1.0 / diag;
+        return true;
+    }
+
+    template<std::size_t B_STATIC, bool Interruptible, class CancelFn>
+    bool solve_trsm_fixed(double* var_out, double* v_out_rows, std::size_t v_stride,
+                          BlockScratch& bs, [[maybe_unused]] CancelFn&& is_cancelled) const noexcept {
         double v_norm2[B_STATIC] = {};
         const double* inv_d = inv_L_diag_.data();
         const double* k_mat = bs.k_q.data();
         double* v_mat = bs.v_q.data();
+        [[maybe_unused]] const std::size_t chk_mask = (m_fit_ >= 512) ? 15 : 63;
         for (std::size_t i = 0; i < m_fit_; ++i) {
+            if constexpr (Interruptible) {
+                if ((i & chk_mask) == chk_mask && is_cancelled()) return false;
+            }
             const double* Li = L_.data() + i * cap_;
             const double* ki = k_mat + i * B_STATIC;
             double s[B_STATIC];
@@ -227,6 +254,9 @@ private:
                 v_norm2[b] += val * val;
             }
         }
+        if constexpr (Interruptible) {
+            if (is_cancelled()) return false;
+        }
         for (std::size_t b = 0; b < B_STATIC; ++b) {
             var_out[b] = std::max(0.0, 1.0 - v_norm2[b]);
         }
@@ -236,11 +266,14 @@ private:
                 for (std::size_t i = 0; i < m_fit_; ++i) dst[i] = v_mat[i * B_STATIC + b];
             }
         }
+        return true;
     }
 
-    void predict_block_impl(View<const double> xs, std::size_t count, double* mu_out, double* var_out,
-                            double* v_out_rows, std::size_t v_stride, bool write_v, BlockScratch& bs) const {
-        if (count == 0) return;
+    template<bool Interruptible, class CancelFn>
+    bool predict_block_impl_cancel(View<const double> xs, std::size_t count, double* mu_out, double* var_out,
+                                   double* v_out_rows, std::size_t v_stride, bool write_v, BlockScratch& bs,
+                                   [[maybe_unused]] CancelFn&& is_cancelled) const {
+        if (count == 0) return true;
         if (count > block_width)
             throw std::invalid_argument("RankGpModel::predict_block count exceeds block_width");
         if (!xs.data || !mu_out || !var_out)
@@ -257,17 +290,24 @@ private:
         }
         if (!ready()) {
             for (std::size_t b = 0; b < count; ++b) { mu_out[b] = 0.0; var_out[b] = 1.0; }
-            return;
+            return true;
         }
         if (write_v && (!v_out_rows || v_stride < m_fit_))
             throw std::invalid_argument("RankGpModel::predict_block_with_v invalid v_out buffer or stride");
+        if constexpr (Interruptible) {
+            if (is_cancelled()) return false;
+        }
         for (std::size_t b = 0; b < count; ++b) {
             double* uq = bs.u_q.data() + b * d_;
             for (std::size_t j = 0; j < d_; ++j) uq[j] *= inv_ell_[j];
             mu_out[b] = 0.0;
         }
         const double* alpha = alpha_.data();
+        [[maybe_unused]] const std::size_t kern_chk_mask = (m_fit_ >= 512 || d_ >= 32) ? 15 : 63;
         for (std::size_t i = 0; i < m_fit_; ++i) {
+            if constexpr (Interruptible) {
+                if ((i & kern_chk_mask) == kern_chk_mask && is_cancelled()) return false;
+            }
             const double* si = u_fit_scaled_.data() + i * d_;
             const double ai = alpha[i];
             double* ki_row = bs.k_q.data() + i * count;
@@ -278,17 +318,23 @@ private:
             }
         }
         if (count == 16) {
-            solve_trsm_fixed<16>(var_out, v_out_rows, v_stride, bs);
+            return solve_trsm_fixed<16, Interruptible>(var_out, v_out_rows, v_stride, bs, is_cancelled);
         } else if (count == 8) {
-            solve_trsm_fixed<8>(var_out, v_out_rows, v_stride, bs);
+            return solve_trsm_fixed<8, Interruptible>(var_out, v_out_rows, v_stride, bs, is_cancelled);
         } else if (count == 4) {
-            solve_trsm_fixed<4>(var_out, v_out_rows, v_stride, bs);
+            return solve_trsm_fixed<4, Interruptible>(var_out, v_out_rows, v_stride, bs, is_cancelled);
+        } else if (count == 2) {
+            return solve_trsm_fixed<2, Interruptible>(var_out, v_out_rows, v_stride, bs, is_cancelled);
         } else {
             double v_norm2[block_width] = {};
             const double* inv_d = inv_L_diag_.data();
             const double* k_mat = bs.k_q.data();
             double* v_mat = bs.v_q.data();
+            [[maybe_unused]] const std::size_t chk_mask = (m_fit_ >= 512) ? 15 : 63;
             for (std::size_t i = 0; i < m_fit_; ++i) {
+                if constexpr (Interruptible) {
+                    if ((i & chk_mask) == chk_mask && is_cancelled()) return false;
+                }
                 const double* Li = L_.data() + i * cap_;
                 const double* ki = k_mat + i * count;
                 double s[block_width];
@@ -306,6 +352,9 @@ private:
                     v_norm2[b] += val * val;
                 }
             }
+            if constexpr (Interruptible) {
+                if (is_cancelled()) return false;
+            }
             for (std::size_t b = 0; b < count; ++b) var_out[b] = std::max(0.0, 1.0 - v_norm2[b]);
             if (v_out_rows) {
                 for (std::size_t b = 0; b < count; ++b) {
@@ -313,164 +362,12 @@ private:
                     for (std::size_t i = 0; i < m_fit_; ++i) dst[i] = v_mat[i * count + b];
                 }
             }
+            return true;
         }
     }
 
-public:
-    RankGpModel(std::size_t dim, SurrogateConfig cfg = {}) :
-        d_(dim), cap_(std::max<std::size_t>(8, cfg.max_archive)), cfg_(cfg), default_q_(1, 1) {
-        if (!d_ || cap_ > 2048 || cfg.ard_refit_interval < 1 || !std::isfinite(cfg.lcb_kappa) || cfg.lcb_kappa < 0.0 ||
-            !std::isfinite(cfg.nugget) || cfg.nugget <= 0.0)
-            throw std::invalid_argument("RankGpModel invalid dimension, archive capacity (<=2048) or hyperparameters");
-        lo_.assign(d_, 0.0);
-        hi_.assign(d_, 1.0);
-        span_.assign(d_, 1.0);
-        u_arch_.assign(detail::checked_mul(cap_, d_), 0.0);
-        u_fit_scaled_.assign(detail::checked_mul(cap_, d_), 0.0);
-        y_oriented_.assign(cap_, 0.0);
-        age_.assign(cap_, 0);
-        y_warped_.assign(cap_, 0.0);
-        y_fit_oriented_.assign(cap_, 0.0);
-        y_fit_warped_.assign(cap_, 0.0);
-        const double init_ell = std::sqrt(double(d_)) * 0.35;
-        ell_.assign(d_, init_ell);
-        ell_fit_.assign(d_, init_ell);
-        inv_ell_.assign(d_, 1.0 / init_ell);
-        L_.assign(detail::checked_mul(cap_, cap_), 0.0);
-        inv_L_diag_.assign(cap_, 1.0);
-        alpha_.assign(cap_, 0.0);
-        alpha_tmp_.assign(cap_, 0.0);
-        order_.assign(cap_, 0);
-        default_q_ = QueryScratch(d_, cap_);
-    }
-
-    QueryScratch make_query_scratch() const { return QueryScratch(d_, cap_); }
-    BlockScratch make_block_scratch() const { return BlockScratch(d_, cap_); }
-
-    template<class Problem>
-    void reset(Problem const& problem) {
-        if (problem.size() != d_)
-            throw std::invalid_argument("RankGpModel::reset problem dimension mismatch");
-        detail::validate_box_bounds(problem, d_);
-        m_ = 0;
-        m_fit_ = 0;
-        step_ = 0;
-        samples_since_fit_ = 0;
-        samples_since_ard_fit_ = 0;
-        full_fits_ = 0;
-        incremental_fits_ = 0;
-        fitted_ = false;
-        evicted_since_fit_ = false;
-        ard_fitted_ = false;
-        ard_from_data_ = false;
-        last_fit_status_ = FitStatus::numerical_failure;
-        y_min_warped_ = 0.0;
-        active_nugget_ = 0.0;
-        std_y_lo_ = 0.0; std_span_ = 1.0; std_half_lo_ = 0.0; std_half_span_ = 1.0;
-        std_mean_u_ = 0.0; std_sd_u_ = 1.0; std_bilog_scale_ = 1.0; std_finite_span_ = true; std_is_const_ = true;
-        std::fill(alpha_.begin(), alpha_.end(), 0.0);
-        std::fill(alpha_tmp_.begin(), alpha_tmp_.end(), 0.0);
-        const double init_ell = std::sqrt(double(d_)) * 0.35;
-        for (std::size_t j = 0; j < d_; ++j) {
-            lo_[j] = problem.lower(j);
-            hi_[j] = problem.upper(j);
-            span_[j] = hi_[j] - lo_[j];
-            ell_[j] = init_ell;
-            ell_fit_[j] = init_ell;
-            inv_ell_[j] = 1.0 / init_ell;
-        }
-    }
-
-    std::size_t dim() const noexcept { return d_; }
-    std::size_t size() const noexcept { return m_; }
-    std::size_t fitted_size() const noexcept { return fitted_ ? m_fit_ : 0; }
-    std::uint64_t samples_since_fit() const noexcept { return samples_since_fit_; }
-    std::uint64_t full_fits() const noexcept { return full_fits_; }
-    std::uint64_t incremental_fits() const noexcept { return incremental_fits_; }
-    std::size_t capacity() const noexcept { return cap_; }
-    // True whenever a valid immutable fitted snapshot exists (may be slightly stale if add_sample() was called
-    // after fit(); V6.1 migration note: callers requiring a fit over every recorded sample should check fresh()).
-    bool ready() const noexcept { return fitted_ && m_fit_ >= 4; }
-    // True strictly when fitted on all currently recorded samples (zero pending samples since last fit()).
-    bool fresh() const noexcept { return fitted_ && m_fit_ >= 4 && samples_since_fit_ == 0; }
-    // Exact committed nugget of the active fitted snapshot when ready(), or 0.0 when !ready().
-    double active_nugget() const noexcept { return ready() ? active_nugget_ : 0.0; }
-    double y_min_warped() const noexcept { return ready() ? y_min_warped_ : 0.0; }
-    // True when ready() and the active snapshot has degenerate/constant targets (exact target equality on rank_normal,
-    // or identical / numerically degenerate transformed span or variance on standardized/bilog_standardized; R2-C02).
-    bool is_constant_snapshot() const noexcept { return ready() && std_is_const_; }
-    TargetTransform transform() const noexcept { return cfg_.transform; }
-    FitStatus last_fit_status() const noexcept { return last_fit_status_; }
-
-    // Checks whether normalized coordinates of x exactly match any point currently in the archive (zero allocations).
-    bool contains_point(View<const double> x) const {
-        if (x.size != d_) throw std::invalid_argument("RankGpModel::contains_point dimension mismatch");
-        for (std::size_t j = 0; j < d_; ++j) {
-            if (!std::isfinite(x[j])) throw std::domain_error("nonfinite RankGpModel coordinate");
-        }
-        for (std::size_t i = 0; i < m_; ++i) {
-            const double* ui = u_arch_.data() + i * d_;
-            bool same = true;
-            for (std::size_t j = 0; j < d_; ++j) {
-                const double lo = lo_[j], hi = hi_[j];
-                const double u = (x[j] <= lo) ? 0.0 : ((x[j] >= hi) ? 1.0 : real::clamp_box((x[j] - lo) / span_[j], 0.0, 1.0));
-                if (u != ui[j]) { same = false; break; }
-            }
-            if (same) return true;
-        }
-        return false;
-    }
-
-    // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations on valid inputs.
-    // Finite coordinates outside [lo, hi] are clamped to box boundaries; non-finite coordinates or targets throw domain_error.
-    void add_sample(View<const double> x, double oriented_y) {
-        if (x.size != d_) throw std::invalid_argument("RankGpModel::add_sample dimension mismatch");
-        if (!std::isfinite(oriented_y)) throw std::domain_error("nonfinite RankGpModel target");
-        for (std::size_t j = 0; j < d_; ++j) {
-            if (!std::isfinite(x[j])) throw std::domain_error("nonfinite RankGpModel coordinate");
-        }
-        std::size_t slot = m_;
-        if (m_ < cap_) {
-            ++m_;
-        } else {
-            // Protect top 25% elites so local basin precision continually sharpens; evict oldest non-elite.
-            std::iota(order_.begin(), order_.begin() + cap_, 0);
-            std::sort(order_.begin(), order_.begin() + cap_, [&](std::size_t a, std::size_t b) {
-                return y_oriented_[a] == y_oriented_[b] ? age_[a] > age_[b] : y_oriented_[a] < y_oriented_[b];
-            });
-            const std::size_t protect = std::max<std::size_t>(2, cap_ / 4);
-            std::size_t victim = order_[protect];
-            std::uint64_t oldest_age = age_[victim];
-            for (std::size_t r = protect + 1; r < cap_; ++r) {
-                const std::size_t idx = order_[r];
-                if (age_[idx] < oldest_age) {
-                    oldest_age = age_[idx];
-                    victim = idx;
-                }
-            }
-            slot = victim;
-            evicted_since_fit_ = true;
-        }
-        to_unit_checked(x, u_arch_.data() + slot * d_, "RankGpModel::add_sample dimension mismatch");
-        y_oriented_[slot] = oriented_y;
-        age_[slot] = ++step_;
-        // Preserve any previously fitted immutable snapshot (u_fit_scaled_, L_, alpha_, m_fit_) for amortized refit;
-        // callers requiring an exact fresh model check fresh() or call fit().
-        ++samples_since_fit_;
-        ++samples_since_ard_fit_;
-    }
-
-    // Fits rank-warped targets, ARD lengthscales, and Cholesky factorization in place. Zero allocations.
-    // Cooperative cancellation contract (fit_with_cancel / fit_status / fit):
-    // - Pre-invalidation phases (entry, target sort/transform, ARD lengthscales into ell_) never mutate the
-    //   active snapshot (inv_ell_, u_fit_scaled_, L_, inv_L_diag_, alpha_, y_min_warped_, active_nugget_):
-    //   cancelling before invalidation leaves any prior fitted snapshot 100% bit-exact intact.
-    // - Once in-place snapshot buffers begin updating, fitted_ is cleared (m_fit_ = 0, active_nugget_ = 0.0)
-    //   and checkpoints cover scaling, Cholesky rows, forward solve, backward solve, and pre-commit.
-    //   Cancelling or failing after invalidation leaves ready() == false, fitted_size() == 0, active_nugget() == 0.0.
-    // - Non-timed budgets (or budget == nullptr) perform zero clock reads (bit-exact work behavior).
-    template<class CancelFn>
-    FitStatus fit_with_cancel(CancelFn&& is_cancelled, bool force_ard = false) noexcept {
+    template<bool ForceFull, int InjectFail, class CancelFn>
+    FitStatus fit_impl(CancelFn&& is_cancelled, bool force_ard) noexcept {
         auto fail_fit = [&](FitStatus st) noexcept -> FitStatus {
             fitted_ = false;
             evicted_since_fit_ = false;
@@ -491,11 +388,14 @@ public:
         };
         if (m_ < 4) return fail_fit(FitStatus::numerical_failure);
         if (is_cancelled()) { last_fit_status_ = FitStatus::cancelled; return FitStatus::cancelled; }
-        const bool want_data_ard_fast = cfg_.ard_lengthscales && m_ >= 6;
-        if (fitted_ && m_fit_ == m_ && samples_since_fit_ == 0 && !evicted_since_fit_ &&
-            ard_fitted_ && (!want_data_ard_fast || (ard_from_data_ && !force_ard && samples_since_ard_fit_ < cfg_.ard_refit_interval))) {
-            last_fit_status_ = FitStatus::success;
-            return FitStatus::success;
+        if constexpr (!ForceFull && InjectFail == 0) {
+            const bool want_data_ard_fast = cfg_.ard_lengthscales && m_ >= 6;
+            if (fitted_ && m_fit_ == m_ && samples_since_fit_ == 0 && !evicted_since_fit_ &&
+                ard_fitted_ && (!want_data_ard_fast || (ard_from_data_ && !force_ard && samples_since_ard_fit_ < cfg_.ard_refit_interval))) {
+                ++noop_fits_;
+                last_fit_status_ = FitStatus::success;
+                return FitStatus::success;
+            }
         }
 
         std::iota(order_.begin(), order_.begin() + m_, 0);
@@ -606,7 +506,7 @@ public:
         const bool need_ard_recompute =
             !fitted_ || !ard_fitted_ || evicted_since_fit_ ||
             (want_data_ard && (!ard_from_data_ || force_ard || samples_since_ard_fit_ >= cfg_.ard_refit_interval));
-        bool ell_unchanged = false;
+        [[maybe_unused]] bool ell_unchanged = false;
         bool computed_data_ard = ard_from_data_;
 
         if (need_ard_recompute) {
@@ -635,118 +535,132 @@ public:
                 computed_data_ard = false;
             }
             if (is_cancelled()) { last_fit_status_ = FitStatus::cancelled; return FitStatus::cancelled; }
-            ell_unchanged = fitted_ && ard_fitted_ && std::equal(ell_.begin(), ell_.end(), ell_fit_.begin());
+            if constexpr (!ForceFull) {
+                ell_unchanged = fitted_ && ard_fitted_ && std::equal(ell_.begin(), ell_.end(), ell_fit_.begin());
+            }
         } else {
-            ell_unchanged = true;
+            if constexpr (!ForceFull) {
+                ell_unchanged = true;
+            }
         }
 
         // Fast incremental O(M^2) Cholesky row-append path when archive only grew and lengthscales are unchanged.
         // Writes strictly to rows >= m_fit_ and alpha_tmp_, so cancelling anywhere here preserves the prior snapshot!
-        if (fitted_ && m_fit_ >= 4 && m_ >= m_fit_ && !evicted_since_fit_ && ell_unchanged && active_nugget_ > 0.0) {
-            if (m_ == m_fit_ && samples_since_fit_ == 0) {
-                if (need_ard_recompute) {
-                    samples_since_ard_fit_ = 0;
-                    ard_from_data_ = computed_data_ard;
+        // Nugget policy (B03): appends continue at the active snapshot's active_nugget_ (by Cauchy interlacing,
+        // lowering an already-escalated nugget requires full re-factorization); any fallback to full Cholesky
+        // restarts jitter from max(1e-9, cfg_.nugget).
+        if constexpr (!ForceFull) {
+            if (fitted_ && m_fit_ >= 4 && m_ >= m_fit_ && !evicted_since_fit_ && ell_unchanged && active_nugget_ > 0.0) {
+                if constexpr (InjectFail == 0) {
+                    if (m_ == m_fit_ && samples_since_fit_ == 0) {
+                        if (need_ard_recompute) {
+                            samples_since_ard_fit_ = 0;
+                            ard_from_data_ = computed_data_ard;
+                            if (want_data_ard) ++ard_refits_;
+                        }
+                        ++noop_fits_;
+                        last_fit_status_ = FitStatus::success;
+                        return FitStatus::success;
+                    }
                 }
-                last_fit_status_ = FitStatus::success;
-                return FitStatus::success;
-            }
-            const std::size_t m0 = m_fit_;
-            const double nug_inc = active_nugget_;
-            const std::size_t scale_chk_mask = (d_ >= 32) ? 7 : 31;
-            for (std::size_t i = m0; i < m_; ++i) {
-                if (((i - m0) & scale_chk_mask) == scale_chk_mask && is_cancelled()) {
-                    last_fit_status_ = FitStatus::cancelled;
-                    return FitStatus::cancelled;
-                }
-                const double* ui = u_arch_.data() + i * d_;
-                double* si = u_fit_scaled_.data() + i * d_;
-                for (std::size_t j = 0; j < d_; ++j) si[j] = ui[j] * inv_ell_[j];
-            }
-
-            bool inc_ok = true;
-            const std::size_t inc_row_mask = (m_ >= 256) ? 1 : 7;
-            for (std::size_t i = m0; i < m_; ++i) {
-                if (((i - m0) & inc_row_mask) == inc_row_mask && is_cancelled()) {
-                    last_fit_status_ = FitStatus::cancelled;
-                    return FitStatus::cancelled;
-                }
-                const double* si = u_fit_scaled_.data() + i * d_;
-                double* Li = L_.data() + i * cap_;
-                for (std::size_t j = 0; j < i; ++j) {
-                    const double* Lj = L_.data() + j * cap_;
-                    double sum = matern52_scaled(si, u_fit_scaled_.data() + j * d_);
-                    for (std::size_t k = 0; k < j; ++k) sum -= Li[k] * Lj[k];
-                    Li[j] = sum * inv_L_diag_[j];
-                }
-                double diag_s = 1.0 + nug_inc;
-                for (std::size_t k = 0; k < i; ++k) diag_s -= Li[k] * Li[k];
-                if (diag_s <= 1e-13 || !std::isfinite(diag_s)) { inc_ok = false; break; }
-                const double diag = std::sqrt(diag_s);
-                Li[i] = diag;
-                inv_L_diag_[i] = 1.0 / diag;
-            }
-
-            if (inc_ok) {
-                const std::size_t tri_chk_mask = (m_ >= 256) ? 15 : 31;
-                double* vq = default_q_.v_q.data();
-                for (std::size_t i = 0; i < m_; ++i) {
-                    if ((i & tri_chk_mask) == tri_chk_mask && is_cancelled()) {
+                const std::size_t m0 = m_fit_;
+                const double nug_inc = active_nugget_;
+                const std::size_t scale_chk_mask = (d_ >= 32) ? 7 : 31;
+                for (std::size_t i = m0; i < m_; ++i) {
+                    if (((i - m0) & scale_chk_mask) == scale_chk_mask && is_cancelled()) {
                         last_fit_status_ = FitStatus::cancelled;
                         return FitStatus::cancelled;
                     }
-                    const double* Li = L_.data() + i * cap_;
-                    double s = y_warped_[i];
-                    for (std::size_t k = 0; k < i; ++k) s -= Li[k] * vq[k];
-                    const double vi = s * inv_L_diag_[i];
-                    if (!std::isfinite(vi)) { inc_ok = false; break; }
-                    vq[i] = vi;
+                    const double* ui = u_arch_.data() + i * d_;
+                    double* si = u_fit_scaled_.data() + i * d_;
+                    for (std::size_t j = 0; j < d_; ++j) si[j] = ui[j] * inv_ell_[j];
                 }
-                for (std::size_t ii = m_; inc_ok && ii-- > 0;) {
-                    if ((ii & tri_chk_mask) == 0 && is_cancelled()) {
+
+                bool inc_ok = true;
+                const std::size_t inc_row_mask = (m_ >= 256) ? 1 : 7;
+                for (std::size_t i = m0; i < m_; ++i) {
+                    if (((i - m0) & inc_row_mask) == inc_row_mask && is_cancelled()) {
                         last_fit_status_ = FitStatus::cancelled;
                         return FitStatus::cancelled;
                     }
-                    double s = vq[ii];
-                    for (std::size_t k = ii + 1; k < m_; ++k) s -= L_[k * cap_ + ii] * alpha_tmp_[k];
-                    const double ai = s * inv_L_diag_[ii];
-                    if (!std::isfinite(ai)) { inc_ok = false; break; }
-                    alpha_tmp_[ii] = ai;
+                    if (!factor_cholesky_row(i, nug_inc)) { inc_ok = false; break; }
+                    if constexpr (InjectFail == 1 || InjectFail == 3 || InjectFail == 4) {
+                        if (i == m0) { inc_ok = false; break; }
+                    }
                 }
-                if (inc_ok && is_cancelled()) {
-                    last_fit_status_ = FitStatus::cancelled;
-                    return FitStatus::cancelled;
-                }
+
                 if (inc_ok) {
-                    std::copy(alpha_tmp_.begin(), alpha_tmp_.begin() + m_, alpha_.begin());
-                    for (std::size_t r = 0; r < m_; ++r) {
-                        y_fit_oriented_[r] = y_oriented_[order_[r]];
-                        y_fit_warped_[r] = y_warped_[order_[r]];
+                    const std::size_t tri_chk_mask = (m_ >= 256) ? 15 : 31;
+                    double* vq = default_q_.v_q.data();
+                    for (std::size_t i = 0; i < m_; ++i) {
+                        if ((i & tri_chk_mask) == tri_chk_mask && is_cancelled()) {
+                            last_fit_status_ = FitStatus::cancelled;
+                            return FitStatus::cancelled;
+                        }
+                        const double* Li = L_.data() + i * cap_;
+                        double s = y_warped_[i];
+                        for (std::size_t k = 0; k < i; ++k) s -= Li[k] * vq[k];
+                        const double vi = s * inv_L_diag_[i];
+                        if constexpr (InjectFail == 2) {
+                            if (i == m0) { inc_ok = false; break; }
+                        }
+                        if (!std::isfinite(vi)) { inc_ok = false; break; }
+                        vq[i] = vi;
                     }
-                    std_y_lo_ = new_std_y_lo;
-                    std_span_ = new_std_span;
-                    std_half_lo_ = new_std_half_lo;
-                    std_half_span_ = new_std_half_span;
-                    std_finite_span_ = new_std_finite_span;
-                    std_mean_u_ = new_std_mean_u;
-                    std_sd_u_ = new_std_sd_u;
-                    std_bilog_scale_ = new_bilog_scale;
-                    std_is_const_ = new_std_is_const;
-                    y_min_warped_ = new_y_min;
-                    m_fit_ = m_;
-                    samples_since_fit_ = 0;
-                    if (need_ard_recompute) {
-                        samples_since_ard_fit_ = 0;
-                        ard_from_data_ = computed_data_ard;
+                    for (std::size_t ii = m_; inc_ok && ii-- > 0;) {
+                        if ((ii & tri_chk_mask) == 0 && is_cancelled()) {
+                            last_fit_status_ = FitStatus::cancelled;
+                            return FitStatus::cancelled;
+                        }
+                        double s = vq[ii];
+                        for (std::size_t k = ii + 1; k < m_; ++k) s -= L_[k * cap_ + ii] * alpha_tmp_[k];
+                        const double ai = s * inv_L_diag_[ii];
+                        if (!std::isfinite(ai)) { inc_ok = false; break; }
+                        alpha_tmp_[ii] = ai;
                     }
-                    ++incremental_fits_;
-                    last_fit_status_ = FitStatus::success;
-                    return FitStatus::success;
+                    if (inc_ok && is_cancelled()) {
+                        last_fit_status_ = FitStatus::cancelled;
+                        return FitStatus::cancelled;
+                    }
+                    if (inc_ok) {
+                        std::copy(alpha_tmp_.begin(), alpha_tmp_.begin() + m_, alpha_.begin());
+                        for (std::size_t r = 0; r < m_; ++r) {
+                            y_fit_oriented_[r] = y_oriented_[order_[r]];
+                            y_fit_warped_[r] = y_warped_[order_[r]];
+                        }
+                        std_y_lo_ = new_std_y_lo;
+                        std_span_ = new_std_span;
+                        std_half_lo_ = new_std_half_lo;
+                        std_half_span_ = new_std_half_span;
+                        std_finite_span_ = new_std_finite_span;
+                        std_mean_u_ = new_std_mean_u;
+                        std_sd_u_ = new_std_sd_u;
+                        std_bilog_scale_ = new_bilog_scale;
+                        std_is_const_ = new_std_is_const;
+                        y_min_warped_ = new_y_min;
+                        m_fit_ = m_;
+                        samples_since_fit_ = 0;
+                        if (need_ard_recompute) {
+                            samples_since_ard_fit_ = 0;
+                            ard_from_data_ = computed_data_ard;
+                            if (want_data_ard) ++ard_refits_;
+                        }
+                        ++incremental_fits_;
+                        last_fit_status_ = FitStatus::success;
+                        return FitStatus::success;
+                    }
+                }
+                // Check cancellation right before invalidating the prior snapshot for full fallback (B03).
+                if (is_cancelled()) {
+                    last_fit_status_ = FitStatus::cancelled;
+                    return FitStatus::cancelled;
                 }
             }
-            // Incremental append hit numerical instability (needs jitter escalation): ensure ell_ matches ell_fit_
-            if (!need_ard_recompute) std::copy(ell_fit_.begin(), ell_fit_.end(), ell_.begin());
         }
+
+        // Ensure ell_ matches committed ell_fit_ whenever ARD was not recomputed on this call (protects against
+        // partially mutated ell_ left over from an earlier cancelled ARD attempt, B05).
+        if (!need_ard_recompute) std::copy(ell_fit_.begin(), ell_fit_.end(), ell_.begin());
 
         // Explicitly invalidate old snapshot before mutating in-place fitted buffers for full O(M^3) Cholesky.
         fitted_ = false;
@@ -770,22 +684,12 @@ public:
             spd_ok = true;
             for (std::size_t i = 0; i < m_; ++i) {
                 if ((i & row_chk_mask) == row_chk_mask && is_cancelled()) return fail_fit(FitStatus::cancelled);
-                const double* si = u_fit_scaled_.data() + i * d_;
-                double* Li = L_.data() + i * cap_;
-                for (std::size_t j = 0; j <= i; ++j) {
-                    const double* Lj = L_.data() + j * cap_;
-                    double sum = (i == j) ? (1.0 + nug) : matern52_scaled(si, u_fit_scaled_.data() + j * d_);
-                    for (std::size_t k = 0; k < j; ++k) sum -= Li[k] * Lj[k];
-                    if (i == j) {
-                        if (sum <= 1e-13 || !std::isfinite(sum)) { spd_ok = false; break; }
-                        const double diag = std::sqrt(sum);
-                        Li[i] = diag;
-                        inv_L_diag_[i] = 1.0 / diag;
-                    } else {
-                        Li[j] = sum * inv_L_diag_[j];
-                    }
+                if constexpr (InjectFail == 3) {
+                    if (attempt == 0 && i == 0) { spd_ok = false; break; }
+                } else if constexpr (InjectFail == 4) {
+                    if (i == 0) { spd_ok = false; break; }
                 }
-                if (!spd_ok) break;
+                if (!factor_cholesky_row(i, nug)) { spd_ok = false; break; }
             }
             if (!spd_ok) nug *= 10.0;
         }
@@ -834,11 +738,188 @@ public:
         active_nugget_ = nug;
         m_fit_ = m_;
         samples_since_fit_ = 0;
-        if (need_ard_recompute) samples_since_ard_fit_ = 0;
+        if (need_ard_recompute) {
+            samples_since_ard_fit_ = 0;
+            if (want_data_ard) ++ard_refits_;
+        }
         fitted_ = true;
         ++full_fits_;
         last_fit_status_ = FitStatus::success;
         return FitStatus::success;
+    }
+
+public:
+    RankGpModel(std::size_t dim, SurrogateConfig cfg = {}) :
+        d_(dim), cap_(std::max<std::size_t>(8, cfg.max_archive)), cfg_(cfg), default_q_(1, 1) {
+        if (!d_ || cap_ > 2048 || cfg.ard_refit_interval < 1 || !std::isfinite(cfg.lcb_kappa) || cfg.lcb_kappa < 0.0 ||
+            !std::isfinite(cfg.nugget) || cfg.nugget <= 0.0)
+            throw std::invalid_argument("RankGpModel invalid dimension, archive capacity (<=2048) or hyperparameters");
+        lo_.assign(d_, 0.0);
+        hi_.assign(d_, 1.0);
+        span_.assign(d_, 1.0);
+        u_arch_.assign(detail::checked_mul(cap_, d_), 0.0);
+        u_fit_scaled_.assign(detail::checked_mul(cap_, d_), 0.0);
+        y_oriented_.assign(cap_, 0.0);
+        age_.assign(cap_, 0);
+        y_warped_.assign(cap_, 0.0);
+        y_fit_oriented_.assign(cap_, 0.0);
+        y_fit_warped_.assign(cap_, 0.0);
+        const double init_ell = std::sqrt(double(d_)) * 0.35;
+        ell_.assign(d_, init_ell);
+        ell_fit_.assign(d_, init_ell);
+        inv_ell_.assign(d_, 1.0 / init_ell);
+        L_.assign(detail::checked_mul(cap_, cap_), 0.0);
+        inv_L_diag_.assign(cap_, 1.0);
+        alpha_.assign(cap_, 0.0);
+        alpha_tmp_.assign(cap_, 0.0);
+        order_.assign(cap_, 0);
+        default_q_ = QueryScratch(d_, cap_);
+    }
+
+    QueryScratch make_query_scratch() const { return QueryScratch(d_, cap_); }
+    BlockScratch make_block_scratch() const { return BlockScratch(d_, cap_); }
+
+    template<class Problem>
+    void reset(Problem const& problem) {
+        if (problem.size() != d_)
+            throw std::invalid_argument("RankGpModel::reset problem dimension mismatch");
+        detail::validate_box_bounds(problem, d_);
+        m_ = 0;
+        m_fit_ = 0;
+        step_ = 0;
+        samples_since_fit_ = 0;
+        samples_since_ard_fit_ = 0;
+        full_fits_ = 0;
+        incremental_fits_ = 0;
+        noop_fits_ = 0;
+        ard_refits_ = 0;
+        fitted_ = false;
+        evicted_since_fit_ = false;
+        ard_fitted_ = false;
+        ard_from_data_ = false;
+        last_fit_status_ = FitStatus::numerical_failure;
+        y_min_warped_ = 0.0;
+        active_nugget_ = 0.0;
+        std_y_lo_ = 0.0; std_span_ = 1.0; std_half_lo_ = 0.0; std_half_span_ = 1.0;
+        std_mean_u_ = 0.0; std_sd_u_ = 1.0; std_bilog_scale_ = 1.0; std_finite_span_ = true; std_is_const_ = true;
+        std::fill(alpha_.begin(), alpha_.end(), 0.0);
+        std::fill(alpha_tmp_.begin(), alpha_tmp_.end(), 0.0);
+        const double init_ell = std::sqrt(double(d_)) * 0.35;
+        for (std::size_t j = 0; j < d_; ++j) {
+            lo_[j] = problem.lower(j);
+            hi_[j] = problem.upper(j);
+            span_[j] = hi_[j] - lo_[j];
+            ell_[j] = init_ell;
+            ell_fit_[j] = init_ell;
+            inv_ell_[j] = 1.0 / init_ell;
+        }
+    }
+
+    std::size_t dim() const noexcept { return d_; }
+    std::size_t size() const noexcept { return m_; }
+    std::size_t fitted_size() const noexcept { return fitted_ ? m_fit_ : 0; }
+    std::uint64_t samples_since_fit() const noexcept { return samples_since_fit_; }
+    std::uint64_t samples_since_ard_fit() const noexcept { return samples_since_ard_fit_; }
+    std::uint64_t full_fits() const noexcept { return full_fits_; }
+    std::uint64_t incremental_fits() const noexcept { return incremental_fits_; }
+    std::uint64_t noop_fits() const noexcept { return noop_fits_; }
+    std::uint64_t ard_refits() const noexcept { return ard_refits_; }
+    static std::size_t adaptive_tile_cap(std::size_t m_fit, bool is_timed) noexcept {
+        if (!is_timed) return block_width;
+        if (m_fit >= 1024) return 2;
+        if (m_fit >= 512) return 4;
+        if (m_fit >= 256) return 8;
+        return block_width;
+    }
+    std::size_t capacity() const noexcept { return cap_; }
+    // True whenever a valid immutable fitted snapshot exists (may be slightly stale if add_sample() was called
+    // after fit(); V6.1 migration note: callers requiring a fit over every recorded sample should check fresh()).
+    bool ready() const noexcept { return fitted_ && m_fit_ >= 4; }
+    // True strictly when fitted on all currently recorded samples (zero pending samples since last fit()).
+    bool fresh() const noexcept { return fitted_ && m_fit_ >= 4 && samples_since_fit_ == 0; }
+    // Exact committed nugget of the active fitted snapshot when ready(), or 0.0 when !ready().
+    double active_nugget() const noexcept { return ready() ? active_nugget_ : 0.0; }
+    double y_min_warped() const noexcept { return ready() ? y_min_warped_ : 0.0; }
+    // True when ready() and the active snapshot has degenerate/constant targets (exact target equality on rank_normal,
+    // or identical / numerically degenerate transformed span or variance on standardized/bilog_standardized; R2-C02).
+    bool is_constant_snapshot() const noexcept { return ready() && std_is_const_; }
+    TargetTransform transform() const noexcept { return cfg_.transform; }
+    FitStatus last_fit_status() const noexcept { return last_fit_status_; }
+
+    // Checks whether normalized coordinates of x exactly match any point currently in the archive (zero allocations).
+    bool contains_point(View<const double> x) const {
+        if (x.size != d_) throw std::invalid_argument("RankGpModel::contains_point dimension mismatch");
+        for (std::size_t j = 0; j < d_; ++j) {
+            if (!std::isfinite(x[j])) throw std::domain_error("nonfinite RankGpModel coordinate");
+        }
+        for (std::size_t i = 0; i < m_; ++i) {
+            const double* ui = u_arch_.data() + i * d_;
+            bool same = true;
+            for (std::size_t j = 0; j < d_; ++j) {
+                const double lo = lo_[j], hi = hi_[j];
+                const double u = (x[j] <= lo) ? 0.0 : ((x[j] >= hi) ? 1.0 : real::clamp_box((x[j] - lo) / span_[j], 0.0, 1.0));
+                if (u != ui[j]) { same = false; break; }
+            }
+            if (same) return true;
+        }
+        return false;
+    }
+
+    // Records (x, oriented_y) where smaller oriented_y is strictly better. Zero allocations on valid inputs.
+    // Finite coordinates outside [lo, hi] are clamped to box boundaries; non-finite coordinates or targets throw domain_error.
+    void add_sample(View<const double> x, double oriented_y) {
+        if (x.size != d_) throw std::invalid_argument("RankGpModel::add_sample dimension mismatch");
+        if (!std::isfinite(oriented_y)) throw std::domain_error("nonfinite RankGpModel target");
+        for (std::size_t j = 0; j < d_; ++j) {
+            if (!std::isfinite(x[j])) throw std::domain_error("nonfinite RankGpModel coordinate");
+        }
+        std::size_t slot = m_;
+        if (m_ < cap_) {
+            ++m_;
+        } else {
+            // Protect top 25% elites so local basin precision continually sharpens; evict oldest non-elite.
+            std::iota(order_.begin(), order_.begin() + cap_, 0);
+            std::sort(order_.begin(), order_.begin() + cap_, [&](std::size_t a, std::size_t b) {
+                return y_oriented_[a] == y_oriented_[b] ? age_[a] > age_[b] : y_oriented_[a] < y_oriented_[b];
+            });
+            const std::size_t protect = std::max<std::size_t>(2, cap_ / 4);
+            std::size_t victim = order_[protect];
+            std::uint64_t oldest_age = age_[victim];
+            for (std::size_t r = protect + 1; r < cap_; ++r) {
+                const std::size_t idx = order_[r];
+                if (age_[idx] < oldest_age) {
+                    oldest_age = age_[idx];
+                    victim = idx;
+                }
+            }
+            slot = victim;
+            evicted_since_fit_ = true;
+        }
+        to_unit_checked(x, u_arch_.data() + slot * d_, "RankGpModel::add_sample dimension mismatch");
+        y_oriented_[slot] = oriented_y;
+        age_[slot] = ++step_;
+        // Preserve any previously fitted immutable snapshot (u_fit_scaled_, L_, alpha_, m_fit_) for amortized refit;
+        // callers requiring an exact fresh model check fresh() or call fit().
+        ++samples_since_fit_;
+        ++samples_since_ard_fit_;
+    }
+
+    // Fits rank-warped targets, ARD lengthscales, and Cholesky factorization in place. Zero allocations.
+    // Cooperative cancellation contract (fit_with_cancel / fit_status / fit):
+    // - Pre-invalidation phases (entry, target sort/transform, ARD lengthscales into ell_, and the entire
+    //   incremental O(M^2) append path writing strictly rows >= m_fit_ and alpha_tmp_) never mutate the
+    //   active snapshot (inv_ell_, u_fit_scaled_[0..m_fit_-1], L_[0..m_fit_-1], inv_L_diag_[0..m_fit_-1],
+    //   alpha_, y_min_warped_, active_nugget_): cancelling before invalidation leaves any prior fitted snapshot
+    //   100% bit-exact intact.
+    // - Once in-place snapshot buffers begin updating for a full O(M^3) Cholesky, fitted_ is cleared
+    //   (m_fit_ = 0, active_nugget_ = 0.0) and checkpoints cover scaling, Cholesky rows, forward solve,
+    //   backward solve, and pre-commit. Cancelling or failing after invalidation leaves ready() == false,
+    //   fitted_size() == 0, active_nugget() == 0.0.
+    // - Non-timed budgets (or budget == nullptr) perform zero clock reads (bit-exact work behavior).
+    // - Every FitStatus::success return increments strictly one of full_fits(), incremental_fits(), or noop_fits().
+    template<class CancelFn>
+    FitStatus fit_with_cancel(CancelFn&& is_cancelled, bool force_ard = false) noexcept {
+        return fit_impl<false, 0>(std::forward<CancelFn>(is_cancelled), force_ard);
     }
 
     FitStatus fit_status(Budget* budget = nullptr, bool force_ard = false) noexcept {
@@ -928,25 +1009,96 @@ public:
         predict_with_v(x, mean_out, var_out, v_out, default_q_);
     }
 
-    // Thread-safe zero-allocation SIMD-packed block prediction for up to block_width (16) query points simultaneously.
-    // Performs exact identical per-candidate arithmetic order (k = 0..i-1) while streaming L_ once per block (4-6x faster).
+    // Thread-safe zero-allocation block prediction for up to block_width (16) query points simultaneously.
+    // Performs identical source arithmetic order (k = 0..i-1) while streaming L_ once per block (friendly to SIMD).
+    // Memory & edge-case contract (C01):
+    // - Buffers xs, mu_out, var_out, v_out_rows, and BlockScratch internal storage MUST be pairwise disjoint (no aliasing).
+    // - When count == 0: returns immediately without reading or writing any buffer.
+    // - When !ready(): writes mu_out[0..count-1] = 0.0, var_out[0..count-1] = 1.0, and leaves v_out_rows untouched.
+    // - When ready() and writing v: writes strictly v_out_rows[b * v_stride + 0 .. fitted_size()-1] and leaves any
+    //   stride padding [fitted_size() .. v_stride - 1] untouched.
+    // - Interruptible *_with_cancel / *_status overloads perform ZERO clock reads when budget == nullptr or !budget->is_timed();
+    //   on timed cancellation they return false immediately without mutating RankGpModel (output buffers may be partial
+    //   and must be ignored by the caller).
     void predict_block(View<const double> xs, std::size_t count,
                        View<double> mu_out, View<double> var_out, BlockScratch& bs) const {
+        if (count == 0) return;
         if (mu_out.size < count || var_out.size < count)
             throw std::invalid_argument("RankGpModel::predict_block output buffer too small");
-        predict_block_impl(xs, count, mu_out.data, var_out.data, nullptr, 0, false, bs);
+        (void)predict_block_impl_cancel<false>(xs, count, mu_out.data, var_out.data, nullptr, 0, false, bs,
+                                               []() noexcept { return false; });
+    }
+
+    template<class CancelFn>
+    bool predict_block_with_cancel(View<const double> xs, std::size_t count,
+                                   View<double> mu_out, View<double> var_out,
+                                   BlockScratch& bs, CancelFn&& is_cancelled) const {
+        if (count == 0) return true;
+        if (mu_out.size < count || var_out.size < count)
+            throw std::invalid_argument("RankGpModel::predict_block output buffer too small");
+        return predict_block_impl_cancel<true>(xs, count, mu_out.data, var_out.data, nullptr, 0, false, bs,
+                                               std::forward<CancelFn>(is_cancelled));
+    }
+
+    bool predict_block_status(View<const double> xs, std::size_t count,
+                              View<double> mu_out, View<double> var_out,
+                              BlockScratch& bs, Budget* budget) const {
+        if (count == 0) return true;
+        if (mu_out.size < count || var_out.size < count)
+            throw std::invalid_argument("RankGpModel::predict_block output buffer too small");
+        if (!budget || !budget->is_timed()) {
+            return predict_block_impl_cancel<false>(xs, count, mu_out.data, var_out.data, nullptr, 0, false, bs,
+                                                    []() noexcept { return false; });
+        }
+        return predict_block_impl_cancel<true>(xs, count, mu_out.data, var_out.data, nullptr, 0, false, bs,
+                                               [&]() noexcept { return budget->deadline_expired(); });
     }
 
     void predict_block_with_v(View<const double> xs, std::size_t count,
                               View<double> mu_out, View<double> var_out,
                               View<double> v_out_rows, std::size_t v_stride, BlockScratch& bs) const {
+        if (count == 0) return;
         if (mu_out.size < count || var_out.size < count ||
             v_out_rows.size < detail::checked_mul(count, v_stride))
             throw std::invalid_argument("RankGpModel::predict_block_with_v output buffer too small");
-        predict_block_impl(xs, count, mu_out.data, var_out.data, v_out_rows.data, v_stride, true, bs);
+        (void)predict_block_impl_cancel<false>(xs, count, mu_out.data, var_out.data, v_out_rows.data, v_stride, true, bs,
+                                               []() noexcept { return false; });
     }
 
-    // Exact conditioned posterior covariance cov_D(a, b) = k(a, b) - v_D(a)^T v_D(b) given cached v_D vectors.
+    template<class CancelFn>
+    bool predict_block_with_v_with_cancel(View<const double> xs, std::size_t count,
+                                          View<double> mu_out, View<double> var_out,
+                                          View<double> v_out_rows, std::size_t v_stride,
+                                          BlockScratch& bs, CancelFn&& is_cancelled) const {
+        if (count == 0) return true;
+        if (mu_out.size < count || var_out.size < count ||
+            v_out_rows.size < detail::checked_mul(count, v_stride))
+            throw std::invalid_argument("RankGpModel::predict_block_with_v output buffer too small");
+        return predict_block_impl_cancel<true>(xs, count, mu_out.data, var_out.data, v_out_rows.data, v_stride, true, bs,
+                                               std::forward<CancelFn>(is_cancelled));
+    }
+
+    bool predict_block_with_v_status(View<const double> xs, std::size_t count,
+                                     View<double> mu_out, View<double> var_out,
+                                     View<double> v_out_rows, std::size_t v_stride,
+                                     BlockScratch& bs, Budget* budget) const {
+        if (count == 0) return true;
+        if (mu_out.size < count || var_out.size < count ||
+            v_out_rows.size < detail::checked_mul(count, v_stride))
+            throw std::invalid_argument("RankGpModel::predict_block_with_v output buffer too small");
+        if (!budget || !budget->is_timed()) {
+            return predict_block_impl_cancel<false>(xs, count, mu_out.data, var_out.data, v_out_rows.data, v_stride, true, bs,
+                                                    []() noexcept { return false; });
+        }
+        return predict_block_impl_cancel<true>(xs, count, mu_out.data, var_out.data, v_out_rows.data, v_stride, true, bs,
+                                               [&]() noexcept { return budget->deadline_expired(); });
+    }
+
+    // Conditioned posterior covariance cov_D(a, b) = k(a, b) - v_D(a)^T v_D(b) given cached whitened vectors.
+    // Snapshot ownership contract (C02): v_a and v_b MUST have been computed by predict_with_v() /
+    // predict_block_with_v() on THIS RankGpModel's currently active committed snapshot for the exact coordinates
+    // a and b (with no intervening fit() modifying the posterior or reset()). Stale vectors from a prior snapshot
+    // are NOT tracked by tokens and will yield invalid covariances if reused across refits.
     double posterior_cov_from_v(View<const double> a, View<const double> v_a,
                                 View<const double> b, View<const double> v_b) const {
         const double k_ab = kernel_corr(a, b);
@@ -1115,8 +1267,14 @@ public:
             const double lo = lo_[j], hi = hi_[j], sp = span_[j];
             const double ua = (a[j] <= lo) ? 0.0 : ((a[j] >= hi) ? 1.0 : real::clamp_box((a[j] - lo) / sp, 0.0, 1.0));
             const double ub = (b[j] <= lo) ? 0.0 : ((b[j] >= hi) ? 1.0 : real::clamp_box((b[j] - lo) / sp, 0.0, 1.0));
-            const double diff = (ua - ub) * inv_ell_[j];
-            r2 += diff * diff;
+            // Canonical ordered pre-scaled difference guarantees bit-exact symmetry k(a,b)==k(b,a)
+            // and exact k(a,a)==1.0 even under aggressive -O3 FMA contraction (C03).
+            if (ua != ub) {
+                const double hi_u = (ua > ub) ? ua : ub;
+                const double lo_u = (ua > ub) ? ub : ua;
+                const double diff = hi_u * inv_ell_[j] - lo_u * inv_ell_[j];
+                r2 += diff * diff;
+            }
         }
         const double r = std::sqrt(r2);
         const double s5r = 2.2360679774997896964 * r;
@@ -1128,6 +1286,30 @@ public:
         return kernel_corr(a, b);
     }
 };
+
+namespace detail {
+
+// Internal qualification & causal-ablation accessor (zero public API surface, zero production overhead).
+struct GpTestAccessor {
+    static FitStatus fit_force_full(RankGpModel& gp, bool force_ard = false) noexcept {
+        return gp.fit_impl<true, 0>([]() noexcept { return false; }, force_ard);
+    }
+    template<int Mode, class CancelFn>
+    static FitStatus fit_inject_fail(RankGpModel& gp, CancelFn&& cancel, bool force_ard = false) noexcept {
+        return gp.fit_impl<false, Mode>(std::forward<CancelFn>(cancel), force_ard);
+    }
+    static View<const double> ell_fit(RankGpModel const& gp) noexcept { return {gp.ell_fit_.data(), gp.d_}; }
+    static View<const double> ell_scratch(RankGpModel const& gp) noexcept { return {gp.ell_.data(), gp.d_}; }
+    static View<const double> inv_ell(RankGpModel const& gp) noexcept { return {gp.inv_ell_.data(), gp.d_}; }
+    static View<const double> L_row(RankGpModel const& gp, std::size_t i) noexcept { return {gp.L_.data() + i * gp.cap_, gp.m_fit_}; }
+    static View<const double> alpha(RankGpModel const& gp) noexcept { return {gp.alpha_.data(), gp.m_fit_}; }
+    static View<const double> y_warped(RankGpModel const& gp) noexcept { return {gp.y_warped_.data(), gp.m_fit_}; }
+    static View<const double> u_arch(RankGpModel const& gp, std::size_t i) noexcept { return {gp.u_arch_.data() + i * gp.d_, gp.d_}; }
+    static View<const double> u_fit_scaled(RankGpModel const& gp, std::size_t i) noexcept { return {gp.u_fit_scaled_.data() + i * gp.d_, gp.d_}; }
+    static std::size_t L_stride(RankGpModel const& gp) noexcept { return gp.cap_; }
+};
+
+} // namespace detail
 
 struct BayesOptConfig {
     std::size_t init_samples = 0;       // 0 => auto clamp(2 * dim + 2, 8, 40)
@@ -1276,7 +1458,7 @@ public:
             bool have_win = false;
 
             const std::size_t n_cand = bypass_surr ? 1 : cfg_.candidates_per_step;
-            const std::size_t tile_cap = (gp_.fitted_size() >= 512) ? 8 : RankGpModel::block_width;
+            const std::size_t tile_cap = RankGpModel::adaptive_tile_cap(gp_.fitted_size(), budget.is_timed());
             const double y_min_w = gp_.y_min_warped();
             auto gen_cand = [&](std::size_t c, double* dst) {
                 const bool local_tr = (c < (cfg_.candidates_per_step * 3) / 4);
@@ -1317,8 +1499,13 @@ public:
                     }
                     const std::size_t b_cnt = std::min(tile_cap, n_cand - c0);
                     for (std::size_t b = 0; b < b_cnt; ++b) gen_cand(c0 + b, cand_tile_.data() + b * n_);
-                    gp_.predict_block({cand_tile_.data(), b_cnt * n_}, b_cnt,
-                                      {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
+                    if (!gp_.predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                  {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                  block_q_, &budget)) {
+                        fallback_next_step_ = true;
+                        ++abandoned_steps;
+                        return;
+                    }
                     surrogate_queries += b_cnt;
                     for (std::size_t b = 0; b < b_cnt; ++b) {
                         const double sd = std::sqrt(var_tile_[b]);
@@ -1372,6 +1559,8 @@ public:
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept { return gp_.full_fits(); }
     std::uint64_t gp_incremental_fits() const noexcept { return gp_.incremental_fits(); }
+    std::uint64_t gp_noop_fits() const noexcept { return gp_.noop_fits(); }
+    std::uint64_t gp_ard_refits() const noexcept { return gp_.ard_refits(); }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
@@ -1618,7 +1807,7 @@ public:
                 double best_lcb = std::numeric_limits<double>::infinity();
                 bool have_win = false;
 
-                const std::size_t tile_cap = (gp_.fitted_size() >= 512) ? 8 : RankGpModel::block_width;
+                const std::size_t tile_cap = RankGpModel::adaptive_tile_cap(gp_.fitted_size(), budget.is_timed());
                 bool aborted_screen = false;
                 auto gen_trial = [&](double* dst, double& f_out, double& cr_out) {
                     const std::size_t r_mem = rng_.index(mem_f_.size());
@@ -1676,8 +1865,12 @@ public:
                         for (std::size_t b = 0; b < b_cnt; ++b) {
                             gen_trial(cand_tile_.data() + b * n_, f_tile_[b], cr_tile_[b]);
                         }
-                        gp_.predict_block({cand_tile_.data(), b_cnt * n_}, b_cnt,
-                                          {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
+                        if (!gp_.predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                      {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                      block_q_, &budget)) {
+                            aborted_screen = true;
+                            break;
+                        }
                         surrogate_queries += b_cnt;
                         for (std::size_t b = 0; b < b_cnt; ++b) {
                             const double sc_lcb = RankGpModel::lcb_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), cfg_.lcb_kappa);
@@ -1800,6 +1993,8 @@ public:
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept { return gp_.full_fits(); }
     std::uint64_t gp_incremental_fits() const noexcept { return gp_.incremental_fits(); }
+    std::uint64_t gp_noop_fits() const noexcept { return gp_.noop_fits(); }
+    std::uint64_t gp_ard_refits() const noexcept { return gp_.ard_refits(); }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     std::size_t population_size() const noexcept { return lpsr_started_ ? cur_pop_ : init_done_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
@@ -1929,7 +2124,7 @@ public:
                     }
                 }
                 if (gen_used_surr_) {
-                    const std::size_t tile_cap = (gp_.fitted_size() >= 512) ? 8 : RankGpModel::block_width;
+                    const std::size_t tile_cap = RankGpModel::adaptive_tile_cap(gp_.fitted_size(), budget.is_timed());
                     bool aborted = false;
                     for (std::size_t p0 = 0; p0 < pool_sz_; p0 += tile_cap) {
                         if (evaluations > 0 && p0 > 0 && budget.deadline_expired()) {
@@ -1942,8 +2137,12 @@ public:
                             core_.sample_point(rng_, pool_u_.data() + p * core_.n_, pool_samples_.data() + p * core_.n_);
                             pool_order_[p] = p;
                         }
-                        gp_.predict_block({pool_samples_.data() + p0 * core_.n_, b_cnt * core_.n_}, b_cnt,
-                                          {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
+                        if (!gp_.predict_block_status({pool_samples_.data() + p0 * core_.n_, b_cnt * core_.n_}, b_cnt,
+                                                      {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                      block_q_, (evaluations > 0) ? &budget : nullptr)) {
+                            aborted = true;
+                            break;
+                        }
                         surrogate_queries += b_cnt;
                         for (std::size_t b = 0; b < b_cnt; ++b) {
                             pool_lcb_[p0 + b] = RankGpModel::lcb_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), cfg_.lcb_kappa);
@@ -2019,6 +2218,8 @@ public:
     std::uint64_t gp_fit_failures() const noexcept { return gp_fit_failures_; }
     std::uint64_t gp_full_fits() const noexcept { return gp_.full_fits(); }
     std::uint64_t gp_incremental_fits() const noexcept { return gp_.incremental_fits(); }
+    std::uint64_t gp_noop_fits() const noexcept { return gp_.noop_fits(); }
+    std::uint64_t gp_ard_refits() const noexcept { return gp_.ard_refits(); }
     std::uint64_t samples_since_fit() const noexcept { return gp_.samples_since_fit(); }
     std::uint64_t generations() const noexcept { return gen_; }
     std::size_t lambda() const noexcept { return core_.lambda_; }

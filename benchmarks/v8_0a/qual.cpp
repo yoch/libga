@@ -1,4 +1,4 @@
-// Dedicated V8.0a paired A/B qualification harness (pinned V7.0.0 e8c2788 vs V8.0a HEAD).
+// Dedicated V8.0a causal & paired A/B qualification harness (pinned V7.0.0 e8c2788 vs V8.0a HEAD).
 // Compiled identically against V7.0.0 headers (base) and V8.0a headers (-DV80A_OPT) with -O3 -Werror.
 #include "ga/batch.hpp"
 #include "ga/constrained.hpp"
@@ -20,10 +20,34 @@
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using Clock = ga::Budget::Clock;
 
 double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+void spin_wait_us(std::uint64_t delay_us) noexcept {
+    if (delay_us == 0) return;
+    const auto target = Clock::now() + std::chrono::microseconds(delay_us);
+    while (Clock::now() < target) {}
+}
+
+void print_vec(std::vector<double> const& v) {
+    std::cout << "[";
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        if (i) std::cout << ",";
+        std::cout << v[i];
+    }
+    std::cout << "]";
+}
+
+void print_mat(std::vector<std::vector<double>> const& m) {
+    std::cout << "[";
+    for (std::size_t i = 0; i < m.size(); ++i) {
+        if (i) std::cout << ",";
+        print_vec(m[i]);
+    }
+    std::cout << "]";
 }
 
 struct UnitBox {
@@ -32,6 +56,10 @@ struct UnitBox {
     double lower(std::size_t) const noexcept { return 0.0; }
     double upper(std::size_t) const noexcept { return 1.0; }
 };
+
+// =========================================================================
+// Benchmark Problems (re-verified independently in benchmarks/v8_0a/report.py)
+// =========================================================================
 
 struct Hartmann6 {
     std::size_t size() const noexcept { return 6; }
@@ -114,6 +142,23 @@ struct Rosenbrock10 {
     }
 };
 
+struct AnisoEllipsoid {
+    std::size_t dim;
+    std::size_t size() const noexcept { return dim; }
+    double lower(std::size_t) const noexcept { return -2.0; }
+    double upper(std::size_t) const noexcept { return 2.0; }
+    double evaluate(ga::View<const double> x) const noexcept {
+        double s = 0.0;
+        const double denom = double(dim > 1 ? dim - 1 : 1);
+        for (std::size_t i = 0; i < dim; ++i) {
+            const double w = std::pow(10.0, 4.0 * double(i) / denom);
+            const double d = x[i] - 0.37;
+            s += w * d * d;
+        }
+        return s;
+    }
+};
+
 struct SpringDesign {
     std::size_t size() const noexcept { return 3; }
     std::size_t num_constraints() const noexcept { return 4; }
@@ -174,41 +219,290 @@ struct Zdt1_6D {
 };
 
 struct MixedPlateau2D {
-    mutable std::uint64_t calls = 0;
-    mutable std::uint64_t first_feas_eval = 0;
     std::size_t size() const noexcept { return 2; }
     std::size_t num_constraints() const noexcept { return 2; }
     double lower(std::size_t) const noexcept { return 0.0; }
     double upper(std::size_t) const noexcept { return 1.0; }
     double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
-        ++calls;
         const bool in_pocket = (x[0] >= 0.04 && x[0] <= 0.22 && x[1] >= 0.04 && x[1] <= 0.22);
         g[0] = in_pocket ? -1.0 : 1.0;
         g[1] = x[0] - 0.28;
-        if (g[0] <= 0.0 && g[1] <= 0.0 && first_feas_eval == 0) first_feas_eval = calls;
         return (x[0] - 0.13) * (x[0] - 0.13) + (x[1] - 0.13) * (x[1] - 0.13);
     }
 };
 
 struct MixedPlateau4D {
-    mutable std::uint64_t calls = 0;
-    mutable std::uint64_t first_feas_eval = 0;
     std::size_t size() const noexcept { return 4; }
     std::size_t num_constraints() const noexcept { return 3; }
     double lower(std::size_t) const noexcept { return 0.0; }
     double upper(std::size_t) const noexcept { return 1.0; }
     double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
-        ++calls;
         const bool in_pocket =
             (x[0] >= 0.02 && x[0] <= 0.34 && x[1] >= 0.02 && x[1] <= 0.34 &&
              x[2] >= 0.10 && x[2] <= 0.65 && x[3] >= 0.10 && x[3] <= 0.65);
         g[0] = in_pocket ? -1.0 : 1.0;
         g[1] = x[0] - 0.36;
         g[2] = x[1] - 0.36;
-        if (g[0] <= 0.0 && g[1] <= 0.0 && g[2] <= 0.0 && first_feas_eval == 0) first_feas_eval = calls;
         double s = 0.0;
         for (std::size_t i = 0; i < 4; ++i) s += (x[i] - 0.2) * (x[i] - 0.2);
         return s;
+    }
+};
+
+// E02 Adversarial / Unfavorable Plateau Cases
+struct DisjointTwoPockets {
+    std::size_t size() const noexcept { return 2; }
+    std::size_t num_constraints() const noexcept { return 2; }
+    double lower(std::size_t) const noexcept { return 0.0; }
+    double upper(std::size_t) const noexcept { return 1.0; }
+    double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+        const bool p1 = (x[0] >= 0.04 && x[0] <= 0.20 && x[1] >= 0.04 && x[1] <= 0.20);
+        const bool p2 = (x[0] >= 0.80 && x[0] <= 0.96 && x[1] >= 0.80 && x[1] <= 0.96);
+        g[0] = (p1 || p2) ? -1.0 : 1.0;
+        // Non-monotone two-lobed informative constraint feasible near x[0] ~ 0 and x[0] ~ 1
+        g[1] = -std::cos(6.28318530717958647692 * x[0]) + 0.15;
+        return (x[0] - 0.88) * (x[0] - 0.88) + (x[1] - 0.88) * (x[1] - 0.88);
+    }
+};
+
+struct MisleadingConsPlateau {
+    std::size_t size() const noexcept { return 2; }
+    std::size_t num_constraints() const noexcept { return 2; }
+    double lower(std::size_t) const noexcept { return 0.0; }
+    double upper(std::size_t) const noexcept { return 1.0; }
+    double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+        // True pocket lives ONLY in narrow left strip [0.02, 0.14] x [0.35, 0.65],
+        // whereas non-monotone g[1] has a HUGE decoy feasible region x[0] >= 0.55 AND a tiny feasible sliver x[0] <= 0.15!
+        const bool in_pocket = (x[0] >= 0.02 && x[0] <= 0.14 && x[1] >= 0.35 && x[1] <= 0.65);
+        g[0] = in_pocket ? -1.0 : 1.0;
+        g[1] = (x[0] - 0.15) * (0.55 - x[0]); // <= 0 when x[0] <= 0.15 OR x[0] >= 0.55
+        return (x[0] - 0.08) * (x[0] - 0.08) + (x[1] - 0.50) * (x[1] - 0.50);
+    }
+};
+
+struct CorrelatedConsPlateau {
+    std::size_t size() const noexcept { return 3; }
+    std::size_t num_constraints() const noexcept { return 3; }
+    double lower(std::size_t) const noexcept { return 0.0; }
+    double upper(std::size_t) const noexcept { return 1.0; }
+    double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+        const bool in_pocket = (x[0] >= 0.05 && x[0] <= 0.30 && x[1] >= 0.05 && x[1] <= 0.30 && x[2] >= 0.20 && x[2] <= 0.60);
+        g[0] = in_pocket ? -1.0 : 1.0;
+        // Two strongly correlated constraints
+        g[1] = x[0] + 0.9 * x[1] - 0.60;
+        g[2] = 0.9 * x[0] + x[1] - 0.60;
+        return (x[0] - 0.15) * (x[0] - 0.15) + (x[1] - 0.15) * (x[1] - 0.15) + (x[2] - 0.4) * (x[2] - 0.4);
+    }
+};
+
+struct ImpossibleConsPlateau {
+    std::size_t size() const noexcept { return 2; }
+    std::size_t num_constraints() const noexcept { return 2; }
+    double lower(std::size_t) const noexcept { return 0.0; }
+    double upper(std::size_t) const noexcept { return 1.0; }
+    double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+        g[0] = 1.0; // truly impossible
+        g[1] = x[0] - 0.5;
+        return x[0] * x[0] + x[1] * x[1];
+    }
+};
+
+// Independent counting & deadline-tracking wrappers (F01, F06)
+template<class Base>
+struct CountingSingle {
+    Base base;
+    std::uint64_t delay_us = 0;
+    bool track_deadline = false;
+    Clock::time_point deadline{};
+    mutable std::uint64_t real_eval_calls = 0;
+    mutable std::uint64_t finite_evals = 0;
+    mutable std::uint64_t failed_evals = 0;
+    mutable std::uint64_t started_before = 0;
+    mutable std::uint64_t started_after = 0;
+    mutable std::uint64_t completed_before = 0;
+    mutable std::uint64_t completed_after = 0;
+    mutable double eval_ms = 0.0;
+    mutable bool has_admissible = false;
+    mutable double admissible_score = std::numeric_limits<double>::infinity();
+    mutable std::vector<double> admissible_x;
+
+    explicit CountingSingle(Base b, std::uint64_t d_us = 0) : base(b), delay_us(d_us), admissible_x(b.size(), 0.0) {}
+    void arm_deadline(Clock::time_point dl) noexcept {
+        track_deadline = true;
+        deadline = dl;
+        started_before = started_after = completed_before = completed_after = 0;
+        has_admissible = false;
+        admissible_score = std::numeric_limits<double>::infinity();
+    }
+    std::size_t size() const noexcept { return base.size(); }
+    double lower(std::size_t i) const noexcept { return base.lower(i); }
+    double upper(std::size_t i) const noexcept { return base.upper(i); }
+    double evaluate(ga::View<const double> x) const noexcept {
+        const auto ts = Clock::now();
+        if (track_deadline) {
+            if (ts <= deadline) ++started_before;
+            else ++started_after;
+        }
+        ++real_eval_calls;
+        spin_wait_us(delay_us);
+        const double sc = base.evaluate(x);
+        const auto te = Clock::now();
+        eval_ms += std::chrono::duration<double, std::milli>(te - ts).count();
+        if (std::isfinite(sc)) ++finite_evals;
+        else ++failed_evals;
+        if (track_deadline) {
+            if (te <= deadline) {
+                ++completed_before;
+                if (std::isfinite(sc) && (!has_admissible || sc < admissible_score)) {
+                    has_admissible = true;
+                    admissible_score = sc;
+                    for (std::size_t i = 0; i < x.size; ++i) admissible_x[i] = x[i];
+                }
+            } else {
+                ++completed_after;
+            }
+        }
+        return sc;
+    }
+};
+
+template<class Base>
+struct CountingConstrained {
+    Base base;
+    std::uint64_t delay_us = 0;
+    bool track_deadline = false;
+    Clock::time_point deadline{};
+    mutable std::uint64_t real_eval_calls = 0;
+    mutable std::uint64_t finite_evals = 0;
+    mutable std::uint64_t failed_evals = 0;
+    mutable std::uint64_t first_feas_eval = 0;
+    mutable std::uint64_t started_before = 0;
+    mutable std::uint64_t started_after = 0;
+    mutable std::uint64_t completed_before = 0;
+    mutable std::uint64_t completed_after = 0;
+    mutable double eval_ms = 0.0;
+    mutable bool has_admissible = false;
+    mutable ga::constrained::FeasibleMetrics adm_m{};
+    mutable std::vector<double> adm_x, adm_g;
+
+    explicit CountingConstrained(Base b, std::uint64_t d_us = 0)
+        : base(b), delay_us(d_us), adm_x(b.size(), 0.0), adm_g(b.num_constraints(), 0.0) {}
+    void arm_deadline(Clock::time_point dl) noexcept {
+        track_deadline = true;
+        deadline = dl;
+        started_before = started_after = completed_before = completed_after = 0;
+        has_admissible = false;
+    }
+    std::size_t size() const noexcept { return base.size(); }
+    std::size_t num_constraints() const noexcept { return base.num_constraints(); }
+    double lower(std::size_t i) const noexcept { return base.lower(i); }
+    double upper(std::size_t i) const noexcept { return base.upper(i); }
+    double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+        const auto ts = Clock::now();
+        if (track_deadline) {
+            if (ts <= deadline) ++started_before;
+            else ++started_after;
+        }
+        ++real_eval_calls;
+        spin_wait_us(delay_us);
+        const double sc = base.evaluate_constrained(x, g);
+        const auto te = Clock::now();
+        eval_ms += std::chrono::duration<double, std::milli>(te - ts).count();
+        bool ok = std::isfinite(sc);
+        for (std::size_t k = 0; k < g.size; ++k) if (!std::isfinite(g[k])) ok = false;
+        if (ok) ++finite_evals;
+        else ++failed_evals;
+        if (ok) {
+            const auto m = ga::constrained::compute_metrics(sc, ga::View<const double>{g.data, g.size});
+            if (m.feasible && first_feas_eval == 0) first_feas_eval = real_eval_calls;
+            if (track_deadline) {
+                if (te <= deadline) {
+                    ++completed_before;
+                    if (!has_admissible || ga::constrained::deb_better<ga::Objective::minimize>(m, adm_m)) {
+                        has_admissible = true;
+                        adm_m = m;
+                        for (std::size_t i = 0; i < x.size; ++i) adm_x[i] = x[i];
+                        for (std::size_t k = 0; k < g.size; ++k) adm_g[k] = g[k];
+                    }
+                } else {
+                    ++completed_after;
+                }
+            }
+        }
+        return sc;
+    }
+};
+
+template<class Base>
+struct CountingMultiObj {
+    Base base;
+    std::uint64_t delay_us = 0;
+    bool track_deadline = false;
+    Clock::time_point deadline{};
+    std::size_t max_rec = 4096;
+    mutable std::uint64_t real_eval_calls = 0;
+    mutable std::uint64_t finite_evals = 0;
+    mutable std::uint64_t failed_evals = 0;
+    mutable std::uint64_t started_before = 0;
+    mutable std::uint64_t started_after = 0;
+    mutable std::uint64_t completed_before = 0;
+    mutable std::uint64_t completed_after = 0;
+    mutable double eval_ms = 0.0;
+    mutable bool truncated = false;
+    mutable std::vector<double> rec_x, rec_f;
+    mutable std::vector<std::uint8_t> rec_adm;
+    mutable std::size_t rec_cnt = 0;
+
+    explicit CountingMultiObj(Base b, std::uint64_t d_us = 0, std::size_t cap = 4096)
+        : base(b), delay_us(d_us), max_rec(cap) {
+        if (cap > 0) {
+            rec_x.assign(cap * b.size(), 0.0);
+            rec_f.assign(cap * b.num_objectives(), 0.0);
+            rec_adm.assign(cap, 0);
+        }
+    }
+    void arm_deadline(Clock::time_point dl) noexcept {
+        track_deadline = true;
+        deadline = dl;
+        started_before = started_after = completed_before = completed_after = 0;
+        rec_cnt = 0;
+        truncated = false;
+    }
+    std::size_t size() const noexcept { return base.size(); }
+    std::size_t num_objectives() const noexcept { return base.num_objectives(); }
+    double lower(std::size_t i) const noexcept { return base.lower(i); }
+    double upper(std::size_t i) const noexcept { return base.upper(i); }
+    void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+        const auto ts = Clock::now();
+        if (track_deadline) {
+            if (ts <= deadline) ++started_before;
+            else ++started_after;
+        }
+        ++real_eval_calls;
+        spin_wait_us(delay_us);
+        base.evaluate_multi(x, f);
+        const auto te = Clock::now();
+        eval_ms += std::chrono::duration<double, std::milli>(te - ts).count();
+        bool ok = true;
+        for (std::size_t j = 0; j < f.size; ++j) if (!std::isfinite(f[j])) ok = false;
+        if (ok) ++finite_evals;
+        else ++failed_evals;
+        if (track_deadline) {
+            const bool adm = (te <= deadline);
+            if (adm) ++completed_before;
+            else ++completed_after;
+            if (ok) {
+                if (rec_cnt < max_rec) {
+                    const std::size_t d = base.size(), m = base.num_objectives();
+                    for (std::size_t i = 0; i < d; ++i) rec_x[rec_cnt * d + i] = x[i];
+                    for (std::size_t j = 0; j < m; ++j) rec_f[rec_cnt * m + j] = f[j];
+                    rec_adm[rec_cnt] = adm ? 1 : 0;
+                    ++rec_cnt;
+                } else {
+                    truncated = true;
+                }
+            }
+        }
     }
 };
 
@@ -232,7 +526,80 @@ double hypervolume_2d(std::vector<std::pair<double, double>> pts, double ref0, d
     return hv;
 }
 
-void cmd_gp_micro(std::size_t M, std::size_t d, std::uint64_t seed) {
+void extract_nd_front(std::vector<double> const& rx, std::vector<double> const& rf,
+                      std::vector<std::uint8_t> const& radm, std::size_t cnt, std::size_t d, std::size_t m,
+                      bool adm_only, std::vector<std::vector<double>>& px, std::vector<std::vector<double>>& pf) {
+    px.clear(); pf.clear();
+    std::vector<std::size_t> idxs;
+    for (std::size_t i = 0; i < cnt; ++i) {
+        if (adm_only && !radm[i]) continue;
+        idxs.push_back(i);
+    }
+    for (std::size_t a = 0; a < idxs.size(); ++a) {
+        const std::size_t i = idxs[a];
+        bool dom = false;
+        for (std::size_t b = 0; b < idxs.size(); ++b) {
+            if (a == b) continue;
+            const std::size_t j = idxs[b];
+            bool all_le = true, any_lt = false;
+            for (std::size_t k = 0; k < m; ++k) {
+                const double fj = rf[j * m + k], fi = rf[i * m + k];
+                if (fj > fi) { all_le = false; break; }
+                if (fj < fi) any_lt = true;
+            }
+            if (all_le && any_lt) { dom = true; break; }
+        }
+        if (!dom) {
+            // Skip exact duplicate objective vectors
+            bool dup = false;
+            for (auto const& ef : pf) {
+                bool same = true;
+                for (std::size_t k = 0; k < m; ++k) if (ef[k] != rf[i * m + k]) { same = false; break; }
+                if (same) { dup = true; break; }
+            }
+            if (!dup) {
+                px.emplace_back(rx.data() + i * d, rx.data() + (i + 1) * d);
+                pf.emplace_back(rf.data() + i * m, rf.data() + (i + 1) * m);
+            }
+        }
+    }
+}
+
+void cmd_sysinfo() {
+    std::vector<std::string> simd;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    simd.push_back("ARM_NEON");
+#endif
+#if defined(__AVX512F__)
+    simd.push_back("AVX512F");
+#endif
+#if defined(__AVX2__)
+    simd.push_back("AVX2");
+#endif
+#if defined(__AVX__)
+    simd.push_back("AVX");
+#endif
+#if defined(__FMA__)
+    simd.push_back("FMA");
+#endif
+#if defined(__SSE4_2__)
+    simd.push_back("SSE4_2");
+#endif
+#if defined(__SSE2__)
+    simd.push_back("SSE2");
+#endif
+    std::cout << "{\"compiler_version\":\"" << __VERSION__ << "\""
+              << ",\"pointer_bits\":" << (sizeof(void*) * 8)
+              << ",\"simd_macros\":[";
+    for (std::size_t i = 0; i < simd.size(); ++i) {
+        if (i) std::cout << ",";
+        std::cout << "\"" << simd[i] << "\"";
+    }
+    std::cout << "]}\n";
+}
+
+// A04: 6-way causal GP ablation + fixed-isotropic control
+void cmd_gp_ablation(std::string const& variant, std::size_t M, std::size_t d, std::uint64_t seed) {
     UnitBox box{d};
     ga::Random rng(seed);
     std::vector<double> xs(M * d), ys(M);
@@ -247,10 +614,36 @@ void cmd_gp_micro(std::size_t M, std::size_t d, std::uint64_t seed) {
 
     ga::surrogate::SurrogateConfig cfg;
     cfg.max_archive = M;
-    cfg.ard_lengthscales = true;
+    bool use_block = false;
+    bool force_full = false;
 #ifdef V80A_OPT
-    cfg.ard_refit_interval = 8;
+    if (variant == "v8_compat") {
+        cfg.ard_lengthscales = true; cfg.ard_refit_interval = 1; use_block = false;
+    } else if (variant == "v8_simd_only") {
+        cfg.ard_lengthscales = true; cfg.ard_refit_interval = 1; use_block = true;
+    } else if (variant == "v8_ard_full_ctrl") {
+        cfg.ard_lengthscales = true; cfg.ard_refit_interval = 8; use_block = false; force_full = true;
+    } else if (variant == "v8_inc_scalar") {
+        cfg.ard_lengthscales = true; cfg.ard_refit_interval = 8; use_block = false;
+    } else if (variant == "v8_full") {
+        cfg.ard_lengthscales = true; cfg.ard_refit_interval = 8; use_block = true;
+    } else if (variant == "v8_iso_inc") {
+        cfg.ard_lengthscales = false; cfg.ard_refit_interval = 1; use_block = true;
+    } else {
+        throw std::invalid_argument("unknown opt gp_ablation variant: " + variant);
+    }
+#else
+    (void)use_block;
+    (void)force_full;
+    if (variant == "v7_hist") {
+        cfg.ard_lengthscales = true;
+    } else if (variant == "v7_iso") {
+        cfg.ard_lengthscales = false;
+    } else {
+        throw std::invalid_argument("unknown base gp_ablation variant: " + variant);
+    }
 #endif
+
     ga::surrogate::RankGpModel gp(d, cfg);
     gp.reset(box);
     for (std::size_t i = 0; i < M - 16; ++i) gp.add_sample({xs.data() + i * d, d}, ys[i]);
@@ -259,23 +652,43 @@ void cmd_gp_micro(std::size_t M, std::size_t d, std::uint64_t seed) {
     const auto t0 = Clock::now();
     for (std::size_t i = M - 16; i < M; ++i) {
         gp.add_sample({xs.data() + i * d, d}, ys[i]);
-        if (!gp.fit()) throw std::runtime_error("step fit failed");
+#ifdef V80A_OPT
+        const bool ok = force_full
+            ? (ga::surrogate::detail::GpTestAccessor::fit_force_full(gp, false) == ga::surrogate::FitStatus::success)
+            : gp.fit();
+#else
+        const bool ok = gp.fit();
+#endif
+        if (!ok) throw std::runtime_error("step fit failed");
     }
     const double fit_ms = ms_since(t0);
 
     double pred_ms = 0.0;
     volatile double sink = 0.0;
 #ifdef V80A_OPT
-    auto bs = gp.make_block_scratch();
-    std::vector<double> bmu(16), bvar(16);
-    const auto tp0 = Clock::now();
-    for (int rep = 0; rep < 16; ++rep) {
-        for (std::size_t c0 = 0; c0 < 256; c0 += 16) {
-            gp.predict_block({qx.data() + c0 * d, 16 * d}, 16, {bmu.data(), 16}, {bvar.data(), 16}, bs);
-            for (int b = 0; b < 16; ++b) sink += bmu[b] + std::sqrt(bvar[b]);
+    if (use_block) {
+        auto bs = gp.make_block_scratch();
+        std::vector<double> bmu(16), bvar(16);
+        const auto tp0 = Clock::now();
+        for (int rep = 0; rep < 16; ++rep) {
+            for (std::size_t c0 = 0; c0 < 256; c0 += 16) {
+                gp.predict_block({qx.data() + c0 * d, 16 * d}, 16, {bmu.data(), 16}, {bvar.data(), 16}, bs);
+                for (int b = 0; b < 16; ++b) sink = sink + (bmu[b] + std::sqrt(bvar[b]));
+            }
         }
+        pred_ms = ms_since(tp0);
+    } else {
+        auto qs = gp.make_query_scratch();
+        const auto tp0 = Clock::now();
+        for (int rep = 0; rep < 16; ++rep) {
+            for (std::size_t c = 0; c < 256; ++c) {
+                double mu = 0.0, sd = 0.0;
+                gp.predict({qx.data() + c * d, d}, mu, sd, qs);
+                sink = sink + (mu + sd);
+            }
+        }
+        pred_ms = ms_since(tp0);
     }
-    pred_ms = ms_since(tp0);
 #else
     auto qs = gp.make_query_scratch();
     const auto tp0 = Clock::now();
@@ -283,13 +696,13 @@ void cmd_gp_micro(std::size_t M, std::size_t d, std::uint64_t seed) {
         for (std::size_t c = 0; c < 256; ++c) {
             double mu = 0.0, sd = 0.0;
             gp.predict({qx.data() + c * d, d}, mu, sd, qs);
-            sink += mu + sd;
+            sink = sink + (mu + sd);
         }
     }
     pred_ms = ms_since(tp0);
 #endif
 
-    // Dedicated clean zero-alloc check for one fit+predict step
+    // Clean zero-alloc check for one fit + predict step
     std::uint64_t clean_allocs = 0;
     {
         ga::surrogate::RankGpModel gp2(d, cfg);
@@ -298,33 +711,40 @@ void cmd_gp_micro(std::size_t M, std::size_t d, std::uint64_t seed) {
         gp2.fit();
 #ifdef V80A_OPT
         auto bs2 = gp2.make_block_scratch();
+        auto qs2 = gp2.make_query_scratch();
         std::vector<double> m2(16), v2(16);
+        const auto az = ga::alloc::current();
+        gp2.add_sample({xs.data() + (M - 1) * d, d}, ys[M - 1]);
+        if (force_full) (void)ga::surrogate::detail::GpTestAccessor::fit_force_full(gp2, false);
+        else gp2.fit();
+        if (use_block) gp2.predict_block({qx.data(), 16 * d}, 16, {m2.data(), 16}, {v2.data(), 16}, bs2);
+        else { double mu = 0, sd = 0; gp2.predict({qx.data(), d}, mu, sd, qs2); }
+        clean_allocs = ga::alloc::current() - az;
 #else
         auto qs2 = gp2.make_query_scratch();
-#endif
         const auto az = ga::alloc::current();
         gp2.add_sample({xs.data() + (M - 1) * d, d}, ys[M - 1]);
         gp2.fit();
-#ifdef V80A_OPT
-        gp2.predict_block({qx.data(), 16 * d}, 16, {m2.data(), 16}, {v2.data(), 16}, bs2);
-#else
         double mu = 0.0, sd = 0.0;
         gp2.predict({qx.data(), d}, mu, sd, qs2);
-#endif
         clean_allocs = ga::alloc::current() - az;
+#endif
     }
 
 #ifdef V80A_OPT
     const std::uint64_t full_f = gp.full_fits();
     const std::uint64_t inc_f = gp.incremental_fits();
-    const char* variant = "v8_0a";
+    const std::uint64_t noop_f = gp.noop_fits();
+    const std::uint64_t ard_f = gp.ard_refits();
 #else
     const std::uint64_t full_f = 17;
     const std::uint64_t inc_f = 0;
-    const char* variant = "v7_0_0";
+    const std::uint64_t noop_f = 0;
+    const std::uint64_t ard_f = (variant == "v7_hist") ? 17 : 0;
 #endif
     std::cout << std::setprecision(17)
               << "{\"variant\":\"" << variant << "\""
+              << ",\"seed\":" << seed
               << ",\"m\":" << M
               << ",\"d\":" << d
               << ",\"fit_16_ms\":" << fit_ms
@@ -332,152 +752,251 @@ void cmd_gp_micro(std::size_t M, std::size_t d, std::uint64_t seed) {
               << ",\"total_ms\":" << (fit_ms + pred_ms)
               << ",\"full_fits\":" << full_f
               << ",\"incremental_fits\":" << inc_f
+              << ",\"noop_fits\":" << noop_f
+              << ",\"ard_refits\":" << ard_f
               << ",\"loop_allocations\":" << clean_allocs
               << ",\"checksum\":" << double(sink)
               << "}\n";
 }
 
+#ifdef V80A_OPT
+void cmd_tile_sweep(std::size_t M, std::size_t d, std::size_t tile_w, std::uint64_t seed) {
+    UnitBox box{d};
+    ga::Random rng(seed);
+    std::vector<double> xs(M * d), ys(M), qx(256 * d);
+    for (auto& v : xs) v = rng.unit();
+    for (auto& v : qx) v = rng.unit();
+    for (std::size_t i = 0; i < M; ++i) {
+        double s = 0.0; for (std::size_t j = 0; j < d; ++j) s += (xs[i * d + j] - 0.5) * (xs[i * d + j] - 0.5);
+        ys[i] = s;
+    }
+    ga::surrogate::SurrogateConfig cfg; cfg.max_archive = M; cfg.ard_lengthscales = true;
+    ga::surrogate::RankGpModel gp(d, cfg);
+    gp.reset(box);
+    for (std::size_t i = 0; i < M; ++i) gp.add_sample({xs.data() + i * d, d}, ys[i]);
+    if (!gp.fit()) throw std::runtime_error("tile_sweep fit failed");
+
+    auto bs = gp.make_block_scratch();
+    auto qs = gp.make_query_scratch();
+    std::vector<double> bmu(16), bvar(16);
+    volatile double sink = 0.0;
+    const auto a0 = ga::alloc::current();
+    const auto t0 = Clock::now();
+    for (int rep = 0; rep < 16; ++rep) {
+        if (tile_w == 1) {
+            for (std::size_t c = 0; c < 256; ++c) {
+                double mu = 0.0, sd = 0.0;
+                gp.predict({qx.data() + c * d, d}, mu, sd, qs);
+                sink = sink + (mu + sd);
+            }
+        } else {
+            for (std::size_t c0 = 0; c0 < 256; c0 += tile_w) {
+                const std::size_t b = std::min(tile_w, std::size_t(256) - c0);
+                gp.predict_block({qx.data() + c0 * d, b * d}, b, {bmu.data(), b}, {bvar.data(), b}, bs);
+                for (std::size_t j = 0; j < b; ++j) sink = sink + (bmu[j] + std::sqrt(bvar[j]));
+            }
+        }
+    }
+    const double pred_ms = ms_since(t0);
+    const std::uint64_t allocs = ga::alloc::current() - a0;
+    std::cout << std::setprecision(17)
+              << "{\"m\":" << M << ",\"d\":" << d << ",\"tile_w\":" << tile_w << ",\"seed\":" << seed
+              << ",\"pred_16x256_ms\":" << pred_ms << ",\"loop_allocations\":" << allocs
+              << ",\"checksum\":" << double(sink) << "}\n";
+}
+
+void cmd_mem_footprint() {
+    struct Case { std::size_t C, M, q, d; };
+    const Case cases[] = {{256, 112, 8, 8}, {256, 512, 32, 10}, {4096, 2048, 256, 10}};
+    std::cout << "[";
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (i) std::cout << ",";
+        const auto& c = cases[i];
+        // GP core buffers (u_arch + u_fit_scaled + L + vectors + default_q_ + q_scratch_ + BlockScratch)
+        const std::size_t gp_bytes = sizeof(double) * (2 * c.M * c.d + c.M * c.M + 13 * c.M + 8 * c.d + 16 * c.d + 2 * 16 * c.M);
+        // BatchBayesOpt common buffers (cand_pool + cand_acq + cand_pen + batch_x + ext_batch_x + etc.)
+        const std::size_t base_batch_bytes = sizeof(double) * (c.C * c.d + 2 * c.C + 2 * c.q * c.d + c.q + 32) + c.C;
+        // Schur-only extra buffers (cand_mu + cand_var + cand_v + cand_wb + batch_L)
+        const std::size_t schur_extra_bytes = sizeof(double) * (2 * c.C + c.C * c.M + c.C * c.q + c.q * c.q);
+        std::cout << "{\"C\":" << c.C << ",\"M\":" << c.M << ",\"q\":" << c.q << ",\"d\":" << c.d
+                  << ",\"gp_bytes\":" << gp_bytes
+                  << ",\"prior_kernel_batch_bytes\":" << base_batch_bytes
+                  << ",\"schur_extra_bytes\":" << schur_extra_bytes
+                  << ",\"prior_kernel_total_bytes\":" << (gp_bytes + base_batch_bytes)
+                  << ",\"schur_total_bytes\":" << (gp_bytes + base_batch_bytes + schur_extra_bytes)
+                  << "}";
+    }
+    std::cout << "]\n";
+}
+#endif
+
+// F01 + F02 + F03 + F05: Paired engine run with independent counting, decomposed timings & full witness
 void cmd_engine_run(std::string const& engine, std::string const& bench, std::uint64_t evals, std::uint64_t seed) {
-    double score = 0.0;
+    double score = 0.0, best_viol = 0.0;
     bool feasible = true;
-    std::uint64_t real_evals = 0, gp_fits = 0, full_f = 0, inc_f = 0, loop_allocs = 0;
-    double elapsed_ms = 0.0;
+    std::uint64_t eng_evals = 0, real_evals = 0, finite_ev = 0, failed_ev = 0;
+    std::uint64_t gp_fits = 0, full_f = 0, inc_f = 0, noop_f = 0, ard_f = 0, loop_allocs = 0;
+    double build_ms = 0.0, search_ms = 0.0, eval_ms = 0.0, extract_ms = 0.0;
+    std::vector<double> best_x, best_g;
+    std::vector<std::vector<double>> pareto_x, pareto_f;
+
+    auto run_single = [&](auto base_prob, auto run_opt) {
+        CountingSingle<decltype(base_prob)> prob(base_prob);
+        run_opt(prob);
+        real_evals = prob.real_eval_calls;
+        finite_ev = prob.finite_evals;
+        failed_ev = prob.failed_evals;
+        eval_ms = prob.eval_ms;
+    };
 
     if (engine == "bo" && bench == "hartmann6") {
-        Hartmann6 prob;
-        ga::surrogate::BayesOptConfig cfg;
-        cfg.max_archive = 160;
-        ga::surrogate::BayesOpt<Hartmann6> opt(prob, seed, cfg);
-        const auto a0 = ga::alloc::current();
-        const auto t0 = Clock::now();
-        ga::Budget b(evals);
-        opt.run(b);
-        elapsed_ms = ms_since(t0);
-        loop_allocs = ga::alloc::current() - a0;
-        score = opt.best_score();
-        real_evals = opt.evaluations;
-        gp_fits = opt.gp_fits;
-#ifdef V80A_OPT
-        full_f = opt.gp_full_fits();
-        inc_f = opt.gp_incremental_fits();
-#else
-        full_f = gp_fits;
-#endif
-    } else if (engine == "batch_bo" && bench == "hartmann6") {
-        Hartmann6 prob;
-        ga::surrogate::BatchBayesOptConfig cfg;
-        cfg.batch_size = 4;
-        cfg.max_archive = 160;
-        ga::surrogate::BatchBayesOpt<Hartmann6> opt(prob, seed, cfg);
-        const auto a0 = ga::alloc::current();
-        const auto t0 = Clock::now();
-        ga::Budget b(evals);
-        opt.run(b);
-        elapsed_ms = ms_since(t0);
-        loop_allocs = ga::alloc::current() - a0;
-        score = opt.best_score();
-        real_evals = opt.evaluations;
-        gp_fits = opt.gp_fits;
-#ifdef V80A_OPT
-        full_f = opt.gp_full_fits();
-        inc_f = opt.gp_incremental_fits();
-#else
-        full_f = gp_fits;
-#endif
-    } else if (engine == "sa_lshade" && bench == "ackley10") {
-        Ackley10 prob;
-        ga::surrogate::SurrogateLShadeConfig cfg;
-        cfg.base.init_pop = 20;
-        cfg.base.lpsr_evaluations = evals;
-        cfg.max_archive = 160;
-        cfg.refit_interval = 4;
-        ga::surrogate::SurrogateLShade<Ackley10> opt(prob, seed, cfg);
-        const auto a0 = ga::alloc::current();
-        const auto t0 = Clock::now();
-        ga::Budget b(evals);
-        opt.run(b);
-        elapsed_ms = ms_since(t0);
-        loop_allocs = ga::alloc::current() - a0;
-        score = opt.best_score();
-        real_evals = opt.evaluations;
-        gp_fits = opt.gp_fits;
-#ifdef V80A_OPT
-        full_f = opt.gp_full_fits();
-        inc_f = opt.gp_incremental_fits();
-#else
-        full_f = gp_fits;
-#endif
-    } else if (engine == "sa_sepcma" && bench == "rosenbrock10") {
-        Rosenbrock10 prob;
-        ga::surrogate::SurrogateSepCmaConfig cfg;
-        cfg.max_archive = 160;
-        ga::surrogate::SurrogateSepCmaEs<Rosenbrock10> opt(prob, seed, cfg);
-        const auto a0 = ga::alloc::current();
-        const auto t0 = Clock::now();
-        ga::Budget b(evals);
-        opt.run(b);
-        elapsed_ms = ms_since(t0);
-        loop_allocs = ga::alloc::current() - a0;
-        score = opt.best_score();
-        real_evals = opt.evaluations;
-        gp_fits = opt.gp_fits;
-#ifdef V80A_OPT
-        full_f = opt.gp_full_fits();
-        inc_f = opt.gp_incremental_fits();
-#else
-        full_f = gp_fits;
-#endif
-    } else if (engine == "cbo" && (bench == "spring" || bench == "beam")) {
-        auto run_cbo = [&](auto& prob) {
-            ga::constrained::ConstrainedBayesOptConfig cfg;
-            cfg.max_archive = 140;
-            ga::constrained::ConstrainedBayesOpt<std::decay_t<decltype(prob)>> opt(prob, seed, cfg);
+        run_single(Hartmann6{}, [&](auto& prob) {
+            const auto tb = Clock::now();
+            ga::surrogate::BayesOptConfig cfg; cfg.max_archive = 160;
+            ga::surrogate::BayesOpt<std::decay_t<decltype(prob)>> opt(prob, seed, cfg);
+            build_ms = ms_since(tb);
             const auto a0 = ga::alloc::current();
-            const auto t0 = Clock::now();
-            ga::Budget b(evals);
-            opt.run(b);
-            elapsed_ms = ms_since(t0);
+            const auto ts = Clock::now();
+            ga::Budget b(evals); opt.run(b);
+            search_ms = ms_since(ts);
             loop_allocs = ga::alloc::current() - a0;
+            const auto te = Clock::now();
             score = opt.best_score();
-            feasible = opt.has_feasible() && (opt.best_violation() == 0.0);
-            real_evals = opt.evaluations;
-            gp_fits = opt.gp_fits;
+            best_x.assign(opt.best().data, opt.best().data + prob.size());
+            extract_ms = ms_since(te);
+            eng_evals = opt.evaluations; gp_fits = opt.gp_fits;
 #ifdef V80A_OPT
-            full_f = opt.gp_full_fits();
-            inc_f = opt.gp_incremental_fits();
+            full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits(); noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
 #else
-            full_f = gp_fits;
+            full_f = gp_fits; ard_f = gp_fits;
+#endif
+        });
+    } else if (engine == "batch_bo" && bench == "hartmann6") {
+        run_single(Hartmann6{}, [&](auto& prob) {
+            const auto tb = Clock::now();
+            ga::surrogate::BatchBayesOptConfig cfg; cfg.batch_size = 4; cfg.max_archive = 160;
+            ga::surrogate::BatchBayesOpt<std::decay_t<decltype(prob)>> opt(prob, seed, cfg);
+            build_ms = ms_since(tb);
+            const auto a0 = ga::alloc::current();
+            const auto ts = Clock::now();
+            ga::Budget b(evals); opt.run(b);
+            search_ms = ms_since(ts);
+            loop_allocs = ga::alloc::current() - a0;
+            const auto te = Clock::now();
+            score = opt.best_score();
+            best_x.assign(opt.best().data, opt.best().data + prob.size());
+            extract_ms = ms_since(te);
+            eng_evals = opt.evaluations; gp_fits = opt.gp_fits;
+#ifdef V80A_OPT
+            full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits(); noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
+#else
+            full_f = gp_fits; ard_f = gp_fits;
+#endif
+        });
+    } else if (engine == "sa_lshade" && bench == "ackley10") {
+        run_single(Ackley10{}, [&](auto& prob) {
+            const auto tb = Clock::now();
+            ga::surrogate::SurrogateLShadeConfig cfg;
+            cfg.base.init_pop = 20; cfg.base.lpsr_evaluations = evals; cfg.max_archive = 160; cfg.refit_interval = 4;
+            ga::surrogate::SurrogateLShade<std::decay_t<decltype(prob)>> opt(prob, seed, cfg);
+            build_ms = ms_since(tb);
+            const auto a0 = ga::alloc::current();
+            const auto ts = Clock::now();
+            ga::Budget b(evals); opt.run(b);
+            search_ms = ms_since(ts);
+            loop_allocs = ga::alloc::current() - a0;
+            const auto te = Clock::now();
+            score = opt.best_score();
+            best_x.assign(opt.best().data, opt.best().data + prob.size());
+            extract_ms = ms_since(te);
+            eng_evals = opt.evaluations; gp_fits = opt.gp_fits;
+#ifdef V80A_OPT
+            full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits(); noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
+#else
+            full_f = gp_fits; ard_f = gp_fits;
+#endif
+        });
+    } else if (engine == "sa_sepcma" && bench == "rosenbrock10") {
+        run_single(Rosenbrock10{}, [&](auto& prob) {
+            const auto tb = Clock::now();
+            ga::surrogate::SurrogateSepCmaConfig cfg; cfg.max_archive = 160;
+            ga::surrogate::SurrogateSepCmaEs<std::decay_t<decltype(prob)>> opt(prob, seed, cfg);
+            build_ms = ms_since(tb);
+            const auto a0 = ga::alloc::current();
+            const auto ts = Clock::now();
+            ga::Budget b(evals); opt.run(b);
+            search_ms = ms_since(ts);
+            loop_allocs = ga::alloc::current() - a0;
+            const auto te = Clock::now();
+            score = opt.best_score();
+            best_x.assign(opt.best().data, opt.best().data + prob.size());
+            extract_ms = ms_since(te);
+            eng_evals = opt.evaluations; gp_fits = opt.gp_fits;
+#ifdef V80A_OPT
+            full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits(); noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
+#else
+            full_f = gp_fits; ard_f = gp_fits;
+#endif
+        });
+    } else if (engine == "cbo" && (bench == "spring" || bench == "beam")) {
+        auto run_cbo = [&](auto base_prob) {
+            CountingConstrained<decltype(base_prob)> prob(base_prob);
+            const auto tb = Clock::now();
+            ga::constrained::ConstrainedBayesOptConfig cfg; cfg.max_archive = 140;
+            ga::constrained::ConstrainedBayesOpt<decltype(prob)> opt(prob, seed, cfg);
+            build_ms = ms_since(tb);
+            const auto a0 = ga::alloc::current();
+            const auto ts = Clock::now();
+            ga::Budget b(evals); opt.run(b);
+            search_ms = ms_since(ts);
+            loop_allocs = ga::alloc::current() - a0;
+            const auto te = Clock::now();
+            score = opt.best_score();
+            best_viol = opt.best_violation();
+            feasible = opt.has_feasible() && (best_viol == 0.0);
+            best_x.assign(opt.best().data, opt.best().data + prob.size());
+            best_g.assign(opt.best_constraints().data, opt.best_constraints().data + prob.num_constraints());
+            extract_ms = ms_since(te);
+            eng_evals = opt.evaluations; gp_fits = opt.gp_fits;
+            real_evals = prob.real_eval_calls; finite_ev = prob.finite_evals; failed_ev = prob.failed_evals; eval_ms = prob.eval_ms;
+#ifdef V80A_OPT
+            full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits(); noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
+#else
+            full_f = gp_fits; ard_f = gp_fits;
 #endif
         };
-        if (bench == "spring") { SpringDesign p; run_cbo(p); }
-        else { WeldedBeamDesign p; run_cbo(p); }
+        if (bench == "spring") run_cbo(SpringDesign{});
+        else run_cbo(WeldedBeamDesign{});
     } else if (engine == "sa_moead" && bench == "zdt1_6d") {
-        Zdt1_6D prob;
+        CountingMultiObj<Zdt1_6D> prob(Zdt1_6D{}, 0, 0);
+        const auto tb = Clock::now();
         ga::surrogate::SurrogateMoeadConfig cfg;
-        cfg.subproblems = 24;
-        cfg.max_archive = 160;
-        cfg.refit_interval = 4;
-        ga::surrogate::SurrogateMoeaD<Zdt1_6D> opt(prob, seed, cfg);
+        cfg.subproblems = 24; cfg.max_archive = 160; cfg.refit_interval = 4;
+        ga::surrogate::SurrogateMoeaD<decltype(prob)> opt(prob, seed, cfg);
+        build_ms = ms_since(tb);
         const auto a0 = ga::alloc::current();
-        const auto t0 = Clock::now();
-        ga::Budget b(evals);
-        opt.run(b);
-        elapsed_ms = ms_since(t0);
+        const auto ts = Clock::now();
+        ga::Budget b(evals); opt.run(b);
+        search_ms = ms_since(ts);
         loop_allocs = ga::alloc::current() - a0;
+        const auto te = Clock::now();
         std::vector<std::pair<double, double>> pts;
         const auto nd = opt.pareto_indices();
         for (std::size_t idx : nd) {
-            const auto obj = opt.objectives(idx);
-            pts.push_back({obj[0], obj[1]});
+            const auto xv = opt.individual(idx);
+            const auto ov = opt.objectives(idx);
+            pareto_x.emplace_back(xv.data, xv.data + prob.size());
+            pareto_f.emplace_back(ov.data, ov.data + prob.num_objectives());
+            pts.push_back({ov[0], ov[1]});
         }
         score = hypervolume_2d(pts, 1.1, 1.1);
-        real_evals = opt.evaluations;
-        gp_fits = opt.gp_fits;
+        extract_ms = ms_since(te);
+        eng_evals = opt.evaluations; gp_fits = opt.gp_fits;
+        real_evals = prob.real_eval_calls; finite_ev = prob.finite_evals; failed_ev = prob.failed_evals; eval_ms = prob.eval_ms;
 #ifdef V80A_OPT
-        full_f = opt.gp_full_fits();
-        inc_f = opt.gp_incremental_fits();
+        full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits(); noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
 #else
-        full_f = gp_fits;
+        full_f = gp_fits; ard_f = gp_fits;
 #endif
     } else {
         throw std::invalid_argument("unknown engine/bench pair: " + engine + "/" + bench);
@@ -493,42 +1012,168 @@ void cmd_engine_run(std::string const& engine, std::string const& bench, std::ui
               << ",\"engine\":\"" << engine << "\""
               << ",\"benchmark\":\"" << bench << "\""
               << ",\"seed\":" << seed
-              << ",\"evaluations\":" << real_evals
-              << ",\"elapsed_ms\":" << elapsed_ms
+              << ",\"evaluations\":" << eng_evals
+              << ",\"real_eval_calls\":" << real_evals
+              << ",\"finite_evals\":" << finite_ev
+              << ",\"failed_evals\":" << failed_ev
+              << ",\"build_ms\":" << build_ms
+              << ",\"search_ms\":" << search_ms
+              << ",\"eval_ms\":" << eval_ms
+              << ",\"extract_ms\":" << extract_ms
+              << ",\"total_ms\":" << (build_ms + search_ms + extract_ms)
               << ",\"score\":" << score
               << ",\"feasible\":" << (feasible ? "true" : "false")
+              << ",\"best_violation\":" << best_viol
               << ",\"gp_fits\":" << gp_fits
               << ",\"gp_full_fits\":" << full_f
               << ",\"gp_incremental_fits\":" << inc_f
-              << ",\"loop_allocations\":" << loop_allocs
-              << "}\n";
+              << ",\"gp_noop_fits\":" << noop_f
+              << ",\"gp_ard_refits\":" << ard_f
+              << ",\"loop_allocations\":" << loop_allocs;
+    if (!best_x.empty()) { std::cout << ",\"best_x\":"; print_vec(best_x); }
+    if (!best_g.empty()) { std::cout << ",\"best_g\":"; print_vec(best_g); }
+    if (!pareto_x.empty()) {
+        std::cout << ",\"pareto_x\":"; print_mat(pareto_x);
+        std::cout << ",\"pareto_f\":"; print_mat(pareto_f);
+    }
+    std::cout << "}\n";
 }
 
 #ifdef V80A_OPT
-void cmd_batch_div(std::string const& bench, std::string const& mode_s, std::size_t q, std::uint64_t evals, std::uint64_t seed) {
-    ga::surrogate::BatchDiversityMode mode = ga::surrogate::BatchDiversityMode::posterior_schur;
+// A05: ARD cadence sensitivity sweep
+void cmd_ard_sweep(std::string const& engine, std::string const& bench, std::size_t ard_k,
+                   std::uint64_t evals, std::uint64_t seed) {
+    double score = 0.0, best_viol = 0.0, search_ms = 0.0;
+    bool feasible = true;
+    std::uint64_t eng_evals = 0, real_evals = 0, gp_fits = 0, full_f = 0, inc_f = 0, noop_f = 0, ard_f = 0, loop_allocs = 0;
+    std::vector<double> best_x, best_g;
+
+    if (engine == "bo" && (bench == "aniso10" || bench == "evict_hartmann6")) {
+        auto run_bo = [&](auto base_prob, std::size_t max_arch) {
+            CountingSingle<decltype(base_prob)> prob(base_prob);
+            ga::surrogate::BayesOptConfig cfg;
+            cfg.max_archive = max_arch; cfg.ard_refit_interval = ard_k;
+            ga::surrogate::BayesOpt<decltype(prob)> opt(prob, seed, cfg);
+            const auto a0 = ga::alloc::current();
+            const auto ts = Clock::now();
+            ga::Budget b(evals); opt.run(b);
+            search_ms = ms_since(ts);
+            loop_allocs = ga::alloc::current() - a0;
+            score = opt.best_score();
+            best_x.assign(opt.best().data, opt.best().data + prob.size());
+            eng_evals = opt.evaluations; real_evals = prob.real_eval_calls;
+            gp_fits = opt.gp_fits; full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits();
+            noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
+        };
+        if (bench == "aniso10") run_bo(AnisoEllipsoid{10}, 160);
+        else run_bo(Hartmann6{}, 48); // saturated archive forcing frequent eviction
+    } else if (engine == "sa_sepcma" && (bench == "aniso32" || bench == "rosenbrock10")) {
+        auto run_cma = [&](auto base_prob) {
+            CountingSingle<decltype(base_prob)> prob(base_prob);
+            ga::surrogate::SurrogateSepCmaConfig cfg;
+            cfg.max_archive = 160; cfg.ard_refit_interval = ard_k;
+            ga::surrogate::SurrogateSepCmaEs<decltype(prob)> opt(prob, seed, cfg);
+            const auto a0 = ga::alloc::current();
+            const auto ts = Clock::now();
+            ga::Budget b(evals); opt.run(b);
+            search_ms = ms_since(ts);
+            loop_allocs = ga::alloc::current() - a0;
+            score = opt.best_score();
+            best_x.assign(opt.best().data, opt.best().data + prob.size());
+            eng_evals = opt.evaluations; real_evals = prob.real_eval_calls;
+            gp_fits = opt.gp_fits; full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits();
+            noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
+        };
+        if (bench == "aniso32") run_cma(AnisoEllipsoid{32});
+        else run_cma(Rosenbrock10{});
+    } else if (engine == "sa_lshade" && bench == "ackley10") {
+        CountingSingle<Ackley10> prob(Ackley10{});
+        ga::surrogate::SurrogateLShadeConfig cfg;
+        cfg.base.init_pop = 20; cfg.base.lpsr_evaluations = evals; cfg.max_archive = 160;
+        cfg.refit_interval = 4; cfg.ard_refit_interval = ard_k;
+        ga::surrogate::SurrogateLShade<decltype(prob)> opt(prob, seed, cfg);
+        const auto a0 = ga::alloc::current();
+        const auto ts = Clock::now();
+        ga::Budget b(evals); opt.run(b);
+        search_ms = ms_since(ts);
+        loop_allocs = ga::alloc::current() - a0;
+        score = opt.best_score();
+        best_x.assign(opt.best().data, opt.best().data + prob.size());
+        eng_evals = opt.evaluations; real_evals = prob.real_eval_calls;
+        gp_fits = opt.gp_fits; full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits();
+        noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
+    } else if (engine == "cbo" && bench == "spring") {
+        CountingConstrained<SpringDesign> prob(SpringDesign{});
+        ga::constrained::ConstrainedBayesOptConfig cfg;
+        cfg.max_archive = 140; cfg.ard_refit_interval = ard_k;
+        ga::constrained::ConstrainedBayesOpt<decltype(prob)> opt(prob, seed, cfg);
+        const auto a0 = ga::alloc::current();
+        const auto ts = Clock::now();
+        ga::Budget b(evals); opt.run(b);
+        search_ms = ms_since(ts);
+        loop_allocs = ga::alloc::current() - a0;
+        score = opt.best_score();
+        best_viol = opt.best_violation();
+        feasible = opt.has_feasible() && (best_viol == 0.0);
+        best_x.assign(opt.best().data, opt.best().data + prob.size());
+        best_g.assign(opt.best_constraints().data, opt.best_constraints().data + prob.num_constraints());
+        eng_evals = opt.evaluations; real_evals = prob.real_eval_calls;
+        gp_fits = opt.gp_fits; full_f = opt.gp_full_fits(); inc_f = opt.gp_incremental_fits();
+        noop_f = opt.gp_noop_fits(); ard_f = opt.gp_ard_refits();
+    } else {
+        throw std::invalid_argument("unknown ard_sweep case: " + engine + "/" + bench);
+    }
+
+    std::cout << std::setprecision(17)
+              << "{\"engine\":\"" << engine << "\",\"benchmark\":\"" << bench << "\""
+              << ",\"ard_refit_interval\":" << ard_k << ",\"seed\":" << seed
+              << ",\"evaluations\":" << eng_evals << ",\"real_eval_calls\":" << real_evals
+              << ",\"search_ms\":" << search_ms << ",\"score\":" << score
+              << ",\"feasible\":" << (feasible ? "true" : "false")
+              << ",\"best_violation\":" << best_viol
+              << ",\"gp_fits\":" << gp_fits << ",\"gp_full_fits\":" << full_f
+              << ",\"gp_incremental_fits\":" << inc_f << ",\"gp_noop_fits\":" << noop_f
+              << ",\"gp_ard_refits\":" << ard_f << ",\"loop_allocations\":" << loop_allocs
+              << ",\"best_x\":";
+    print_vec(best_x);
+    if (!best_g.empty()) { std::cout << ",\"best_g\":"; print_vec(best_g); }
+    std::cout << "}\n";
+}
+
+// A01 + D02: BatchBayesOpt acquisition diversity & 2x3 tie-break ablation with selection overhead & witness
+void cmd_batch_div(std::string const& bench, std::string const& mode_s, std::size_t q,
+                   std::uint64_t evals, std::uint64_t seed, int tie_override) {
+    ga::surrogate::BatchDiversityMode mode = ga::surrogate::BatchDiversityMode::prior_kernel;
     if (mode_s == "posterior_schur") mode = ga::surrogate::BatchDiversityMode::posterior_schur;
     else if (mode_s == "prior_kernel") mode = ga::surrogate::BatchDiversityMode::prior_kernel;
     else if (mode_s == "none") mode = ga::surrogate::BatchDiversityMode::none;
     else throw std::invalid_argument("unknown diversity mode: " + mode_s);
 
-    auto run_prob = [&](auto& prob) {
+    auto run_prob = [&](auto base_prob) {
+        CountingSingle<decltype(base_prob)> prob(base_prob);
         const std::size_t d = prob.size();
+        const auto tb = Clock::now();
         ga::surrogate::BatchBayesOptConfig cfg;
         cfg.batch_size = q;
         cfg.max_archive = 140;
         cfg.diversity_mode = mode;
-        ga::surrogate::BatchBayesOpt<std::decay_t<decltype(prob)>> opt(prob, seed, cfg);
+        ga::surrogate::BatchBayesOpt<decltype(prob)> opt(prob, seed, cfg);
+        if (tie_override == 0 || tie_override == 1) {
+            ga::surrogate::detail::BatchTestAccessor::set_zero_ei_tiebreak(opt, tie_override == 1);
+        }
+        const double build_ms = ms_since(tb);
         std::vector<double> bx(q * d), bs(q);
         const auto a0 = ga::alloc::current();
-        const auto t0 = Clock::now();
+        const auto ts = Clock::now();
         std::uint64_t used = 0;
-        double min_dist_sum = 0.0;
+        double min_dist_sum = 0.0, selection_ms = 0.0;
         std::uint64_t post_lhs_batches = 0;
         const std::size_t init_n = std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(d, 20) + 2));
         while (used < evals) {
             const std::size_t k_req = std::min<std::size_t>(q, evals - used);
+            const auto ta = Clock::now();
             const std::size_t got = opt.ask({bx.data(), q * d}, k_req);
+            selection_ms += ms_since(ta);
             if (got == 0) break;
             if (used >= init_n && got >= 2) {
                 double md = std::numeric_limits<double>::infinity();
@@ -550,81 +1195,383 @@ void cmd_batch_div(std::string const& bench, std::string const& mode_s, std::siz
             opt.tell_batch({bx.data(), got * d}, {bs.data(), got}, got);
             used += got;
         }
-        const double elapsed_ms = ms_since(t0);
+        const double search_ms = ms_since(ts);
         const std::uint64_t loop_allocs = ga::alloc::current() - a0;
         const double mean_min_dist = post_lhs_batches ? (min_dist_sum / double(post_lhs_batches)) : 0.0;
+        std::vector<double> best_x(opt.best().data, opt.best().data + d);
         std::cout << std::setprecision(17)
                   << "{\"benchmark\":\"" << bench << "\""
                   << ",\"mode\":\"" << mode_s << "\""
+                  << ",\"tiebreak_override\":" << tie_override
                   << ",\"q\":" << q
                   << ",\"seed\":" << seed
                   << ",\"evaluations\":" << opt.evaluations
-                  << ",\"elapsed_ms\":" << elapsed_ms
+                  << ",\"real_eval_calls\":" << prob.real_eval_calls
+                  << ",\"build_ms\":" << build_ms
+                  << ",\"selection_ms\":" << selection_ms
+                  << ",\"eval_ms\":" << prob.eval_ms
+                  << ",\"search_ms\":" << search_ms
+                  << ",\"total_ms\":" << (build_ms + search_ms)
                   << ",\"score\":" << opt.best_score()
                   << ",\"mean_min_norm_dist\":" << mean_min_dist
                   << ",\"post_lhs_batches\":" << post_lhs_batches
+                  << ",\"schur_numerical_fallbacks\":" << opt.schur_numerical_fallbacks
                   << ",\"loop_allocations\":" << loop_allocs
-                  << "}\n";
+                  << ",\"best_x\":";
+        print_vec(best_x);
+        std::cout << "}\n";
     };
 
-    if (bench == "hartmann6") { Hartmann6 p; run_prob(p); }
-    else if (bench == "oscillator8") { Oscillator8 p; run_prob(p); }
-    else if (bench == "ackley10") { Ackley10 p; run_prob(p); }
-    else if (bench == "rosenbrock10") { Rosenbrock10 p; run_prob(p); }
+    if (bench == "hartmann6") run_prob(Hartmann6{});
+    else if (bench == "oscillator8") run_prob(Oscillator8{});
+    else if (bench == "ackley10") run_prob(Ackley10{});
+    else if (bench == "rosenbrock10") run_prob(Rosenbrock10{});
     else throw std::invalid_argument("unknown batch_div benchmark: " + bench);
 }
 #endif
 
-void cmd_plateau(std::string const& bench, std::uint64_t evals, std::uint64_t seed) {
-    auto run_p = [&](auto& prob) {
+// E01 + E02: Plateau causal ablation (V7 base, V8 pure plateau, V8 mixed-plateau) + adversarial cases
+void cmd_plateau(std::string const& bench, std::uint64_t evals, std::uint64_t seed, int mixed_flag) {
+    auto run_p = [&](auto base_prob) {
+        CountingConstrained<decltype(base_prob)> prob(base_prob);
+        const auto tb = Clock::now();
         ga::constrained::ConstrainedBayesOptConfig cfg;
         cfg.init_samples = 8;
         cfg.candidates_per_step = 192;
-        ga::constrained::ConstrainedBayesOpt<std::decay_t<decltype(prob)>> opt(prob, seed, cfg);
-        const auto a0 = ga::alloc::current();
-        const auto t0 = Clock::now();
-        ga::Budget b(evals);
-        opt.run(b);
-        const double elapsed_ms = ms_since(t0);
-        const std::uint64_t loop_allocs = ga::alloc::current() - a0;
 #ifdef V80A_OPT
-        const char* variant = "v8_0a";
+        cfg.mixed_plateau_weighting = (mixed_flag != 0);
+        const char* variant = (mixed_flag != 0) ? "v8_0a_mixed" : "v8_0a_pure";
 #else
+        (void)mixed_flag;
         const char* variant = "v7_0_0";
 #endif
+        ga::constrained::ConstrainedBayesOpt<decltype(prob)> opt(prob, seed, cfg);
+        const double build_ms = ms_since(tb);
+        const auto a0 = ga::alloc::current();
+        const auto ts = Clock::now();
+        ga::Budget b(evals); opt.run(b);
+        const double search_ms = ms_since(ts);
+        const std::uint64_t loop_allocs = ga::alloc::current() - a0;
+        std::vector<double> best_x(opt.best().data, opt.best().data + prob.size());
+        std::vector<double> best_g(opt.best_constraints().data, opt.best_constraints().data + prob.num_constraints());
+        const bool feas = opt.has_feasible() && (opt.best_violation() == 0.0);
         std::cout << std::setprecision(17)
                   << "{\"variant\":\"" << variant << "\""
                   << ",\"benchmark\":\"" << bench << "\""
                   << ",\"seed\":" << seed
                   << ",\"evaluations\":" << opt.evaluations
-                  << ",\"feasible\":" << (opt.has_feasible() && opt.best_violation() == 0.0 ? "true" : "false")
+                  << ",\"real_eval_calls\":" << prob.real_eval_calls
+                  << ",\"feasible\":" << (feas ? "true" : "false")
                   << ",\"first_feasible_eval\":" << (prob.first_feas_eval > 0 ? std::to_string(prob.first_feas_eval) : "null")
                   << ",\"best_score\":" << opt.best_score()
                   << ",\"best_violation\":" << opt.best_violation()
-                  << ",\"elapsed_ms\":" << elapsed_ms
+                  << ",\"build_ms\":" << build_ms
+                  << ",\"search_ms\":" << search_ms
+                  << ",\"total_ms\":" << (build_ms + search_ms)
                   << ",\"loop_allocations\":" << loop_allocs
-                  << "}\n";
+                  << ",\"best_x\":";
+        print_vec(best_x);
+        std::cout << ",\"best_g\":";
+        print_vec(best_g);
+        std::cout << "}\n";
     };
-    if (bench == "mixed_plateau_2d") { MixedPlateau2D p; run_p(p); }
-    else if (bench == "mixed_plateau_4d") { MixedPlateau4D p; run_p(p); }
+    if (bench == "mixed_plateau_2d") run_p(MixedPlateau2D{});
+    else if (bench == "mixed_plateau_4d") run_p(MixedPlateau4D{});
+    else if (bench == "disjoint_2pockets") run_p(DisjointTwoPockets{});
+    else if (bench == "misleading_cons") run_p(MisleadingConsPlateau{});
+    else if (bench == "correlated_cons") run_p(CorrelatedConsPlateau{});
+    else if (bench == "impossible_cons") run_p(ImpossibleConsPlateau{});
     else throw std::invalid_argument("unknown plateau benchmark: " + bench);
+}
+
+// A03: Direct timed deadline reactivity across M, K, M_obj, q
+struct SynthReactivityProb {
+    std::size_t d, k_c, m_o;
+    std::size_t size() const noexcept { return d; }
+    std::size_t num_constraints() const noexcept { return k_c; }
+    std::size_t num_objectives() const noexcept { return m_o; }
+    double lower(std::size_t) const noexcept { return 0.0; }
+    double upper(std::size_t) const noexcept { return 1.0; }
+    double evaluate(ga::View<const double> x) const noexcept {
+        double s = 0.0; for (std::size_t i = 0; i < d; ++i) s += (x[i] - 0.4) * (x[i] - 0.4); return s;
+    }
+    double evaluate_constrained(ga::View<const double> x, ga::View<double> g) const noexcept {
+        double s = 0.0; for (std::size_t i = 0; i < d; ++i) s += (x[i] - 0.4) * (x[i] - 0.4);
+        for (std::size_t k = 0; k < k_c; ++k) g[k] = s - 0.5 - 0.01 * double(k);
+        return s;
+    }
+    void evaluate_multi(ga::View<const double> x, ga::View<double> f) const noexcept {
+        for (std::size_t j = 0; j < m_o; ++j) {
+            const double v = x[j % d];
+            f[j] = v * v + 0.05 * double(j);
+        }
+    }
+};
+
+void cmd_timed_react(std::string const& kind, std::size_t param, double budget_ms, std::uint64_t seed) {
+#ifdef V80A_OPT
+    const char* variant = "v8_0a";
+#else
+    const char* variant = "v7_0_0";
+#endif
+    double search_ms = 0.0, overshoot_ms = 0.0;
+    std::uint64_t sb = 0, sa = 0, cb = 0, ca = 0, ab_steps = 0, fb_ev = 0;
+
+    if (kind == "bo_m") {
+        CountingSingle<SynthReactivityProb> prob(SynthReactivityProb{6, 1, 2});
+        ga::surrogate::BayesOptConfig cfg;
+        cfg.init_samples = param; cfg.max_archive = std::max<std::size_t>(param + 16, 64); cfg.candidates_per_step = 256;
+        ga::surrogate::BayesOpt<decltype(prob)> opt(prob, seed, cfg);
+        ga::Budget b_warm(param); opt.run(b_warm);
+        const auto t0 = Clock::now();
+        const auto dl = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(budget_ms));
+        prob.arm_deadline(dl);
+        ga::Budget bt(t0, budget_ms / 1000.0);
+        opt.run(bt);
+        search_ms = ms_since(t0);
+        overshoot_ms = std::max(0.0, search_ms - budget_ms);
+        sb = prob.started_before; sa = prob.started_after; cb = prob.completed_before; ca = prob.completed_after;
+        ab_steps = opt.abandoned_steps; fb_ev = opt.fallback_evals;
+    } else if (kind == "cbo_k") {
+        CountingConstrained<SynthReactivityProb> prob(SynthReactivityProb{6, param, 2});
+        ga::constrained::ConstrainedBayesOptConfig cfg;
+        cfg.init_samples = 64; cfg.max_archive = 128; cfg.candidates_per_step = 256;
+        ga::constrained::ConstrainedBayesOpt<decltype(prob)> opt(prob, seed, cfg);
+        ga::Budget b_warm(64); opt.run(b_warm);
+        const auto t0 = Clock::now();
+        const auto dl = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(budget_ms));
+        prob.arm_deadline(dl);
+        ga::Budget bt(t0, budget_ms / 1000.0);
+        opt.run(bt);
+        search_ms = ms_since(t0);
+        overshoot_ms = std::max(0.0, search_ms - budget_ms);
+        sb = prob.started_before; sa = prob.started_after; cb = prob.completed_before; ca = prob.completed_after;
+        ab_steps = opt.abandoned_steps; fb_ev = opt.fallback_evals;
+    } else if (kind == "samo_m") {
+        CountingMultiObj<SynthReactivityProb> prob(SynthReactivityProb{6, 1, param}, 0, 0);
+        ga::surrogate::SurrogateMoeadConfig cfg;
+        cfg.subproblems = 64; cfg.max_archive = 128; cfg.pre_candidates = 64; cfg.refit_interval = 1;
+        ga::surrogate::SurrogateMoeaD<decltype(prob)> opt(prob, seed, cfg);
+        ga::Budget b_warm(64); opt.run(b_warm);
+        const auto t0 = Clock::now();
+        const auto dl = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(budget_ms));
+        prob.arm_deadline(dl);
+        ga::Budget bt(t0, budget_ms / 1000.0);
+        opt.run(bt);
+        search_ms = ms_since(t0);
+        overshoot_ms = std::max(0.0, search_ms - budget_ms);
+        sb = prob.started_before; sa = prob.started_after; cb = prob.completed_before; ca = prob.completed_after;
+        ab_steps = opt.abandoned_steps; fb_ev = opt.fallback_evals;
+    } else if (kind == "batch_q" || kind == "batch_schur_q") {
+        CountingSingle<SynthReactivityProb> prob(SynthReactivityProb{6, 1, 2});
+        ga::surrogate::BatchBayesOptConfig cfg;
+        cfg.batch_size = param; cfg.init_samples = 64; cfg.max_archive = 128;
+        cfg.candidates_per_step = std::max<std::size_t>(256, param);
+#ifdef V80A_OPT
+        cfg.diversity_mode = (kind == "batch_schur_q")
+            ? ga::surrogate::BatchDiversityMode::posterior_schur
+            : ga::surrogate::BatchDiversityMode::prior_kernel;
+#else
+        if (kind == "batch_schur_q") throw std::invalid_argument("batch_schur_q requires V80A_OPT");
+#endif
+        ga::surrogate::BatchBayesOpt<decltype(prob)> opt(prob, seed, cfg);
+        ga::Budget b_warm(64); opt.run(b_warm);
+        const auto t0 = Clock::now();
+        const auto dl = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(budget_ms));
+        prob.arm_deadline(dl);
+        ga::Budget bt(t0, budget_ms / 1000.0);
+        opt.run(bt);
+        search_ms = ms_since(t0);
+        overshoot_ms = std::max(0.0, search_ms - budget_ms);
+        sb = prob.started_before; sa = prob.started_after; cb = prob.completed_before; ca = prob.completed_after;
+        ab_steps = opt.abandoned_steps; fb_ev = opt.fallback_evals;
+    } else {
+        throw std::invalid_argument("unknown timed_react kind: " + kind);
+    }
+
+    std::cout << std::setprecision(17)
+              << "{\"variant\":\"" << variant << "\",\"kind\":\"" << kind << "\",\"param\":" << param
+              << ",\"budget_ms\":" << budget_ms << ",\"seed\":" << seed
+              << ",\"search_ms\":" << search_ms << ",\"overshoot_ms\":" << overshoot_ms
+              << ",\"started_before_deadline\":" << sb << ",\"started_after_deadline\":" << sa
+              << ",\"completed_before_deadline\":" << cb << ",\"completed_after_deadline\":" << ca
+              << ",\"abandoned_steps\":" << ab_steps << ",\"fallback_evals\":" << fb_ev
+              << "}\n";
+}
+
+// F06: Equal-wall-clock V7.0.0 vs V8.0a with strictly deadline-admissible incumbents/fronts & separate post-return metrics
+void cmd_wallclock(std::string const& engine, std::string const& bench, double budget_ms,
+                   std::uint64_t delay_us, std::uint64_t seed) {
+#ifdef V80A_OPT
+    const char* variant = "v8_0a";
+#else
+    const char* variant = "v7_0_0";
+#endif
+    double build_ms = 0.0, search_ms = 0.0, eval_ms = 0.0, extract_ms = 0.0, overshoot_ms = 0.0;
+    std::uint64_t eng_evals = 0, real_evals = 0, sb = 0, sa = 0, cb = 0, ca = 0, loop_allocs = 0;
+    bool has_adm = false, adm_feas = false, has_fin = false, fin_feas = false, truncated = false;
+    double adm_score = 0.0, adm_viol = 0.0, fin_score = 0.0, fin_viol = 0.0;
+    std::vector<double> adm_x, adm_g;
+    std::vector<std::vector<double>> adm_px, adm_pf, all_px, all_pf;
+
+    if (engine == "bo" && bench == "hartmann6") {
+        CountingSingle<Hartmann6> prob(Hartmann6{}, delay_us);
+        const auto tb = Clock::now();
+        ga::surrogate::BayesOptConfig cfg; cfg.max_archive = 160;
+        ga::surrogate::BayesOpt<decltype(prob)> opt(prob, seed, cfg);
+        build_ms = ms_since(tb);
+        const auto a0 = ga::alloc::current();
+        const auto ts = Clock::now();
+        const auto dl = ts + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(budget_ms));
+        prob.arm_deadline(dl);
+        ga::Budget bt(ts, budget_ms / 1000.0);
+        opt.run(bt);
+        search_ms = ms_since(ts);
+        loop_allocs = ga::alloc::current() - a0;
+        const auto te = Clock::now();
+        has_adm = prob.has_admissible;
+        adm_feas = has_adm;
+        if (has_adm) { adm_score = prob.admissible_score; adm_x = prob.admissible_x; }
+        has_fin = opt.has_best();
+        fin_feas = has_fin;
+        fin_score = opt.best_score();
+        extract_ms = ms_since(te);
+        eng_evals = opt.evaluations; real_evals = prob.real_eval_calls; eval_ms = prob.eval_ms;
+        sb = prob.started_before; sa = prob.started_after; cb = prob.completed_before; ca = prob.completed_after;
+    } else if (engine == "cbo" && bench == "spring") {
+        CountingConstrained<SpringDesign> prob(SpringDesign{}, delay_us);
+        const auto tb = Clock::now();
+        ga::constrained::ConstrainedBayesOptConfig cfg; cfg.max_archive = 140;
+        ga::constrained::ConstrainedBayesOpt<decltype(prob)> opt(prob, seed, cfg);
+        build_ms = ms_since(tb);
+        const auto a0 = ga::alloc::current();
+        const auto ts = Clock::now();
+        const auto dl = ts + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(budget_ms));
+        prob.arm_deadline(dl);
+        ga::Budget bt(ts, budget_ms / 1000.0);
+        opt.run(bt);
+        search_ms = ms_since(ts);
+        loop_allocs = ga::alloc::current() - a0;
+        const auto te = Clock::now();
+        has_adm = prob.has_admissible;
+        if (has_adm) {
+            adm_feas = prob.adm_m.feasible;
+            adm_score = prob.adm_m.obj;
+            adm_viol = prob.adm_m.sum_viol;
+            adm_x = prob.adm_x;
+            adm_g = prob.adm_g;
+        }
+        has_fin = opt.has_best();
+        fin_feas = opt.has_feasible() && (opt.best_violation() == 0.0);
+        fin_score = opt.best_score();
+        fin_viol = opt.best_violation();
+        extract_ms = ms_since(te);
+        eng_evals = opt.evaluations; real_evals = prob.real_eval_calls; eval_ms = prob.eval_ms;
+        sb = prob.started_before; sa = prob.started_after; cb = prob.completed_before; ca = prob.completed_after;
+    } else if (engine == "sa_moead" && bench == "zdt1_6d") {
+        CountingMultiObj<Zdt1_6D> prob(Zdt1_6D{}, delay_us, 4096);
+        const auto tb = Clock::now();
+        ga::surrogate::SurrogateMoeadConfig cfg;
+        cfg.subproblems = 24; cfg.max_archive = 160; cfg.refit_interval = 4;
+        ga::surrogate::SurrogateMoeaD<decltype(prob)> opt(prob, seed, cfg);
+        build_ms = ms_since(tb);
+        const auto a0 = ga::alloc::current();
+        const auto ts = Clock::now();
+        const auto dl = ts + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(budget_ms));
+        prob.arm_deadline(dl);
+        ga::Budget bt(ts, budget_ms / 1000.0);
+        opt.run(bt);
+        search_ms = ms_since(ts);
+        loop_allocs = ga::alloc::current() - a0;
+        const auto te = Clock::now();
+        extract_nd_front(prob.rec_x, prob.rec_f, prob.rec_adm, prob.rec_cnt, 6, 2, true, adm_px, adm_pf);
+        extract_nd_front(prob.rec_x, prob.rec_f, prob.rec_adm, prob.rec_cnt, 6, 2, false, all_px, all_pf);
+        has_adm = !adm_pf.empty();
+        adm_feas = has_adm;
+        if (has_adm) {
+            std::vector<std::pair<double, double>> pts;
+            for (auto const& f : adm_pf) pts.push_back({f[0], f[1]});
+            adm_score = hypervolume_2d(pts, 1.1, 1.1);
+        }
+        has_fin = !all_pf.empty();
+        fin_feas = has_fin;
+        if (fin_feas) {
+            std::vector<std::pair<double, double>> pts;
+            for (auto const& f : all_pf) pts.push_back({f[0], f[1]});
+            fin_score = hypervolume_2d(pts, 1.1, 1.1);
+        }
+        truncated = prob.truncated;
+        extract_ms = ms_since(te);
+        eng_evals = opt.evaluations; real_evals = prob.real_eval_calls; eval_ms = prob.eval_ms;
+        sb = prob.started_before; sa = prob.started_after; cb = prob.completed_before; ca = prob.completed_after;
+    } else {
+        throw std::invalid_argument("unknown wallclock case: " + engine + "/" + bench);
+    }
+    overshoot_ms = std::max(0.0, search_ms - budget_ms);
+
+    auto print_opt_double = [](bool ok, double v) {
+        if (ok) std::cout << v;
+        else std::cout << "null";
+    };
+    std::cout << std::setprecision(17)
+              << "{\"variant\":\"" << variant << "\",\"engine\":\"" << engine << "\",\"benchmark\":\"" << bench << "\""
+              << ",\"budget_ms\":" << budget_ms << ",\"delay_us\":" << delay_us << ",\"seed\":" << seed
+              << ",\"evaluations\":" << eng_evals << ",\"real_eval_calls\":" << real_evals
+              << ",\"started_before_deadline\":" << sb << ",\"started_after_deadline\":" << sa
+              << ",\"completed_before_deadline\":" << cb << ",\"completed_after_deadline\":" << ca
+              << ",\"build_ms\":" << build_ms << ",\"search_ms\":" << search_ms
+              << ",\"eval_ms\":" << eval_ms << ",\"extract_ms\":" << extract_ms
+              << ",\"total_ms\":" << (build_ms + search_ms + extract_ms)
+              << ",\"overshoot_ms\":" << overshoot_ms
+              << ",\"loop_allocations\":" << loop_allocs
+              << ",\"has_admissible\":" << (has_adm ? "true" : "false")
+              << ",\"admissible_feasible\":" << (adm_feas ? "true" : "false")
+              << ",\"admissible_score\":";
+    print_opt_double(has_adm, adm_score);
+    std::cout << ",\"admissible_violation\":";
+    print_opt_double(has_adm, adm_viol);
+    std::cout << ",\"final_feasible\":" << (fin_feas ? "true" : "false")
+              << ",\"final_score\":";
+    print_opt_double(has_fin, fin_score);
+    std::cout << ",\"final_violation\":" << fin_viol
+              << ",\"recording_truncated\":" << (truncated ? "true" : "false");
+    if (!adm_x.empty()) { std::cout << ",\"admissible_x\":"; print_vec(adm_x); }
+    if (!adm_g.empty()) { std::cout << ",\"admissible_g\":"; print_vec(adm_g); }
+    if (engine == "sa_moead") {
+        std::cout << ",\"admissible_pareto_x\":"; print_mat(adm_px);
+        std::cout << ",\"admissible_pareto_f\":"; print_mat(adm_pf);
+    }
+    std::cout << "}\n";
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     try {
-        if (argc < 2) throw std::invalid_argument("usage: qual <gp_micro|engine|batch_div|plateau> ...");
+        if (argc < 2) throw std::invalid_argument("usage: qual <sysinfo|gp_ablation|tile_sweep|mem_footprint|engine|ard_sweep|batch_div|plateau|timed_react|wallclock> ...");
         const std::string cmd = argv[1];
-        if (cmd == "gp_micro" && argc == 5) {
-            cmd_gp_micro(std::stoull(argv[2]), std::stoull(argv[3]), std::stoull(argv[4]));
+        if (cmd == "sysinfo" && argc == 2) {
+            cmd_sysinfo();
+        } else if (cmd == "gp_ablation" && argc == 6) {
+            cmd_gp_ablation(argv[2], std::stoull(argv[3]), std::stoull(argv[4]), std::stoull(argv[5]));
         } else if (cmd == "engine" && argc == 6) {
             cmd_engine_run(argv[2], argv[3], std::stoull(argv[4]), std::stoull(argv[5]));
-        } else if (cmd == "plateau" && argc == 5) {
-            cmd_plateau(argv[2], std::stoull(argv[3]), std::stoull(argv[4]));
+        } else if (cmd == "plateau" && (argc == 5 || argc == 6)) {
+            cmd_plateau(argv[2], std::stoull(argv[3]), std::stoull(argv[4]), argc == 6 ? std::stoi(argv[5]) : 1);
+        } else if (cmd == "timed_react" && argc == 6) {
+            cmd_timed_react(argv[2], std::stoull(argv[3]), std::stod(argv[4]), std::stoull(argv[5]));
+        } else if (cmd == "wallclock" && argc == 7) {
+            cmd_wallclock(argv[2], argv[3], std::stod(argv[4]), std::stoull(argv[5]), std::stoull(argv[6]));
 #ifdef V80A_OPT
-        } else if (cmd == "batch_div" && argc == 7) {
-            cmd_batch_div(argv[2], argv[3], std::stoull(argv[4]), std::stoull(argv[5]), std::stoull(argv[6]));
+        } else if (cmd == "tile_sweep" && argc == 6) {
+            cmd_tile_sweep(std::stoull(argv[2]), std::stoull(argv[3]), std::stoull(argv[4]), std::stoull(argv[5]));
+        } else if (cmd == "mem_footprint" && argc == 2) {
+            cmd_mem_footprint();
+        } else if (cmd == "ard_sweep" && argc == 7) {
+            cmd_ard_sweep(argv[2], argv[3], std::stoull(argv[4]), std::stoull(argv[5]), std::stoull(argv[6]));
+        } else if (cmd == "batch_div" && (argc == 7 || argc == 8)) {
+            cmd_batch_div(argv[2], argv[3], std::stoull(argv[4]), std::stoull(argv[5]), std::stoull(argv[6]),
+                          argc == 8 ? std::stoi(argv[7]) : -1);
 #endif
         } else {
             throw std::invalid_argument("invalid arguments for command: " + cmd);

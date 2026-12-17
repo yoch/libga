@@ -374,9 +374,12 @@ public:
                         }
                     }
                 } else {
-                    const std::size_t tile_cap = (gps_[0].fitted_size() >= 512 || m_ >= 8) ? 8 : RankGpModel::block_width;
+                    const bool timed = budget.is_timed();
+                    std::size_t tile_cap = RankGpModel::adaptive_tile_cap(gps_[0].fitted_size(), timed);
+                    if (timed && m_ >= 8) tile_cap = std::min<std::size_t>(tile_cap, 4);
+                    const bool check_every_obj = timed && (gps_[0].fitted_size() >= 256 || m_ >= 4);
                     for (std::size_t tc0 = 0; tc0 < n_trials; tc0 += tile_cap) {
-                        if (tc0 > 0 && budget.deadline_expired()) {
+                        if (tc0 > 0 && timed && budget.deadline_expired()) {
                             aborted_screen = true;
                             break;
                         }
@@ -386,13 +389,17 @@ public:
                             tch_tile_[b] = -std::numeric_limits<double>::infinity();
                         }
                         for (std::size_t j = 0; j < m_; ++j) {
-                            if (m_ >= 4 && (j & 3) == 3 && budget.deadline_expired()) {
+                            if (check_every_obj && j > 0 && budget.deadline_expired()) {
                                 aborted_screen = true;
                                 break;
                             }
                             const double wj = (wi[j] < 1e-6) ? 1e-6 : wi[j];
-                            gps_[j].predict_block({cand_tile_.data(), b_cnt * n_}, b_cnt,
-                                                  {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
+                            if (!gps_[j].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                              {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                              block_q_, &budget)) {
+                                aborted_screen = true;
+                                break;
+                            }
                             surrogate_queries += b_cnt;
                             for (std::size_t b = 0; b < b_cnt; ++b) {
                                 const double lcb_j = RankGpModel::lcb_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), cfg_.lcb_kappa);
@@ -471,6 +478,16 @@ public:
     std::uint64_t gp_incremental_fits() const noexcept {
         std::uint64_t tot = 0;
         for (auto const& gp : gps_) tot += gp.incremental_fits();
+        return tot;
+    }
+    std::uint64_t gp_noop_fits() const noexcept {
+        std::uint64_t tot = 0;
+        for (auto const& gp : gps_) tot += gp.noop_fits();
+        return tot;
+    }
+    std::uint64_t gp_ard_refits() const noexcept {
+        std::uint64_t tot = 0;
+        for (auto const& gp : gps_) tot += gp.ard_refits();
         return tot;
     }
     View<const double> individual(std::size_t i) const {

@@ -400,8 +400,9 @@ struct ConstrainedBayesOptConfig {
     double max_trust_radius = 0.80;
     std::size_t refit_interval = 1;
     bool refit_on_improvement = true;
-    bool use_bilog_constraints = true;  // true => scale-invariant bilog_standardized; false => plain standardized (ablation)
-    std::size_t ard_refit_interval = 4; // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
+    bool use_bilog_constraints = true;    // true => scale-invariant bilog_standardized; false => plain standardized (ablation)
+    std::size_t ard_refit_interval = 4;   // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
+    bool mixed_plateau_weighting = true;  // true => weight plateau sd by non-plateau log-PoF; false => pure plateau sd (E01 ablation)
 };
 
 // Constrained Trust-Region Bayesian Optimizer (SCBO / Gardner-style Constrained EI with Rank-Warped Objective GP
@@ -593,7 +594,13 @@ public:
 
             const bool use_gp = !bypass_surr && gp_obj_.ready() && all_cons_ready();
             const std::size_t n_cand = bypass_surr ? 1 : cfg_.candidates_per_step;
-            const std::size_t tile_cap = (gp_obj_.fitted_size() >= 512 || k_cons_ >= 16) ? 8 : surrogate::RankGpModel::block_width;
+            const bool timed = budget.is_timed();
+            std::size_t tile_cap = surrogate::RankGpModel::adaptive_tile_cap(gp_obj_.fitted_size(), timed);
+            if (timed) {
+                if (k_cons_ >= 32) tile_cap = std::min<std::size_t>(tile_cap, 2);
+                else if (k_cons_ >= 8) tile_cap = std::min<std::size_t>(tile_cap, 4);
+            }
+            const bool check_every_cons = timed && (gp_obj_.fitted_size() >= 256 || k_cons_ >= 8);
             const double target_w = has_feasible_ ? gp_obj_.warped_target_of(orient(best_m_.obj)) : 0.0;
 
             // Detect flat infeasible plateau (A06, R2-C01): any constraint GP snapshot is constant at a strictly infeasible level
@@ -612,7 +619,9 @@ public:
             }
 
             bool have_win = false;
+            bool have_finite_primary = false;
             double best_primary = -std::numeric_limits<double>::infinity();
+            double best_fallback_score = -std::numeric_limits<double>::infinity();
             double best_log_pof = -std::numeric_limits<double>::infinity();
             bool win_has_pos_ei = false;
 
@@ -659,8 +668,10 @@ public:
                     }
                 }
             } else {
+                // Use 0.5 / K so summing K values of (-DBL_MAX * inv_k_cons) is guaranteed finite for every 1 <= K <= 64 (E03).
+                const double inv_k_cons = 0.5 / double(k_cons_);
                 for (std::size_t c0 = 0; c0 < n_cand; c0 += tile_cap) {
-                    if (c0 > 0 && budget.deadline_expired()) {
+                    if (c0 > 0 && timed && budget.deadline_expired()) {
                         fallback_next_step_ = true;
                         ++abandoned_steps;
                         return;
@@ -669,51 +680,77 @@ public:
                     for (std::size_t b = 0; b < b_cnt; ++b) gen_cand(c0 + b, cand_tile_.data() + b * n_);
 
                     if (infeasible_plateau) {
+                        const bool use_mixed = cfg_.mixed_plateau_weighting && (n_plateau < k_cons_);
                         std::fill(acc_primary_.begin(), acc_primary_.begin() + b_cnt, 0.0);
                         std::fill(acc_info_.begin(), acc_info_.begin() + b_cnt, 0.0);
                         for (std::size_t k = 0; k < k_cons_; ++k) {
-                            if (k_cons_ >= 8 && (k & 3) == 3 && budget.deadline_expired()) {
+                            if (check_every_cons && k > 0 && budget.deadline_expired()) {
                                 fallback_next_step_ = true;
                                 ++abandoned_steps;
                                 return;
                             }
                             if (plateau_cons_[k]) {
-                                gp_cons_[k].predict_block({cand_tile_.data(), b_cnt * n_}, b_cnt,
-                                                          {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
+                                if (!gp_cons_[k].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                                      {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                                      block_q_, &budget)) {
+                                    fallback_next_step_ = true;
+                                    ++abandoned_steps;
+                                    return;
+                                }
                                 surrogate_queries += b_cnt;
                                 for (std::size_t b = 0; b < b_cnt; ++b) {
                                     const double sd_tmp = std::sqrt(var_tile_[b]);
                                     if (std::isfinite(sd_tmp)) acc_primary_[b] += sd_tmp;
                                 }
-                            } else if (gp_cons_[k].is_constant_snapshot()) {
-                                const double lp = gp_cons_[k].log_prob_leq_from_moments(0.0, 0.0, 0.0);
-                                surrogate_queries += b_cnt;
-                                for (std::size_t b = 0; b < b_cnt; ++b) acc_info_[b] += lp;
-                            } else {
-                                gp_cons_[k].predict_block({cand_tile_.data(), b_cnt * n_}, b_cnt,
-                                                          {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
-                                surrogate_queries += b_cnt;
-                                for (std::size_t b = 0; b < b_cnt; ++b) {
-                                    acc_info_[b] += gp_cons_[k].log_prob_leq_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), 0.0);
+                            } else if (use_mixed) {
+                                if (gp_cons_[k].is_constant_snapshot()) {
+                                    const double lp = gp_cons_[k].log_prob_leq_from_moments(0.0, 0.0, 0.0);
+                                    surrogate_queries += b_cnt;
+                                    for (std::size_t b = 0; b < b_cnt; ++b) acc_info_[b] += lp;
+                                } else {
+                                    if (!gp_cons_[k].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                                          {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                                          block_q_, &budget)) {
+                                        fallback_next_step_ = true;
+                                        ++abandoned_steps;
+                                        return;
+                                    }
+                                    surrogate_queries += b_cnt;
+                                    for (std::size_t b = 0; b < b_cnt; ++b) {
+                                        acc_info_[b] += gp_cons_[k].log_prob_leq_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), 0.0);
+                                    }
                                 }
                             }
                         }
                         for (std::size_t b = 0; b < b_cnt; ++b) {
-                            const double score = (n_plateau == k_cons_)
-                                ? acc_primary_[b]
-                                : (std::log(std::max(acc_primary_[b], 1e-12)) + acc_info_[b]);
-                            if (!have_win || (std::isfinite(score) && score > best_primary)) {
-                                have_win = true;
-                                best_primary = std::isfinite(score) ? score : -std::numeric_limits<double>::infinity();
-                                copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
+                            const double sd_sum = acc_primary_[b];
+                            const double score = use_mixed
+                                ? (std::log(std::max(sd_sum, 1e-12)) + acc_info_[b])
+                                : sd_sum;
+                            if (std::isfinite(score)) {
+                                if (!have_finite_primary || score > best_primary) {
+                                    have_finite_primary = true;
+                                    have_win = true;
+                                    best_primary = score;
+                                    copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
+                                }
+                            } else if (!have_finite_primary) {
+                                // E03 deterministic fallback when sum(log_PoF) saturates to -inf across all candidates:
+                                // prefer maximum plateau uncertainty sum_plateau_sd rather than arbitrary candidate 0.
+                                if (!have_win || (std::isfinite(sd_sum) && sd_sum > best_fallback_score)) {
+                                    have_win = true;
+                                    best_fallback_score = std::isfinite(sd_sum) ? sd_sum : best_fallback_score;
+                                    copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
+                                }
                             }
                         }
                         continue;
                     }
 
                     std::fill(acc_info_.begin(), acc_info_.begin() + b_cnt, 0.0);
+                    std::fill(acc_primary_.begin(), acc_primary_.begin() + b_cnt, 0.0); // finite mean log-PoF fallback (E03)
                     for (std::size_t k = 0; k < k_cons_; ++k) {
-                        if (k_cons_ >= 8 && (k & 3) == 3 && budget.deadline_expired()) {
+                        if (check_every_cons && k > 0 && budget.deadline_expired()) {
                             fallback_next_step_ = true;
                             ++abandoned_steps;
                             return;
@@ -721,43 +758,73 @@ public:
                         if (gp_cons_[k].is_constant_snapshot()) {
                             const double lp = gp_cons_[k].log_prob_leq_from_moments(0.0, 0.0, 0.0);
                             surrogate_queries += b_cnt;
-                            for (std::size_t b = 0; b < b_cnt; ++b) acc_info_[b] += lp;
+                            const double lp_scaled = lp * inv_k_cons;
+                            for (std::size_t b = 0; b < b_cnt; ++b) {
+                                acc_info_[b] += lp;
+                                acc_primary_[b] += lp_scaled;
+                            }
                         } else {
-                            gp_cons_[k].predict_block({cand_tile_.data(), b_cnt * n_}, b_cnt,
-                                                      {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
+                            if (!gp_cons_[k].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                                  {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                                  block_q_, &budget)) {
+                                fallback_next_step_ = true;
+                                ++abandoned_steps;
+                                return;
+                            }
                             surrogate_queries += b_cnt;
                             for (std::size_t b = 0; b < b_cnt; ++b) {
-                                acc_info_[b] += gp_cons_[k].log_prob_leq_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), 0.0);
+                                const double lp = gp_cons_[k].log_prob_leq_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), 0.0);
+                                acc_info_[b] += lp;
+                                acc_primary_[b] += lp * inv_k_cons;
                             }
                         }
                     }
 
                     if (has_feasible_) {
-                        gp_obj_.predict_block({cand_tile_.data(), b_cnt * n_}, b_cnt,
-                                              {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt}, block_q_);
+                        if (check_every_cons && budget.deadline_expired()) {
+                            fallback_next_step_ = true;
+                            ++abandoned_steps;
+                            return;
+                        }
+                        if (!gp_obj_.predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                          {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                          block_q_, &budget)) {
+                            fallback_next_step_ = true;
+                            ++abandoned_steps;
+                            return;
+                        }
                         surrogate_queries += b_cnt;
                         for (std::size_t b = 0; b < b_cnt; ++b) {
                             const double log_pof = acc_info_[b];
+                            const double mean_lp = acc_primary_[b];
                             const double ei = surrogate::RankGpModel::ei_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), target_w);
                             const bool pos_ei = std::isfinite(ei) && (ei > 0.0);
                             bool take = false;
                             if (!have_win) {
                                 take = true;
-                                win_has_pos_ei = pos_ei;
-                                best_primary = pos_ei ? (std::log(ei) + log_pof) : log_pof;
+                                win_has_pos_ei = pos_ei && std::isfinite(log_pof);
+                                best_primary = win_has_pos_ei ? (std::log(ei) + log_pof) : log_pof;
                                 best_log_pof = log_pof;
-                            } else if (pos_ei) {
+                                best_fallback_score = std::isfinite(mean_lp) ? mean_lp : -std::numeric_limits<double>::infinity();
+                            } else if (pos_ei && std::isfinite(log_pof)) {
                                 const double score = std::log(ei) + log_pof;
                                 if (!win_has_pos_ei || (std::isfinite(score) && score > best_primary)) {
                                     take = true;
                                     win_has_pos_ei = true;
                                     best_primary = score;
                                     best_log_pof = log_pof;
+                                    best_fallback_score = mean_lp;
                                 }
-                            } else if (!win_has_pos_ei && std::isfinite(log_pof) && log_pof > best_log_pof) {
-                                take = true;
-                                best_primary = log_pof;
-                                best_log_pof = log_pof;
+                            } else if (!win_has_pos_ei) {
+                                if (std::isfinite(log_pof) && (!std::isfinite(best_log_pof) || log_pof > best_log_pof)) {
+                                    take = true;
+                                    best_primary = log_pof;
+                                    best_log_pof = log_pof;
+                                    best_fallback_score = mean_lp;
+                                } else if (!std::isfinite(best_log_pof) && std::isfinite(mean_lp) && mean_lp > best_fallback_score) {
+                                    take = true;
+                                    best_fallback_score = mean_lp;
+                                }
                             }
                             if (take) {
                                 have_win = true;
@@ -767,11 +834,22 @@ public:
                     } else {
                         for (std::size_t b = 0; b < b_cnt; ++b) {
                             const double log_pof = acc_info_[b];
-                            if (!have_win || (std::isfinite(log_pof) && log_pof > best_log_pof)) {
-                                have_win = true;
-                                best_primary = log_pof;
-                                best_log_pof = log_pof;
-                                copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
+                            const double mean_lp = acc_primary_[b];
+                            if (std::isfinite(log_pof)) {
+                                if (!have_finite_primary || log_pof > best_log_pof) {
+                                    have_finite_primary = true;
+                                    have_win = true;
+                                    best_primary = log_pof;
+                                    best_log_pof = log_pof;
+                                    best_fallback_score = mean_lp;
+                                    copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
+                                }
+                            } else if (!have_finite_primary) {
+                                if (!have_win || (std::isfinite(mean_lp) && mean_lp > best_fallback_score)) {
+                                    have_win = true;
+                                    best_fallback_score = std::isfinite(mean_lp) ? mean_lp : best_fallback_score;
+                                    copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
+                                }
                             }
                         }
                     }
@@ -829,6 +907,16 @@ public:
     std::uint64_t gp_incremental_fits() const noexcept {
         std::uint64_t tot = gp_obj_.incremental_fits();
         for (auto const& gp : gp_cons_) tot += gp.incremental_fits();
+        return tot;
+    }
+    std::uint64_t gp_noop_fits() const noexcept {
+        std::uint64_t tot = gp_obj_.noop_fits();
+        for (auto const& gp : gp_cons_) tot += gp.noop_fits();
+        return tot;
+    }
+    std::uint64_t gp_ard_refits() const noexcept {
+        std::uint64_t tot = gp_obj_.ard_refits();
+        for (auto const& gp : gp_cons_) tot += gp.ard_refits();
         return tot;
     }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
