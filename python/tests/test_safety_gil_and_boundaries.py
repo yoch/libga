@@ -508,3 +508,213 @@ def test_timed_combinatorial_services_sigint():
     elapsed = time.perf_counter() - t0
     t.join()
     assert elapsed < 1.0, f"expected prompt KeyboardInterrupt during timed TSP, took {elapsed:.2f}s"
+
+
+def test_exact_int64_0d_numpy_arrays_scalars_and_domain_checks():
+    """R1-A03: Python int, IntEnum, NumPy integer scalars, 0D NumPy integer arrays (aligned & unaligned),
+    and PEP-357 __index__ objects must preserve exact 64-bit precision (> 2^53) and enforce domain checks
+    before any floating-point conversion."""
+    import enum
+
+    exact_val = (1 << 53) + 1  # 9_007_199_254_740_993 (rounds to 2^53 if converted via IEEE-754 float64!)
+
+    class WeightEnum(enum.IntEnum):
+        BIG = exact_val
+
+    class CustomIndexInt:
+        def __init__(self, val: int):
+            self._v = val
+
+        def __index__(self) -> int:
+            return self._v
+
+    # Also build an unaligned 0D int64 ndarray view!
+    buf0d = bytearray(9)
+    struct.pack_into("<q", buf0d, 1, exact_val)
+    unaligned_0d = np.frombuffer(memoryview(buf0d)[1:], dtype=np.int64).reshape(())
+    assert not unaligned_0d.flags["ALIGNED"] and unaligned_0d.ndim == 0
+
+    candidates = [
+        exact_val,
+        WeightEnum.BIG,
+        np.int64(exact_val),
+        np.uint64(exact_val),
+        np.array(exact_val, dtype=np.int64),
+        np.array(exact_val, dtype=np.uint64),
+        unaligned_0d,
+        CustomIndexInt(exact_val),
+    ]
+    for w in candidates:
+        ms = libga.MaxSatSolver(2, [(w, [1]), (1, [-1])], seed=1)
+        assert ms.is_exact_int, f"expected exact int mode for {type(w)}"
+        assert ms.total_soft_weight_int == exact_val + 1, (
+            f"precision lost for {type(w)}: got {ms.total_soft_weight_int}, expected {exact_val + 1}"
+        )
+        ms.run(libga.Budget(100))
+        assert ms.best_score.soft_unsat_int == 1
+
+    # Domain checks BEFORE float fallback: uint64 > INT64_MAX (including 0D array!) must raise OverflowError
+    for ov in (1 << 63, np.uint64(1 << 63), np.array(1 << 63, dtype=np.uint64), CustomIndexInt(1 << 63)):
+        with pytest.raises(OverflowError):
+            libga.MaxSatSolver(1, [(ov, [1])])
+
+    # Negative 0D int64 weight must raise ValueError (never fall through to float)
+    for neg in (-1, np.int64(-1), np.array(-1, dtype=np.int64), CustomIndexInt(-1)):
+        with pytest.raises(ValueError):
+            libga.MaxSatSolver(1, [(neg, [1])])
+
+    # 0D bool and >=1D weight arrays must raise ValueError
+    with pytest.raises(ValueError):
+        libga.MaxSatSolver(1, [(np.array(True), [1])])
+    with pytest.raises(ValueError):
+        libga.MaxSatSolver(1, [(np.array([1, 2], dtype=np.int64), [1])])
+
+    # MaxSatSolver.from_maxcut accepts 0D integer arrays for vertices and 0D float/int arrays for weight
+    mc = libga.MaxSatSolver.from_maxcut(
+        3,
+        [
+            (np.array(0, dtype=np.int64), np.array(1, dtype=np.uint32), np.array(2.5, dtype=np.float64)),
+            (CustomIndexInt(1), np.int32(2), np.array(1, dtype=np.int64)),
+        ],
+        seed=3,
+    )
+    mc.run(libga.Budget(200))
+    assert mc.has_best
+
+    # Custom __index__ KeyboardInterrupt preserved verbatim
+    class InterruptingIndex:
+        def __index__(self):
+            raise KeyboardInterrupt("from __index__")
+
+    with pytest.raises(KeyboardInterrupt, match="from __index__"):
+        libga.MaxSatSolver(1, [(InterruptingIndex(), [1])])
+
+
+def test_mutable_configs_snapshotted_under_gil_concurrent_and_reentrant():
+    """R1-A02: Mutable Config objects (def_rw) passed to combinatorial (1-island and multi-island)
+    and continuous solvers must be snapshotted by value under the GIL on entry, immune to
+    reentrant input-conversion mutation and concurrent multi-threaded mutation during GIL release."""
+    rng = np.random.default_rng(123)
+    coords = rng.uniform(0.0, 100.0, size=(60, 2))
+
+    # 1. Deterministic reentrant proof: input __array__() mutates passed configs AFTER __init__ entry!
+    tsp_cfg = libga.TspConfig()
+    tsp_cfg.neighbours = 16
+    eng_cfg = libga.EngineConfig()
+    eng_cfg.population = 12
+    eng_cfg.tournament = 2
+
+    class HostileCoords:
+        def __array__(self, dtype=None):
+            # Poison the caller's Python Config objects mid-construction (population=0 would throw if read later!)
+            eng_cfg.population = 0
+            eng_cfg.tournament = 0
+            tsp_cfg.neighbours = -999
+            return coords if dtype is None else coords.astype(dtype)
+
+    ref_cfg_t = libga.TspConfig()
+    ref_cfg_t.neighbours = 16
+    ref_cfg_e = libga.EngineConfig()
+    ref_cfg_e.population = 12
+    ref_cfg_e.tournament = 2
+
+    s_hostile = libga.TspSolver(HostileCoords(), seed=7, config=tsp_cfg, engine_config=eng_cfg, islands=3)
+    s_ref = libga.TspSolver(coords, seed=7, config=ref_cfg_t, engine_config=ref_cfg_e, islands=3)
+    s_hostile.run(libga.Budget(2000))
+    s_ref.run(libga.Budget(2000))
+    assert s_hostile.best_score == s_ref.best_score
+    np.testing.assert_array_equal(s_hostile.best, s_ref.best)
+
+    # Same deterministic reentrant proof for continuous DualEngineHolder config (LShadeConfig)
+    ls_cfg = libga.LShadeConfig()
+    ls_cfg.init_pop = 16
+    ls_cfg.min_pop = 4
+
+    class HostileBounds:
+        def __array__(self, dtype=None):
+            ls_cfg.init_pop = 0
+            ls_cfg.min_pop = 9999
+            arr = np.array([-2.0, -2.0, -2.0], dtype=np.float64)
+            return arr if dtype is None else arr.astype(dtype)
+
+    ls_ok = libga.LShade(lambda x: float(np.sum(x ** 2)), HostileBounds(), [2.0, 2.0, 2.0], seed=5, config=ls_cfg)
+    ls_ok.run(libga.Budget(32))
+    assert ls_ok.has_best
+
+    # 2. Multi-threaded concurrent stress across ALL combinatorial solvers (single-island & 3-island)
+    depot = np.array([50.0, 50.0, 0.0, 0.0, 500.0, 0.0])
+    vrp_cust = np.column_stack([
+        rng.uniform(10.0, 90.0, size=18),
+        rng.uniform(10.0, 90.0, size=18),
+        np.full(18, 5.0),
+        np.zeros(18),
+        np.full(18, 400.0),
+        np.full(18, 2.0),
+    ])
+    cvrp_cust = vrp_cust[:, :3].copy()
+    pfsp_mat = rng.integers(1, 20, size=(14, 4), dtype=np.int32)
+    gcp_edges = [(i, (i + 1) % 12) for i in range(12)]
+    qap_f = rng.uniform(0.0, 5.0, size=(8, 8))
+    qap_d = rng.uniform(0.0, 5.0, size=(8, 8))
+    ms_clauses = [(None, [1, 2]), (3, [-1, 3]), (5, [2, -3, 4])]
+    mc_edges = [(0, 1, 1.0), (1, 2, 2.0), (2, 3, 1.5), (3, 0, 1.0)]
+
+    shared_eng = libga.EngineConfig()
+    shared_eng.population = 10
+    shared_tsp = libga.TspConfig()
+    shared_vrp = libga.VrptwConfig()
+    shared_cvrp = libga.CvrpConfig()
+    shared_pfsp = libga.PfspConfig()
+    shared_gcp = libga.GcpConfig()
+    shared_qap = libga.QapConfig()
+    shared_ms = libga.MaxSatConfig()
+
+    stop_ev = threading.Event()
+    errors = []
+
+    def fixed_mutator():
+        k = 0
+        while not stop_ev.is_set():
+            k += 1
+            shared_eng.population = 8 + (k % 6)
+            shared_eng.stagnation = 50 + (k % 40)
+            shared_tsp.neighbours = 8 + (k % 12)
+            shared_tsp.lk_depth = 2 + (k % 3)
+            shared_vrp.neighbours = 6 + (k % 8)
+            shared_cvrp.neighbours = 6 + (k % 8)
+            shared_pfsp.ig_destruction = 2 + (k % 3)
+            shared_gcp.tabu_steps = 16 + (k % 16)
+            shared_qap.tabu_steps = 12 + (k % 12)
+            shared_ms.max_flips = 32 + (k % 32)
+
+    def builder_worker(tid: int):
+        try:
+            for it in range(6):
+                n_isl = 3 if (it % 2 == 1) else 1
+                sd = 100 * tid + it + 1
+                for s in (
+                    libga.TspSolver(coords, seed=sd, config=shared_tsp, engine_config=shared_eng, islands=n_isl),
+                    libga.VrpTwSolver(depot, vrp_cust, 30, seed=sd, config=shared_vrp, engine_config=shared_eng, islands=n_isl),
+                    libga.CvrpSolver(50.0, 50.0, cvrp_cust, 30, seed=sd, config=shared_cvrp, engine_config=shared_eng, islands=n_isl),
+                    libga.PfspSolver(pfsp_mat, seed=sd, config=shared_pfsp, engine_config=shared_eng, islands=n_isl),
+                    libga.GcpSolver(12, 3, gcp_edges, seed=sd, config=shared_gcp, engine_config=shared_eng, islands=n_isl),
+                    libga.QapSolver(qap_f, qap_d, seed=sd, config=shared_qap, engine_config=shared_eng, islands=n_isl),
+                    libga.MaxSatSolver(4, ms_clauses, seed=sd, config=shared_ms, engine_config=shared_eng, islands=n_isl),
+                    libga.MaxSatSolver.from_maxcut(4, mc_edges, seed=sd, config=shared_ms, engine_config=shared_eng, islands=n_isl),
+                ):
+                    s.run(libga.Budget(250))
+                    assert s.has_best
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    mut_threads = [threading.Thread(target=fixed_mutator) for _ in range(2)]
+    work_threads = [threading.Thread(target=builder_worker, args=(i,)) for i in range(3)]
+    for t in mut_threads + work_threads:
+        t.start()
+    for t in work_threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+    stop_ev.set()
+    for t in mut_threads:
+        t.join(timeout=5.0)
+    assert not errors, f"Concurrent config mutation errors: {errors}"

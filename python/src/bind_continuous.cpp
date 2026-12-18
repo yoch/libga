@@ -67,12 +67,12 @@ struct DualEngineHolder {
     std::unique_ptr<EngineT<const ProblemT, ga::Objective::minimize>> eng_min;
     std::unique_ptr<EngineT<const ProblemT, ga::Objective::maximize>> eng_max;
 
-    DualEngineHolder(std::unique_ptr<ProblemT> p, std::uint64_t seed, ga::Objective d, const ConfigT& cfg) :
+    DualEngineHolder(std::unique_ptr<ProblemT> p, std::uint64_t seed, ga::Objective d, ConfigT cfg) :
         prob(std::move(p)), dir(d) {
         if (dir == ga::Objective::minimize) {
-            eng_min = std::make_unique<EngineT<const ProblemT, ga::Objective::minimize>>(*prob, seed, cfg);
+            eng_min = std::make_unique<EngineT<const ProblemT, ga::Objective::minimize>>(*prob, seed, std::move(cfg));
         } else {
-            eng_max = std::make_unique<EngineT<const ProblemT, ga::Objective::maximize>>(*prob, seed, cfg);
+            eng_max = std::make_unique<EngineT<const ProblemT, ga::Objective::maximize>>(*prob, seed, std::move(cfg));
         }
     }
 
@@ -98,8 +98,8 @@ struct DualEngineHolder {
 struct PyLShade : DualEngineHolder<ga::real::LShade, PyContinuousProblem, ga::real::LShadeConfig> {
     using Base = DualEngineHolder<ga::real::LShade, PyContinuousProblem, ga::real::LShadeConfig>;
     PyLShade(nb::object func, nb::handle lower, nb::handle upper, std::uint64_t seed,
-             ga::Objective objective, const ga::real::LShadeConfig& cfg) :
-        Base(make_prob(std::move(func), lower, upper), seed, objective, cfg) {}
+             ga::Objective objective, ga::real::LShadeConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper), seed, objective, std::move(cfg)) {}
 
     static std::unique_ptr<PyContinuousProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper) {
         if (func.is_none()) throw std::invalid_argument("LShade requires a callable objective");
@@ -117,8 +117,8 @@ struct PyLShade : DualEngineHolder<ga::real::LShade, PyContinuousProblem, ga::re
 struct PySepCmaEs : DualEngineHolder<ga::real::SepCmaEs, PyContinuousProblem, ga::real::SepCmaConfig> {
     using Base = DualEngineHolder<ga::real::SepCmaEs, PyContinuousProblem, ga::real::SepCmaConfig>;
     PySepCmaEs(nb::object func, nb::handle lower, nb::handle upper, std::uint64_t seed,
-               ga::Objective objective, const ga::real::SepCmaConfig& cfg) :
-        Base(make_prob(std::move(func), lower, upper), seed, objective, cfg) {}
+               ga::Objective objective, ga::real::SepCmaConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper), seed, objective, std::move(cfg)) {}
 
     static std::unique_ptr<PyContinuousProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper) {
         if (func.is_none()) throw std::invalid_argument("SepCmaEs requires a callable objective");
@@ -136,8 +136,8 @@ struct PySepCmaEs : DualEngineHolder<ga::real::SepCmaEs, PyContinuousProblem, ga
 struct PyBayesOpt : DualEngineHolder<ga::surrogate::BayesOpt, PyContinuousProblem, ga::surrogate::BayesOptConfig> {
     using Base = DualEngineHolder<ga::surrogate::BayesOpt, PyContinuousProblem, ga::surrogate::BayesOptConfig>;
     PyBayesOpt(nb::object func, nb::handle lower, nb::handle upper, std::uint64_t seed,
-               ga::Objective objective, const ga::surrogate::BayesOptConfig& cfg) :
-        Base(make_prob(std::move(func), lower, upper), seed, objective, cfg) {}
+               ga::Objective objective, ga::surrogate::BayesOptConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper), seed, objective, std::move(cfg)) {}
 
     static std::unique_ptr<PyContinuousProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper) {
         if (func.is_none()) throw std::invalid_argument("BayesOpt requires a callable objective");
@@ -155,8 +155,8 @@ struct PyBayesOpt : DualEngineHolder<ga::surrogate::BayesOpt, PyContinuousProble
 struct PySurrogateLShade : DualEngineHolder<ga::surrogate::SurrogateLShade, PyContinuousProblem, ga::surrogate::SurrogateLShadeConfig> {
     using Base = DualEngineHolder<ga::surrogate::SurrogateLShade, PyContinuousProblem, ga::surrogate::SurrogateLShadeConfig>;
     PySurrogateLShade(nb::object func, nb::handle lower, nb::handle upper, std::uint64_t seed,
-                      ga::Objective objective, const ga::surrogate::SurrogateLShadeConfig& cfg) :
-        Base(make_prob(std::move(func), lower, upper), seed, objective, cfg) {}
+                      ga::Objective objective, ga::surrogate::SurrogateLShadeConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper), seed, objective, std::move(cfg)) {}
 
     static std::unique_ptr<PyContinuousProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper) {
         if (func.is_none()) throw std::invalid_argument("SurrogateLShade requires a callable objective");
@@ -174,8 +174,8 @@ struct PySurrogateLShade : DualEngineHolder<ga::surrogate::SurrogateLShade, PyCo
 struct PySurrogateSepCmaEs : DualEngineHolder<ga::surrogate::SurrogateSepCmaEs, PyContinuousProblem, ga::surrogate::SurrogateSepCmaConfig> {
     using Base = DualEngineHolder<ga::surrogate::SurrogateSepCmaEs, PyContinuousProblem, ga::surrogate::SurrogateSepCmaConfig>;
     PySurrogateSepCmaEs(nb::object func, nb::handle lower, nb::handle upper, std::uint64_t seed,
-                        ga::Objective objective, const ga::surrogate::SurrogateSepCmaConfig& cfg) :
-        Base(make_prob(std::move(func), lower, upper), seed, objective, cfg) {}
+                        ga::Objective objective, ga::surrogate::SurrogateSepCmaConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper), seed, objective, std::move(cfg)) {}
 
     static std::unique_ptr<PyContinuousProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper) {
         if (func.is_none()) throw std::invalid_argument("SurrogateSepCmaEs requires a callable objective");
@@ -194,8 +194,8 @@ struct PyConstrainedLShade : DualEngineHolder<ga::constrained::ConstrainedLShade
     using Base = DualEngineHolder<ga::constrained::ConstrainedLShade, PyConstrainedProblem, ga::constrained::ConstrainedLShadeConfig>;
     PyConstrainedLShade(nb::object func, nb::handle lower, nb::handle upper, std::size_t num_constraints,
                         std::uint64_t seed, ga::Objective objective,
-                        const ga::constrained::ConstrainedLShadeConfig& cfg) :
-        Base(make_prob(std::move(func), lower, upper, num_constraints), seed, objective, cfg) {}
+                        ga::constrained::ConstrainedLShadeConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper, num_constraints), seed, objective, std::move(cfg)) {}
 
     static std::unique_ptr<PyConstrainedProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper,
                                                            std::size_t num_constraints) {
@@ -214,8 +214,8 @@ struct PyConstrainedBayesOpt : DualEngineHolder<ga::constrained::ConstrainedBaye
     using Base = DualEngineHolder<ga::constrained::ConstrainedBayesOpt, PyConstrainedProblem, ga::constrained::ConstrainedBayesOptConfig>;
     PyConstrainedBayesOpt(nb::object func, nb::handle lower, nb::handle upper, std::size_t num_constraints,
                           std::uint64_t seed, ga::Objective objective,
-                          const ga::constrained::ConstrainedBayesOptConfig& cfg) :
-        Base(make_prob(std::move(func), lower, upper, num_constraints), seed, objective, cfg) {}
+                          ga::constrained::ConstrainedBayesOptConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper, num_constraints), seed, objective, std::move(cfg)) {}
 
     static std::unique_ptr<PyConstrainedProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper,
                                                            std::size_t num_constraints) {
@@ -234,8 +234,8 @@ struct PyBatchBayesOpt : DualEngineHolder<ga::surrogate::BatchBayesOpt, PyContin
     using Base = DualEngineHolder<ga::surrogate::BatchBayesOpt, PyContinuousProblem, ga::surrogate::BatchBayesOptConfig>;
 
     PyBatchBayesOpt(nb::object func, nb::handle lower, nb::handle upper, std::uint64_t seed,
-                    ga::Objective objective, const ga::surrogate::BatchBayesOptConfig& cfg) :
-        Base(make_prob(std::move(func), lower, upper), seed, objective, cfg) {}
+                    ga::Objective objective, ga::surrogate::BatchBayesOptConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper), seed, objective, std::move(cfg)) {}
 
     ~PyBatchBayesOpt() {
         // Release GIL while joining any active BatchWorkerPool threads during GC/destruction.
@@ -395,10 +395,10 @@ struct PyMoeaD {
     std::unique_ptr<ga::MoeaD<const PyMultiObjProblem>> eng;
 
     PyMoeaD(nb::object func, nb::handle lower, nb::handle upper, std::size_t num_objectives,
-            std::uint64_t seed, const ga::MoeadConfig& cfg) {
+            std::uint64_t seed, ga::MoeadConfig cfg) {
         auto [lo, hi] = read_bounds(lower, upper);
         prob = std::make_unique<PyMultiObjProblem>(std::move(func), std::move(lo), std::move(hi), num_objectives);
-        eng = std::make_unique<ga::MoeaD<const PyMultiObjProblem>>(*prob, seed, cfg);
+        eng = std::make_unique<ga::MoeaD<const PyMultiObjProblem>>(*prob, seed, std::move(cfg));
     }
 
     void run(PyBudget& budget) {
@@ -457,10 +457,10 @@ struct PySurrogateMoeaD {
     std::unique_ptr<ga::surrogate::SurrogateMoeaD<const PyMultiObjProblem>> eng;
 
     PySurrogateMoeaD(nb::object func, nb::handle lower, nb::handle upper, std::size_t num_objectives,
-                     std::uint64_t seed, const ga::surrogate::SurrogateMoeadConfig& cfg) {
+                     std::uint64_t seed, ga::surrogate::SurrogateMoeadConfig cfg) {
         auto [lo, hi] = read_bounds(lower, upper);
         prob = std::make_unique<PyMultiObjProblem>(std::move(func), std::move(lo), std::move(hi), num_objectives);
-        eng = std::make_unique<ga::surrogate::SurrogateMoeaD<const PyMultiObjProblem>>(*prob, seed, cfg);
+        eng = std::make_unique<ga::surrogate::SurrogateMoeaD<const PyMultiObjProblem>>(*prob, seed, std::move(cfg));
     }
 
     void run(PyBudget& budget) {
@@ -646,7 +646,7 @@ void bind_continuous(nb::module_& m) {
     // --- LShade ---
     nb::class_<PyLShade>(m, "LShade", "Self-adaptive Differential Evolution (L-SHADE).",
                          nb::type_slots(kCallbackGcSlots<PyLShade>))
-        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, const ga::real::LShadeConfig&>(),
+        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, ga::real::LShadeConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"),
              nb::arg("seed") = 1,
              nb::arg("objective") = ga::Objective::minimize,
@@ -673,7 +673,7 @@ void bind_continuous(nb::module_& m) {
     // --- SepCmaEs ---
     nb::class_<PySepCmaEs>(m, "SepCmaEs", "Separable CMA-ES in unit-normalized box coordinates.",
                            nb::type_slots(kCallbackGcSlots<PySepCmaEs>))
-        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, const ga::real::SepCmaConfig&>(),
+        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, ga::real::SepCmaConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"),
              nb::arg("seed") = 1,
              nb::arg("objective") = ga::Objective::minimize,
@@ -707,7 +707,7 @@ void bind_continuous(nb::module_& m) {
     // --- BayesOpt ---
     nb::class_<PyBayesOpt>(m, "BayesOpt", "Trust-Region Rank-Warped Matérn-5/2 GP Bayesian Optimizer.",
                            nb::type_slots(kCallbackGcSlots<PyBayesOpt>))
-        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, const ga::surrogate::BayesOptConfig&>(),
+        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, ga::surrogate::BayesOptConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"),
              nb::arg("seed") = 1,
              nb::arg("objective") = ga::Objective::minimize,
@@ -738,7 +738,7 @@ void bind_continuous(nb::module_& m) {
     // --- SurrogateLShade ---
     nb::class_<PySurrogateLShade>(m, "SurrogateLShade", "Rank-GP Surrogate-Assisted L-SHADE.",
                                   nb::type_slots(kCallbackGcSlots<PySurrogateLShade>))
-        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, const ga::surrogate::SurrogateLShadeConfig&>(),
+        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, ga::surrogate::SurrogateLShadeConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"),
              nb::arg("seed") = 1,
              nb::arg("objective") = ga::Objective::minimize,
@@ -768,7 +768,7 @@ void bind_continuous(nb::module_& m) {
     // --- SurrogateSepCmaEs ---
     nb::class_<PySurrogateSepCmaEs>(m, "SurrogateSepCmaEs", "Rank-GP Surrogate-Assisted Separable CMA-ES.",
                                     nb::type_slots(kCallbackGcSlots<PySurrogateSepCmaEs>))
-        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, const ga::surrogate::SurrogateSepCmaConfig&>(),
+        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, ga::surrogate::SurrogateSepCmaConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"),
              nb::arg("seed") = 1,
              nb::arg("objective") = ga::Objective::minimize,
@@ -799,7 +799,7 @@ void bind_continuous(nb::module_& m) {
     nb::class_<PyConstrainedLShade>(m, "ConstrainedLShade", "Constrained L-SHADE using Deb's feasibility rule (g_k(x) <= 0).",
                                     nb::type_slots(kCallbackGcSlots<PyConstrainedLShade>))
         .def(nb::init<nb::object, nb::handle, nb::handle, std::size_t, std::uint64_t, ga::Objective,
-                      const ga::constrained::ConstrainedLShadeConfig&>(),
+                      ga::constrained::ConstrainedLShadeConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"), nb::arg("num_constraints"),
              nb::arg("seed") = 1,
              nb::arg("objective") = ga::Objective::minimize,
@@ -846,7 +846,7 @@ void bind_continuous(nb::module_& m) {
     nb::class_<PyConstrainedBayesOpt>(m, "ConstrainedBayesOpt", "Constrained Trust-Region Bayesian Optimizer (SCBO / Constrained EI).",
                                       nb::type_slots(kCallbackGcSlots<PyConstrainedBayesOpt>))
         .def(nb::init<nb::object, nb::handle, nb::handle, std::size_t, std::uint64_t, ga::Objective,
-                      const ga::constrained::ConstrainedBayesOptConfig&>(),
+                      ga::constrained::ConstrainedBayesOptConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"), nb::arg("num_constraints"),
              nb::arg("seed") = 1,
              nb::arg("objective") = ga::Objective::minimize,
@@ -899,7 +899,7 @@ void bind_continuous(nb::module_& m) {
         "Batch & Asynchronous Token Bayesian Optimizer with persistent worker pool and busy-point conditioning.",
         nb::type_slots(kCallbackGcSlots<PyBatchBayesOpt>))
         .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective,
-                      const ga::surrogate::BatchBayesOptConfig&>(),
+                      ga::surrogate::BatchBayesOptConfig>(),
              nb::arg("func").none(),
              nb::arg("lower"),
              nb::arg("upper"),
@@ -976,7 +976,7 @@ void bind_continuous(nb::module_& m) {
     // --- MoeaD ---
     nb::class_<PyMoeaD>(m, "MoeaD", "Multi-Objective Evolutionary Algorithm based on Decomposition (MOEA/D).",
                         nb::type_slots(kCallbackGcSlots<PyMoeaD>))
-        .def(nb::init<nb::object, nb::handle, nb::handle, std::size_t, std::uint64_t, const ga::MoeadConfig&>(),
+        .def(nb::init<nb::object, nb::handle, nb::handle, std::size_t, std::uint64_t, ga::MoeadConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"), nb::arg("num_objectives"),
              nb::arg("seed") = 1,
              nb::arg("config") = ga::MoeadConfig{})
@@ -1005,7 +1005,7 @@ void bind_continuous(nb::module_& m) {
     nb::class_<PySurrogateMoeaD>(m, "SurrogateMoeaD", "Surrogate-Assisted MOEA/D (SA-MOEA/D) with M independent Rank-GPs.",
                                  nb::type_slots(kCallbackGcSlots<PySurrogateMoeaD>))
         .def(nb::init<nb::object, nb::handle, nb::handle, std::size_t, std::uint64_t,
-                      const ga::surrogate::SurrogateMoeadConfig&>(),
+                      ga::surrogate::SurrogateMoeadConfig>(),
              nb::arg("func"), nb::arg("lower"), nb::arg("upper"), nb::arg("num_objectives"),
              nb::arg("seed") = 1,
              nb::arg("config") = ga::surrogate::SurrogateMoeadConfig{})

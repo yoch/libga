@@ -333,47 +333,140 @@ inline std::vector<int> read_2d_i32(nb::handle obj, const char* name,
     return read_i32_from_validated(npt, std::move(raw), name, total);
 }
 
-// Preserves exact 64-bit integer semantics for BOTH Python int and NumPy integer scalars (e.g. np.int64, np.uint64)
-// without passing through double (which would lose precision above 2^53). Rejects bool explicitly.
-inline bool try_read_exact_int64(nb::handle obj, std::int64_t& out, const char* name) {
-    if (PyBool_Check(obj.ptr())) {
+// Unified scalar & 0D NumPy array unwrapping and validation (R1-A03):
+// - Rejects `bool`, `numpy.bool_`, `complex`, `numpy.complexfloating`, `str`, `bytes`, `bytearray`,
+//   any `ndarray` with `ndim != 0`, and any 0D `ndarray` whose `dtype.kind` is not in `{"i", "u", "f"}`
+//   (e.g., 0D bool, complex, string, void, or object arrays).
+// - Extracts 0D integer arrays (`kind == "i"` or `"u"`) via `.item()` into exact arbitrary-precision Python `int`
+//   BEFORE any floating-point conversion can occur (preserving values above 2^53 such as 9,007,199,254,740,993).
+inline nb::object unwrap_validated_scalar_or_0d(nb::handle obj, const NpTypeHandles& npt,
+                                                const char* name, bool& is_float_0d_out) {
+    is_float_0d_out = false;
+    PyObject* ptr = obj.ptr();
+    if (PyBool_Check(ptr) || nb::isinstance(obj, npt.bool_)) {
         throw std::invalid_argument(std::string(name) + " must be numeric, not bool");
     }
-    if (PyLong_Check(obj.ptr())) {
-        int overflow = 0;
-        const long long v = PyLong_AsLongLongAndOverflow(obj.ptr(), &overflow);
-        if (overflow != 0 || (v == -1 && PyErr_Occurred())) {
-            PyErr_Clear();
-            throw std::overflow_error(std::string(name) + " overflows signed 64-bit integer");
+    if (PyComplex_Check(ptr) || nb::isinstance(obj, npt.complexfloating) ||
+        PyUnicode_Check(ptr) || PyBytes_Check(ptr) || PyByteArray_Check(ptr)) {
+        throw std::invalid_argument(std::string(name) + " must be a real or integer scalar (not complex/str/bytes)");
+    }
+    if (nb::isinstance(obj, npt.ndarray)) {
+        const int ndim = nb::cast<int>(obj.attr("ndim"));
+        if (ndim != 0) {
+            throw std::invalid_argument(std::string(name) + " must be a scalar or 0D array, not a " +
+                                        std::to_string(ndim) + "D array");
         }
-        out = static_cast<std::int64_t>(v);
+        const std::string kind = nb::cast<std::string>(obj.attr("dtype").attr("kind"));
+        if (kind != "i" && kind != "u" && kind != "f") {
+            throw std::invalid_argument(std::string(name) + " must be a real or integer numeric scalar (not bool/complex/str/object)");
+        }
+        is_float_0d_out = (kind == "f");
+        return obj.attr("item")();
+    }
+    return nb::borrow<nb::object>(obj);
+}
+
+inline std::int64_t checked_pylong_to_int64(PyObject* py_long, const char* name) {
+    int overflow = 0;
+    const long long v = PyLong_AsLongLongAndOverflow(py_long, &overflow);
+    if (overflow != 0) {
+        throw std::overflow_error(std::string(name) + " overflows signed 64-bit integer");
+    }
+    if (v == -1 && PyErr_Occurred()) {
+        throw nb::python_error();
+    }
+    return static_cast<std::int64_t>(v);
+}
+
+// Unified exact 64-bit integer conversion for Python `int` (and subclasses), NumPy integer scalars (`np.int8..64`,
+// `np.uint8..64`), 0D integer `np.ndarray`s (aligned or unaligned), and PEP-357 `__index__` integer objects (R1-A03).
+// Enforces 64-bit signed domain checks BEFORE any floating-point fallback; preserves custom `__index__` exceptions.
+inline bool try_read_exact_int64(nb::handle obj, std::int64_t& out, const char* name) {
+    PyObject* raw_ptr = obj.ptr();
+    if (PyBool_Check(raw_ptr)) {
+        throw std::invalid_argument(std::string(name) + " must be numeric, not bool");
+    }
+    if (PyLong_CheckExact(raw_ptr)) {
+        out = checked_pylong_to_int64(raw_ptr, name);
         return true;
     }
-    nb::module_ np = nb::module_::import_("numpy");
-    if (nb::isinstance(obj, np.attr("bool_"))) {
-        throw std::invalid_argument(std::string(name) + " must be numeric, not numpy.bool_");
+    if (PyFloat_CheckExact(raw_ptr)) {
+        return false;
     }
-    if (nb::isinstance(obj, np.attr("integer"))) {
-        nb::object py_int = obj.attr("item")();
-        int overflow = 0;
-        const long long v = PyLong_AsLongLongAndOverflow(py_int.ptr(), &overflow);
-        if (overflow != 0 || (v == -1 && PyErr_Occurred())) {
-            PyErr_Clear();
-            throw std::overflow_error(std::string(name) + " overflows signed 64-bit integer");
+    NpTypeHandles npt(nb::module_::import_("numpy"));
+    bool is_float_0d = false;
+    nb::object cur = unwrap_validated_scalar_or_0d(obj, npt, name, is_float_0d);
+    if (is_float_0d) {
+        return false;
+    }
+    PyObject* p = cur.ptr();
+    if (PyBool_Check(p) || nb::isinstance(cur, npt.bool_)) {
+        throw std::invalid_argument(std::string(name) + " must be numeric, not bool");
+    }
+    if (PyLong_Check(p)) {
+        out = checked_pylong_to_int64(p, name);
+        return true;
+    }
+    if (nb::isinstance(cur, npt.integer)) {
+        nb::object py_int = cur.attr("item")();
+        out = checked_pylong_to_int64(py_int.ptr(), name);
+        return true;
+    }
+    if (PyFloat_Check(p) || nb::isinstance(cur, npt.generic)) {
+        if (nb::isinstance(cur, npt.generic)) {
+            const std::string kind = nb::cast<std::string>(cur.attr("dtype").attr("kind"));
+            if (kind != "f" && kind != "i" && kind != "u") {
+                throw std::invalid_argument(std::string(name) + " must be a real or integer numeric scalar");
+            }
         }
-        out = static_cast<std::int64_t>(v);
+        return false;
+    }
+    if (PyIndex_Check(p)) {
+        nb::object idx_int = nb::steal(PyNumber_Index(p));
+        if (!idx_int.is_valid()) {
+            throw nb::python_error();
+        }
+        out = checked_pylong_to_int64(idx_int.ptr(), name);
         return true;
     }
     return false;
 }
 
-// Error-preserving, dtype-strict real scalar conversion:
-// - Strictly rejects bool, numpy.bool_, complex, numpy.complexfloating, str, bytes, and multi-element arrays.
+inline int read_exact_int32(nb::handle obj, const char* name) {
+    std::int64_t v = 0;
+    if (!try_read_exact_int64(obj, v, name)) {
+        throw std::invalid_argument(std::string(name) + " must be an integer");
+    }
+    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument(std::string(name) + " overflows 32-bit signed int");
+    }
+    return static_cast<int>(v);
+}
+
+// Error-preserving, dtype-strict real scalar conversion (unified with `unwrap_validated_scalar_or_0d`):
+// - Strictly rejects bool, numpy.bool_, 0D bool ndarray, complex, str, bytes, object, and >=1D arrays.
 // - Preserves ANY Python exception raised inside custom __float__() / __index__() (including KeyboardInterrupt!).
 inline double read_scalar_f64(nb::handle obj, const char* name) {
-    PyObject* ptr = obj.ptr();
-    if (PyBool_Check(ptr) || PyComplex_Check(ptr) || PyUnicode_Check(ptr) || PyBytes_Check(ptr)) {
+    PyObject* raw_ptr = obj.ptr();
+    if (PyBool_Check(raw_ptr) || PyComplex_Check(raw_ptr) ||
+        PyUnicode_Check(raw_ptr) || PyBytes_Check(raw_ptr) || PyByteArray_Check(raw_ptr)) {
         throw std::invalid_argument(std::string(name) + " must be a real scalar (not bool/complex/str/bytes)");
+    }
+    if (PyFloat_CheckExact(raw_ptr)) {
+        return PyFloat_AS_DOUBLE(raw_ptr);
+    }
+    if (PyLong_CheckExact(raw_ptr)) {
+        const double v = PyLong_AsDouble(raw_ptr);
+        if (v == -1.0 && PyErr_Occurred()) throw nb::python_error();
+        return v;
+    }
+    NpTypeHandles npt(nb::module_::import_("numpy"));
+    bool is_float_0d = false;
+    nb::object cur = unwrap_validated_scalar_or_0d(obj, npt, name, is_float_0d);
+    (void)is_float_0d;
+    PyObject* ptr = cur.ptr();
+    if (PyBool_Check(ptr) || nb::isinstance(cur, npt.bool_)) {
+        throw std::invalid_argument(std::string(name) + " must be a real scalar, not bool");
     }
     if (PyFloat_CheckExact(ptr)) {
         return PyFloat_AS_DOUBLE(ptr);
@@ -383,9 +476,8 @@ inline double read_scalar_f64(nb::handle obj, const char* name) {
         if (v == -1.0 && PyErr_Occurred()) throw nb::python_error();
         return v;
     }
-    nb::module_ np = nb::module_::import_("numpy");
-    if (nb::isinstance(obj, np.attr("generic"))) {
-        std::string kind = nb::cast<std::string>(obj.attr("dtype").attr("kind"));
+    if (nb::isinstance(cur, npt.generic)) {
+        const std::string kind = nb::cast<std::string>(cur.attr("dtype").attr("kind"));
         if (kind != "f" && kind != "i" && kind != "u") {
             throw std::invalid_argument(std::string(name) + " must be a real numeric scalar (not numpy.bool_/complex/str)");
         }
@@ -394,16 +486,6 @@ inline double read_scalar_f64(nb::handle obj, const char* name) {
         const double v = PyFloat_AS_DOUBLE(fobj);
         Py_DECREF(fobj);
         return v;
-    }
-    if (nb::isinstance(obj, np.attr("ndarray"))) {
-        if (nb::cast<int>(obj.attr("ndim")) != 0) {
-            throw std::invalid_argument(std::string(name) + " must be a 0D real scalar, not an array");
-        }
-        std::string kind = nb::cast<std::string>(obj.attr("dtype").attr("kind"));
-        if (kind != "f" && kind != "i" && kind != "u") {
-            throw std::invalid_argument(std::string(name) + " must be a real numeric scalar");
-        }
-        return read_scalar_f64(obj.attr("item")(), name);
     }
     // Custom Python objects implementing __float__ / __index__: preserve exact exception (including KeyboardInterrupt)!
     if (PyObject_HasAttrString(ptr, "__float__") || PyObject_HasAttrString(ptr, "__index__")) {
