@@ -241,7 +241,7 @@ jobs:
           print(f'wheel clean ({len(names)} entries):', [n for n in names if not n.startswith('libga-')])
           "
           python -m pip install --no-deps --force-reinstall /tmp/libga-wheel/libga-*.whl
-          python -c "import libga; assert libga.__version__ == '8.1.0'; print('libga', libga.__version__, 'OK')"
+          python -c "import libga; from benchmarks.v8_1.report import compute_headers_digest, compute_python_bindings_digest; from pathlib import Path; r = Path('.').resolve(); assert libga.__version__ == '8.1.0'; assert libga.__headers_digest__ == compute_headers_digest(r); assert libga.__python_bindings_digest__ == compute_python_bindings_digest(r); print('libga', libga.__version__, 'provenance OK:', libga.__source_tree_digest__[:16])"
           pytest -v /tmp/libga-sdist/libga-*/python/tests
 
   python-bindings-ubsan:

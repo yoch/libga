@@ -2506,7 +2506,7 @@ def main() -> None:
             raise SystemExit('R2-D01 strict qualification gate failed to flag missed target_phase factor_cancel!')
         print('[ACCEPTED] v8b_authentic_missed_target_phase_r2d01_g05_separation: PASS (auth=ACCEPT, strict_qual=FLAG)')
 
-    # === PART 8: 26 V8.1 PYTHON BINDINGS BENCHMARK MUTATIONS + 2 POSITIVE ACCEPTANCE TESTS ===
+    # === PART 8: 37 V8.1 PYTHON BINDINGS BENCHMARK MUTATIONS + 2 POSITIVE ACCEPTANCE TESTS ===
     import importlib.util as _ilu
     _v81_spec = _ilu.spec_from_file_location('_libga_v81_report', REPO / 'benchmarks/v8_1/report.py')
     if _v81_spec is None or _v81_spec.loader is None:
@@ -2747,6 +2747,136 @@ def main() -> None:
         p.write_text(p.read_text() + '\n<!-- tampered -->\n')
     expect_v81_rejected('v81_report_md_out_of_sync', mut_v81_md, 'out of sync with', check_md=True)
 
+    # 27. R1-B01 Negative Control #1: >4 simultaneous active worker evaluations in py_async_bimodal
+    def mut_v81_async_gt4_workers(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        for row in d['suite6_binding_runtime']['py_async_bimodal']:
+            if row['mode'] == 'async_tokens':
+                # Force first 5 events to overlap simultaneously on [1.0, 25.0] ms
+                for k in range(5):
+                    ev = row['events'][k]
+                    ev[2] = 0.5 + 0.01 * k
+                    ev[3] = 1.0
+                    ev[4] = 25.0
+                    ev[5] = 25.2
+                row['max_active_workers'] = 5
+                break
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b01_gt4_simultaneous_workers', mut_v81_async_gt4_workers, 'physical concurrency violation')
+
+    # 28. R1-B01 Negative Control #2: total elapsed_ms < last evaluation finish_ms / commit_ms
+    def mut_v81_async_elapsed_lt_finish(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        row = d['suite6_binding_runtime']['py_async_bimodal'][0]
+        max_fin = max(float(ev[4]) for ev in row['events'])
+        row['elapsed_ms'] = round(max(1.0, max_fin - 2.0), 3)
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b01_elapsed_lt_last_finish', mut_v81_async_elapsed_lt_finish, 'elapsed_ms')
+
+    # 29. R1-B01 Token state / try_tell / integrated inconsistency
+    def mut_v81_async_token_state_tamper(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        for row in d['suite6_binding_runtime']['py_async_bimodal']:
+            if row['mode'] == 'async_tokens':
+                row['events'][0][9] = 'cancelled'
+                break
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b01_token_state_mismatch', mut_v81_async_token_state_tamper, 'must be accepted/completed/integrated')
+
+    # 30. R1-B01 Post-deadline dispatch (dispatch_ms > T_ms)
+    def mut_v81_async_post_deadline_dispatch(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        for row in d['suite6_binding_runtime']['py_async_bimodal']:
+            if row['mode'] == 'async_tokens':
+                ev = row['events'][-1]
+                ev[2] = 121.0
+                ev[3] = 121.1
+                ev[4] = 142.0
+                ev[5] = 142.1
+                row['elapsed_ms'] = max(float(row['elapsed_ms']), 145.0)
+                break
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b01_post_deadline_dispatch', mut_v81_async_post_deadline_dispatch, 'post-deadline or negative dispatch')
+
+    # 31. R1-B02 Negative Control #3: 4 identical but mathematically incorrect GIL TSP scores
+    def mut_v81_gil_identical_wrong_scores(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        gil = d['suite6_binding_runtime']['gil_release_tsp_4x_a280_fixed_work']
+        gil['seq_scores'] = [9999.0] * 4
+        gil['par_scores'] = [9999.0] * 4
+        for rw in gil['seq_runs'] + gil['par_runs']:
+            rw['reported_score'] = 9999.0
+            rw['verified_score'] = 9999.0
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b02_identical_wrong_gil_scores', mut_v81_gil_identical_wrong_scores, 'recomputed a280 tour length')
+
+    # 32. R1-B02 Unequal work_consumed between sequential and parallel GIL runs with same tour score
+    def mut_v81_gil_unequal_work(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        gil = d['suite6_binding_runtime']['gil_release_tsp_4x_a280_fixed_work']
+        pr0 = gil['par_runs'][0]
+        pr0['work_consumed'] += 100
+        pr0['trajectory_sha256'] = _v81r.compute_gil_run_fingerprint(
+            pr0['seed'], pr0['work_consumed'], pr0['stats'], pr0['best_tour']
+        )
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b02_unequal_gil_work', mut_v81_gil_unequal_work, 'equal-work divergence')
+
+    # 33. R1-B03 Negative Control #4: 64-character non-hexadecimal extension_sha256
+    def mut_v81_nonhex_ext_sha(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['extension_sha256'] = 'z' * 64
+        d['provenance']['wheel_extension_sha256'] = 'z' * 64
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b03_nonhex_extension_sha256', mut_v81_nonhex_ext_sha, 'invalid 64-hex SHA-256')
+
+    # 34. R1-B03 Broken embedded compile-time source digest link in loaded binary
+    def mut_v81_broken_embedded_digest(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['provenance']['embedded_bindings_digest'] = 'a' * 64
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b03_embedded_bindings_digest_mismatch', mut_v81_broken_embedded_digest, 'embedded_bindings_digest in compiled _libga mismatch')
+
+    # 35. R1-B04 Intermediate evaluation-sequence trajectory divergence with identical final best score
+    def mut_v81_trajectory_step_tamper(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        ent = d['suite6_binding_runtime']['cpp_vs_py_parity']['bayesopt_hartmann6_100']
+        # Perturb an intermediate step that is not the global optimum while keeping final scores equal
+        for step in ent['eval_trace']:
+            if abs(float(step[1]) - float(ent['py_score'])) > 1e-3:
+                step[3] = 1e-3
+                ent['max_coord_abs_diff'] = 1e-3
+                break
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_r1b04_intermediate_trajectory_drift', mut_v81_trajectory_step_tamper, 'coordinate trajectory drift')
+
+    # 36. Sec. 4 Multi-repetition timing median tampered vs raw py_reps_ms
+    def mut_v81_timing_reps_median(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        ent = d['suite6_binding_runtime']['cpp_vs_py_parity']['bayesopt_hartmann6_100']
+        ent['py_ms'] = round(float(ent['py_ms']) + 5.0, 3)
+        ent['delta_us_per_eval'] = round((float(ent['py_ms']) - float(ent['cpp_ms'])) * 1000.0 / 100.0, 3)
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_sec4_timing_median_vs_reps_mismatch', mut_v81_timing_reps_median, 'py_ms median mismatch')
+
+    # 37. Sec. 4 Routing overshoot_ms tampered vs solve_ms - budget_ms
+    def mut_v81_vrptw_overshoot_tamper(sb: Path):
+        p = sb / 'benchmarks/v8_1/results.json'
+        d = json.loads(p.read_text())
+        d['suite5_vrptw'][0]['overshoot_ms'] = float(d['suite5_vrptw'][0]['overshoot_ms']) + 2.5
+        p.write_text(json.dumps(d))
+    expect_v81_rejected('v81_sec4_vrptw_overshoot_tamper', mut_v81_vrptw_overshoot_tamper, 'overshoot_ms formula mismatch')
+
     # Positive acceptance test 16 (V8.1): authentic 0/10 feasible constrained libga_cbo row MUST BE ACCEPTED!
     with tempfile.TemporaryDirectory() as td_raw:
         sb = make_v8_1_sandbox(Path(td_raw))
@@ -2786,7 +2916,7 @@ def main() -> None:
             raise SystemExit(f'Authentic suboptimal V8.1 TSP row wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v81_authentic_suboptimal_libga_tsp: PASS (integrity != forced wins)')
 
-    print('All 235 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b live + 2 frozen-tree guards + 26 V8.1 live) killed + 17 positive acceptance tests passed under python3 -O.')
+    print('All 246 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b live + 2 frozen-tree guards + 37 V8.1 live) killed + 17 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':
