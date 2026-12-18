@@ -718,3 +718,47 @@ def test_mutable_configs_snapshotted_under_gil_concurrent_and_reentrant():
     for t in mut_threads:
         t.join(timeout=5.0)
     assert not errors, f"Concurrent config mutation errors: {errors}"
+
+
+def test_compiled_extension_embedded_source_provenance():
+    """R1-B03: Compiled _libga binary must embed 64-hex SHA-256 digests of include/ and python/+pyproject.toml
+    both via __build_info__ attributes and as an inspectable .rodata stamp inside the shared library."""
+    import hashlib
+    from pathlib import Path
+    import libga._libga as _ext
+
+    bi = libga.__build_info__
+    assert isinstance(bi, dict)
+    for k in ("headers_digest", "python_bindings_digest", "source_tree_digest"):
+        val = bi[k]
+        assert isinstance(val, str) and len(val) == 64
+        assert all(c in "0123456789abcdef" for c in val), f"non-hex digest {k}={val!r}"
+
+    assert libga.__headers_digest__ == bi["headers_digest"]
+    assert libga.__python_bindings_digest__ == bi["python_bindings_digest"]
+    assert libga.__source_tree_digest__ == bi["source_tree_digest"]
+    exp_tree = hashlib.sha256(f"{bi['headers_digest']}:{bi['python_bindings_digest']}".encode("ascii")).hexdigest()
+    assert bi["source_tree_digest"] == exp_tree
+
+    # Verify the .rodata stamp is physically present inside the loaded shared library binary on disk
+    ext_bytes = Path(_ext.__file__).read_bytes()
+    stamp = f"LIBGA_V8_1_SOURCE_STAMP:{bi['headers_digest']}:{bi['python_bindings_digest']}:{bi['source_tree_digest']}"
+    assert bi["source_stamp"] == stamp
+    assert stamp.encode("ascii") in ext_bytes
+
+    # When running from a source tree / unpacked sdist containing include/ and pyproject.toml, verify live match!
+    root = Path(__file__).resolve().parents[2]
+    if (root / "include/ga/core.hpp").is_file() and (root / "pyproject.toml").is_file():
+        h_hdr = hashlib.sha256()
+        for p in sorted(x for x in (root / "include").rglob("*.hpp") if x.is_file()):
+            h_hdr.update(p.relative_to(root).as_posix().encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
+        assert bi["headers_digest"] == h_hdr.hexdigest()
+
+        h_py = hashlib.sha256()
+        py_files = [root / "pyproject.toml"]
+        py_dir = root / "python"
+        for pat in ("CMakeLists.txt", "src/*.hpp", "src/*.cpp", "libga/*.py", "libga/py.typed"):
+            py_files.extend(sorted(py_dir.glob(pat)))
+        for p in sorted({x for x in py_files if x.is_file()}):
+            h_py.update(p.relative_to(root).as_posix().encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
+        assert bi["python_bindings_digest"] == h_py.hexdigest()

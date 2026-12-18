@@ -49,11 +49,19 @@ from ._libga import (
     TspSolver,
     VrptwConfig,
     VrpTwSolver,
+    __build_info__,
+    __headers_digest__,
+    __python_bindings_digest__,
+    __source_tree_digest__,
     __version__,
 )
 
 __all__ = [
     "__version__",
+    "__build_info__",
+    "__headers_digest__",
+    "__python_bindings_digest__",
+    "__source_tree_digest__",
     "Objective",
     "Budget",
     "EngineConfig",
