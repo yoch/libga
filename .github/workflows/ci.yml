@@ -244,6 +244,34 @@ jobs:
           python -c "import libga; assert libga.__version__ == '8.1.0'; print('libga', libga.__version__, 'OK')"
           pytest -v /tmp/libga-sdist/libga-*/python/tests
 
+  python-bindings-ubsan:
+    name: Linux Python 3.12 Bindings UBSan (GCC -Werror, -fsanitize=undefined)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test and build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build numpy pytest
+
+      - name: Build wheel with UBSan (-fsanitize=undefined -fno-sanitize-recover=undefined) and run pytest
+        env:
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+        run: |
+          rm -rf /tmp/libga-ubsan-wheel
+          python -m build --wheel \
+            --config-setting=cmake.define.LIBGA_PYTHON_WERROR=ON \
+            "--config-setting=cmake.define.CMAKE_CXX_FLAGS=-fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" \
+            "--config-setting=cmake.define.CMAKE_SHARED_LINKER_FLAGS=-fsanitize=undefined" \
+            --outdir /tmp/libga-ubsan-wheel .
+          python -m pip install --no-deps --force-reinstall /tmp/libga-ubsan-wheel/libga-*.whl
+          pytest -v python/tests
+
   macos-optional:
     name: macOS AppleClang Release (-Werror, optional)
     if: github.event_name == 'workflow_dispatch' && inputs.run_macos != false

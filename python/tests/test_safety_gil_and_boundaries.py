@@ -1,6 +1,8 @@
+import collections
 import gc
 import math
 import signal
+import struct
 import time
 import threading
 import weakref
@@ -89,6 +91,147 @@ def test_noncontiguous_strided_fortran_endian_and_unaligned_inputs():
     scores = np.array([float(np.sum(X[i] ** 2)) for i in range(4)])
     bo.tell_batch(X_f, scores)
     assert bo.evaluations == 4
+
+
+def test_c_contiguous_but_unaligned_views_all_four_conversion_paths():
+    """R1-A01: C-contiguous views at +1..+7 byte offsets are NOT copied by np.ascontiguousarray()!
+    Exercises all 4 buffer conversion paths (read_1d_f64, read_2d_f64, unsigned read_i32, signed read_i32)
+    on C_CONTIGUOUS=True, ALIGNED=False views and checks bit-exact parity under UBSan."""
+    for offset in (1, 3, 5, 7):
+        # 1. Path 1: read_1d_f64 (bounds, BatchBayesOpt.tell, callback constraints/objectives)
+        lo_vals = (-2.5, -1.5, -0.5)
+        hi_vals = (2.5, 1.5, 0.5)
+        buf_lo = bytearray(offset + 8 * len(lo_vals))
+        buf_hi = bytearray(offset + 8 * len(hi_vals))
+        struct.pack_into("<3d", buf_lo, offset, *lo_vals)
+        struct.pack_into("<3d", buf_hi, offset, *hi_vals)
+        u_lo = np.frombuffer(memoryview(buf_lo)[offset:], dtype=np.float64)
+        u_hi = np.frombuffer(memoryview(buf_hi)[offset:], dtype=np.float64)
+        assert u_lo.flags["C_CONTIGUOUS"] and not u_lo.flags["ALIGNED"]
+        assert u_hi.flags["C_CONTIGUOUS"] and not u_hi.flags["ALIGNED"]
+
+        def unaligned_cons_cb(x: np.ndarray):
+            g_buf = bytearray(offset + 16)
+            struct.pack_into("<2d", g_buf, offset, float(x[0] - 0.5), float(-x[1] - 0.5))
+            g_view = np.frombuffer(memoryview(g_buf)[offset:], dtype=np.float64)
+            assert g_view.flags["C_CONTIGUOUS"] and not g_view.flags["ALIGNED"]
+            return float(np.sum(x ** 2)), g_view
+
+        c_un = libga.ConstrainedLShade(unaligned_cons_cb, u_lo, u_hi, num_constraints=2, seed=17)
+        c_al = libga.ConstrainedLShade(
+            lambda x: (float(np.sum(x ** 2)), np.array([float(x[0] - 0.5), float(-x[1] - 0.5)])),
+            np.array(lo_vals), np.array(hi_vals), num_constraints=2, seed=17,
+        )
+        c_un.run(libga.Budget(40))
+        c_al.run(libga.Budget(40))
+        assert c_un.best_score == c_al.best_score
+        np.testing.assert_array_equal(c_un.best, c_al.best)
+
+        # 2. Path 2: read_2d_f64 (TSP coords & BatchBayesOpt.tell_batch)
+        coords_ref = np.array([[0.0, 0.0], [3.0, 0.0], [3.0, 4.0], [0.0, 4.0]], dtype=np.float64)
+        buf_2d = bytearray(offset + coords_ref.nbytes)
+        buf_2d[offset:] = coords_ref.tobytes()
+        u_coords = np.frombuffer(memoryview(buf_2d)[offset:], dtype=np.float64).reshape(4, 2)
+        assert u_coords.flags["C_CONTIGUOUS"] and not u_coords.flags["ALIGNED"]
+        tsp_un = libga.TspSolver(u_coords, seed=9)
+        tsp_al = libga.TspSolver(coords_ref, seed=9)
+        tsp_un.run(libga.Budget(400))
+        tsp_al.run(libga.Budget(400))
+        assert tsp_un.best_score == tsp_al.best_score
+        np.testing.assert_array_equal(tsp_un.best, tsp_al.best)
+
+        # 3. Path 3: read_i32_from_validated UNSIGNED (uint64 1D tour & 2D PFSP matrix)
+        tour_u64_ref = np.array([0, 1, 2, 3], dtype=np.uint64)
+        buf_u64 = bytearray(offset + tour_u64_ref.nbytes)
+        buf_u64[offset:] = tour_u64_ref.tobytes()
+        u_tour_u64 = np.frombuffer(memoryview(buf_u64)[offset:], dtype=np.uint64)
+        assert u_tour_u64.flags["C_CONTIGUOUS"] and not u_tour_u64.flags["ALIGNED"]
+        assert math.isclose(tsp_un.evaluate(u_tour_u64), 14.0, rel_tol=1e-12)
+
+        pfsp_u64_ref = np.array([[5, 3, 7], [2, 8, 4], [6, 1, 9], [4, 5, 2]], dtype=np.uint64)
+        buf_pfsp_u = bytearray(offset + pfsp_u64_ref.nbytes)
+        buf_pfsp_u[offset:] = pfsp_u64_ref.tobytes()
+        u_pfsp_u64 = np.frombuffer(memoryview(buf_pfsp_u)[offset:], dtype=np.uint64).reshape(4, 3)
+        assert u_pfsp_u64.flags["C_CONTIGUOUS"] and not u_pfsp_u64.flags["ALIGNED"]
+        pf_u = libga.PfspSolver(u_pfsp_u64, seed=5)
+        pf_ref = libga.PfspSolver(pfsp_u64_ref.astype(np.int32), seed=5)
+        pf_u.run(libga.Budget(300))
+        pf_ref.run(libga.Budget(300))
+        assert pf_u.best_score == pf_ref.best_score
+
+        # Unsigned overflow check on C-contiguous unaligned uint64 view
+        ov_u64 = np.array([0, (1 << 31)], dtype=np.uint64)
+        buf_ov_u = bytearray(offset + ov_u64.nbytes)
+        buf_ov_u[offset:] = ov_u64.tobytes()
+        u_ov_u64 = np.frombuffer(memoryview(buf_ov_u)[offset:], dtype=np.uint64)
+        assert u_ov_u64.flags["C_CONTIGUOUS"] and not u_ov_u64.flags["ALIGNED"]
+        with pytest.raises(ValueError, match="overflows 32-bit signed int"):
+            libga.MaxSatSolver(2, [(1, u_ov_u64)])
+
+        # 4. Path 4: read_i32_from_validated SIGNED (int64 1D MaxSAT literals/tour & 2D GCP edges)
+        lits_i64_ref = np.array([1, -2, 3], dtype=np.int64)
+        buf_i64 = bytearray(offset + lits_i64_ref.nbytes)
+        buf_i64[offset:] = lits_i64_ref.tobytes()
+        u_lits_i64 = np.frombuffer(memoryview(buf_i64)[offset:], dtype=np.int64)
+        assert u_lits_i64.flags["C_CONTIGUOUS"] and not u_lits_i64.flags["ALIGNED"]
+        ms_un = libga.MaxSatSolver(3, [(None, u_lits_i64), (5, [1]), (2, [-3])], seed=3)
+        ms_un.run(libga.Budget(200))
+        assert ms_un.best_score.feasible()
+
+        edges_i64_ref = np.array([[0, 1], [1, 2], [2, 0]], dtype=np.int64)
+        buf_ed_i = bytearray(offset + edges_i64_ref.nbytes)
+        buf_ed_i[offset:] = edges_i64_ref.tobytes()
+        u_edges_i64 = np.frombuffer(memoryview(buf_ed_i)[offset:], dtype=np.int64).reshape(3, 2)
+        assert u_edges_i64.flags["C_CONTIGUOUS"] and not u_edges_i64.flags["ALIGNED"]
+        gcp_un = libga.GcpSolver(3, 3, u_edges_i64, seed=4)
+        gcp_un.run(libga.Budget(200))
+        assert gcp_un.best_score == 0.0
+
+
+def test_heterogeneous_sequences_strict_pre_coercion_validation():
+    """R1-A04: Python sequences mixing int/float with bool/numpy.bool_ (or int with float on integer inputs)
+    must be rejected BEFORE np.asarray() coerces booleans silently into numeric dtypes."""
+    # 1D real bounds mixing int/float and bool / np.bool_
+    with pytest.raises(ValueError, match="bool"):
+        libga.LShade(lambda x: 0.0, [0, False], [1, 1])
+    with pytest.raises(ValueError, match="bool"):
+        libga.LShade(lambda x: 0.0, [0.0, 0.0], [1.0, True])
+    with pytest.raises(ValueError, match="bool"):
+        libga.LShade(lambda x: 0.0, [0.0, np.bool_(False)], [1.0, 1.0])
+    with pytest.raises(ValueError, match="bool"):
+        libga.LShade(lambda x: 0.0, collections.UserList([0.0, True]), [1.0, 1.0])
+
+    # 2D real matrix mixing float and bool (e.g. TSP coords & BatchBayesOpt.tell_batch)
+    with pytest.raises(ValueError, match="bool"):
+        libga.TspSolver([[0.0, 0.0], [1.0, True], [2.0, 3.0]])
+    with pytest.raises(ValueError, match="bool"):
+        libga.TspSolver([np.array([0.0, 0.0]), np.array([True, False])])
+
+    bo = libga.BatchBayesOpt(None, [-1.0, -1.0], [1.0, 1.0], seed=1)
+    X = bo.ask(2)
+    with pytest.raises(ValueError, match="bool"):
+        bo.tell_batch([[float(X[0, 0]), True], [float(X[1, 0]), float(X[1, 1])]], [1.0, 2.0])
+    with pytest.raises(ValueError, match="bool"):
+        bo.tell_batch(X, [1.0, False])
+    bo.cancel_ask()
+
+    # 1D & 2D integer-only inputs mixing int with bool or float
+    with pytest.raises(ValueError, match="bool"):
+        libga.MaxSatSolver(2, [(1, [1, True])])
+    with pytest.raises(ValueError, match="bool"):
+        libga.MaxSatSolver(2, [(1, (1, np.bool_(False)))])
+    with pytest.raises(ValueError, match="float"):
+        libga.MaxSatSolver(2, [(1, [1, 2.0])])
+    with pytest.raises(ValueError, match="bool"):
+        libga.GcpSolver(4, 3, [(0, 1), (1, True)])
+    with pytest.raises(ValueError, match="bool"):
+        libga.PfspSolver([[1, 2], [3, False]])
+
+    # Self-referential / over-nested Python list rejected cleanly without infinite recursion
+    cyc = []
+    cyc.append(cyc)
+    with pytest.raises(ValueError):
+        libga.LShade(lambda x: 0.0, cyc, [1.0])
 
 
 def test_strict_dtype_bounds_overflow_and_maxsat_int64_precision():

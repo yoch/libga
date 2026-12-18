@@ -111,43 +111,158 @@ struct PyBudget {
     explicit PyBudget(ga::Budget b) : inner(std::move(b)) {}
 };
 
-// Validates dtype kind strictly BEFORE any numeric conversion, normalizes non-native endianness,
-// non-element byte strides, and unaligned buffers via np.ascontiguousarray(..., dtype=native).
-inline nb::object as_validated_raw_ndarray(nb::handle obj, const char* name, int expected_ndim, bool int_only) {
-    nb::module_ np = nb::module_::import_("numpy");
-    nb::object raw = np.attr("asarray")(obj);
-    const int ndim = nb::cast<int>(raw.attr("ndim"));
-    if (ndim != expected_ndim) {
-        throw std::invalid_argument(std::string(name) + " must be a " + std::to_string(expected_ndim) + "D array");
-    }
-    std::string kind = nb::cast<std::string>(raw.attr("dtype").attr("kind"));
+// Cached per-call NumPy type handles avoiding repeated attribute lookups during recursive sequence checks.
+struct NpTypeHandles {
+    nb::module_ np;
+    nb::object ndarray;
+    nb::object generic;
+    nb::object bool_;
+    nb::object integer;
+    nb::object floating;
+    nb::object complexfloating;
+
+    explicit NpTypeHandles(nb::module_ m) :
+        np(std::move(m)),
+        ndarray(np.attr("ndarray")),
+        generic(np.attr("generic")),
+        bool_(np.attr("bool_")),
+        integer(np.attr("integer")),
+        floating(np.attr("floating")),
+        complexfloating(np.attr("complexfloating")) {}
+};
+
+inline void check_dtype_kind(const std::string& kind, const char* name, bool int_only) {
     if (int_only) {
         if (kind != "i" && kind != "u") {
             throw std::invalid_argument(std::string(name) + " must contain integer values (not bool/float/object)");
         }
-        return raw;
+        return;
     }
     if (kind != "f" && kind != "i" && kind != "u") {
         throw std::invalid_argument(std::string(name) + " must contain real numeric values (not bool/string/complex/object)");
     }
+}
+
+// Contract (R1-A04): strict pre-coercion element validation on Python sequences before np.asarray().
+// Rejects `bool` / `numpy.bool_`, `complex`, `str` / `bytes`, and (when `int_only`) `float` / `numpy.floating`
+// even inside heterogeneous sequences such as `[1, True]` or `[[0.0, 0.0], [1.0, False]]` where `np.asarray()`
+// would otherwise coerce booleans silently to integers/floats. Homogeneous `np.ndarray` inputs take an O(1) fast path.
+inline void validate_initial_elements(nb::handle cur, const NpTypeHandles& npt, const char* name,
+                                      int expected_ndim, bool int_only, int depth = 0) {
+    PyObject* p = cur.ptr();
+    if (PyBool_Check(p) || nb::isinstance(cur, npt.bool_)) {
+        throw std::invalid_argument(std::string(name) + " must not contain boolean values");
+    }
+    if (PyUnicode_Check(p) || PyBytes_Check(p) || PyByteArray_Check(p)) {
+        throw std::invalid_argument(std::string(name) + " must contain numeric values (not str/bytes)");
+    }
+    if (PyComplex_Check(p) || nb::isinstance(cur, npt.complexfloating)) {
+        throw std::invalid_argument(std::string(name) + " must contain real numeric values (not complex)");
+    }
+    if (int_only && (PyFloat_Check(p) || nb::isinstance(cur, npt.floating))) {
+        throw std::invalid_argument(std::string(name) + " must contain integer values (not float)");
+    }
+    if (nb::isinstance(cur, npt.ndarray)) {
+        const std::string kind = nb::cast<std::string>(cur.attr("dtype").attr("kind"));
+        check_dtype_kind(kind, name, int_only);
+        return;
+    }
+    if (nb::isinstance(cur, npt.generic)) {
+        const std::string kind = nb::cast<std::string>(cur.attr("dtype").attr("kind"));
+        check_dtype_kind(kind, name, int_only);
+        return;
+    }
+    if (PyLong_Check(p) || PyFloat_Check(p)) {
+        return;
+    }
+    if (PyList_Check(p) || PyTuple_Check(p)) {
+        if (depth >= expected_ndim) {
+            throw std::invalid_argument(std::string(name) + " must be a " + std::to_string(expected_ndim) + "D array");
+        }
+        const Py_ssize_t len = PySequence_Fast_GET_SIZE(p);
+        PyObject** items = PySequence_Fast_ITEMS(p);
+        for (Py_ssize_t i = 0; i < len; ++i) {
+            validate_initial_elements(items[i], npt, name, expected_ndim, int_only, depth + 1);
+        }
+        return;
+    }
+    // Generic non-buffer, non-__array__ Python sequences (e.g., collections.UserList)
+    if (!PyMemoryView_Check(p) && !PyObject_CheckBuffer(p) &&
+        !PyObject_HasAttrString(p, "__array__") && !PyObject_HasAttrString(p, "__dlpack__") &&
+        PySequence_Check(p)) {
+        if (depth >= expected_ndim) {
+            throw std::invalid_argument(std::string(name) + " must be a " + std::to_string(expected_ndim) + "D array");
+        }
+        const Py_ssize_t len = PySequence_Size(p);
+        if (len < 0) {
+            throw nb::python_error();
+        }
+        for (Py_ssize_t i = 0; i < len; ++i) {
+            nb::object item = nb::steal(PySequence_GetItem(p, i));
+            if (!item.is_valid()) {
+                throw nb::python_error();
+            }
+            validate_initial_elements(item, npt, name, expected_ndim, int_only, depth + 1);
+        }
+    }
+}
+
+// Validates initial sequence elements (R1-A04) AND resulting ndarray shape + dtype kind strictly BEFORE numeric reads.
+inline nb::object as_validated_raw_ndarray(nb::handle obj, const NpTypeHandles& npt,
+                                           const char* name, int expected_ndim, bool int_only) {
+    validate_initial_elements(obj, npt, name, expected_ndim, int_only, 0);
+    nb::object raw = npt.np.attr("asarray")(obj);
+    const int ndim = nb::cast<int>(raw.attr("ndim"));
+    if (ndim != expected_ndim) {
+        throw std::invalid_argument(std::string(name) + " must be a " + std::to_string(expected_ndim) + "D array");
+    }
+    const std::string kind = nb::cast<std::string>(raw.attr("dtype").attr("kind"));
+    check_dtype_kind(kind, name, int_only);
     return raw;
 }
 
-inline std::vector<double> read_1d_f64(nb::handle obj, const char* name, bool require_finite = true) {
-    nb::object raw = as_validated_raw_ndarray(obj, name, 1, false);
-    nb::module_ np = nb::module_::import_("numpy");
-    // Native-endian, aligned, C-contiguous float64 buffer (handles >f8, unaligned/byte-strided views safely).
-    nb::object c_arr = np.attr("ascontiguousarray")(raw, nb::arg("dtype") = np.attr("dtype")("=f8"));
-    auto arr = nb::cast<nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(c_arr);
-    const std::size_t n = arr.shape(0);
-    const double* ptr = arr.data();
-    std::vector<double> out(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const double v = ptr[i];
-        if (require_finite && !std::isfinite(v)) {
-            throw std::invalid_argument(std::string(name) + " must contain only finite numbers");
+// Guarantees BOTH C-contiguity AND native hardware alignment via `np.require(..., requirements=("C", "A"))`,
+// then copies from an untyped `const void*` DLPack buffer via `std::memcpy` into an aligned `std::vector<T>` (R1-A01).
+// Never forms or dereferences a potentially misaligned typed `const T*` pointer in C++17 (100% UBSan-clean).
+template<class T>
+inline std::vector<T> copy_aligned_contiguous_buffer(const NpTypeHandles& npt, nb::handle raw,
+                                                     const char* dtype_code, std::size_t expected_total,
+                                                     const char* name) {
+    nb::object req = npt.np.attr("require")(
+        raw,
+        nb::arg("dtype") = npt.np.attr("dtype")(dtype_code),
+        nb::arg("requirements") = nb::make_tuple("C", "A")
+    );
+    nb::object flags = req.attr("flags");
+    if (!nb::cast<bool>(flags["C_CONTIGUOUS"]) || !nb::cast<bool>(flags["ALIGNED"])) {
+        throw std::invalid_argument(std::string(name) + " failed C_CONTIGUOUS + ALIGNED normalization");
+    }
+    auto view = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(req);
+    if (view.size() != expected_total || view.itemsize() != sizeof(T)) {
+        throw std::invalid_argument(std::string(name) + " buffer size/itemsize mismatch during normalization");
+    }
+    std::vector<T> out(expected_total);
+    if (expected_total > 0) {
+        const void* src_ptr = view.data();
+        if (src_ptr == nullptr) {
+            throw std::invalid_argument(std::string(name) + " has null buffer pointer");
         }
-        out[i] = v;
+        std::memcpy(out.data(), src_ptr, expected_total * sizeof(T));
+    }
+    return out;
+}
+
+inline std::vector<double> read_1d_f64(nb::handle obj, const char* name, bool require_finite = true) {
+    NpTypeHandles npt(nb::module_::import_("numpy"));
+    nb::object raw = as_validated_raw_ndarray(obj, npt, name, 1, false);
+    const std::size_t n = nb::cast<std::size_t>(nb::cast<nb::tuple>(raw.attr("shape"))[0]);
+    std::vector<double> out = copy_aligned_contiguous_buffer<double>(npt, raw, "=f8", n, name);
+    if (require_finite) {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(out[i])) {
+                throw std::invalid_argument(std::string(name) + " must contain only finite numbers");
+            }
+        }
     }
     return out;
 }
@@ -155,49 +270,43 @@ inline std::vector<double> read_1d_f64(nb::handle obj, const char* name, bool re
 inline std::vector<double> read_2d_f64(nb::handle obj, const char* name,
                                        std::size_t& rows_out, std::size_t& cols_out,
                                        bool require_finite = true) {
-    nb::object raw = as_validated_raw_ndarray(obj, name, 2, false);
+    NpTypeHandles npt(nb::module_::import_("numpy"));
+    nb::object raw = as_validated_raw_ndarray(obj, npt, name, 2, false);
     nb::tuple shp = nb::cast<nb::tuple>(raw.attr("shape"));
     rows_out = nb::cast<std::size_t>(shp[0]);
     cols_out = nb::cast<std::size_t>(shp[1]);
     const std::size_t total = checked_mul_sz(rows_out, cols_out, name);
-    nb::module_ np = nb::module_::import_("numpy");
-    nb::object c_arr = np.attr("ascontiguousarray")(raw, nb::arg("dtype") = np.attr("dtype")("=f8"));
-    auto arr = nb::cast<nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>>(c_arr);
-    const double* ptr = arr.data();
-    std::vector<double> out(total);
-    for (std::size_t i = 0; i < total; ++i) {
-        const double v = ptr[i];
-        if (require_finite && !std::isfinite(v)) {
-            throw std::invalid_argument(std::string(name) + " must contain only finite numbers");
+    std::vector<double> out = copy_aligned_contiguous_buffer<double>(npt, raw, "=f8", total, name);
+    if (require_finite) {
+        for (std::size_t i = 0; i < total; ++i) {
+            if (!std::isfinite(out[i])) {
+                throw std::invalid_argument(std::string(name) + " must contain only finite numbers");
+            }
         }
-        out[i] = v;
     }
     return out;
 }
 
-inline std::vector<int> read_i32_from_validated(nb::object raw, const char* name, std::size_t total) {
-    nb::module_ np = nb::module_::import_("numpy");
-    std::string kind = nb::cast<std::string>(raw.attr("dtype").attr("kind"));
+inline std::vector<int> read_i32_from_validated(const NpTypeHandles& npt, nb::object raw,
+                                                const char* name, std::size_t total) {
+    const std::string kind = nb::cast<std::string>(raw.attr("dtype").attr("kind"));
     std::vector<int> out(total);
     if (kind == "u") {
-        // Unsigned path: normalize to native uint64 and range-check BEFORE converting to signed int!
-        nb::object u_arr = np.attr("ascontiguousarray")(raw, nb::arg("dtype") = np.attr("dtype")("=u8"));
-        auto arr = nb::cast<nb::ndarray<const std::uint64_t, nb::c_contig, nb::device::cpu>>(u_arr);
-        const std::uint64_t* ptr = arr.data();
+        // Unsigned path: normalize to aligned native uint64 and range-check BEFORE converting to signed int!
+        std::vector<std::uint64_t> buf = copy_aligned_contiguous_buffer<std::uint64_t>(npt, raw, "=u8", total, name);
         const std::uint64_t max_i = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
         for (std::size_t i = 0; i < total; ++i) {
-            if (ptr[i] > max_i) {
+            if (buf[i] > max_i) {
                 throw std::invalid_argument(std::string(name) + " unsigned entry overflows 32-bit signed int");
             }
-            out[i] = static_cast<int>(ptr[i]);
+            out[i] = static_cast<int>(buf[i]);
         }
         return out;
     }
-    nb::object i_arr = np.attr("ascontiguousarray")(raw, nb::arg("dtype") = np.attr("dtype")("=i8"));
-    auto arr = nb::cast<nb::ndarray<const std::int64_t, nb::c_contig, nb::device::cpu>>(i_arr);
-    const std::int64_t* ptr = arr.data();
+    // Signed path: normalize to aligned native int64 and range-check BEFORE converting to signed int!
+    std::vector<std::int64_t> buf = copy_aligned_contiguous_buffer<std::int64_t>(npt, raw, "=i8", total, name);
     for (std::size_t i = 0; i < total; ++i) {
-        const std::int64_t v = ptr[i];
+        const std::int64_t v = buf[i];
         if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
             throw std::invalid_argument(std::string(name) + " entry overflows 32-bit signed int");
         }
@@ -207,19 +316,21 @@ inline std::vector<int> read_i32_from_validated(nb::object raw, const char* name
 }
 
 inline std::vector<int> read_1d_i32(nb::handle obj, const char* name) {
-    nb::object raw = as_validated_raw_ndarray(obj, name, 1, true);
+    NpTypeHandles npt(nb::module_::import_("numpy"));
+    nb::object raw = as_validated_raw_ndarray(obj, npt, name, 1, true);
     const std::size_t n = nb::cast<std::size_t>(nb::cast<nb::tuple>(raw.attr("shape"))[0]);
-    return read_i32_from_validated(std::move(raw), name, n);
+    return read_i32_from_validated(npt, std::move(raw), name, n);
 }
 
 inline std::vector<int> read_2d_i32(nb::handle obj, const char* name,
                                     std::size_t& rows_out, std::size_t& cols_out) {
-    nb::object raw = as_validated_raw_ndarray(obj, name, 2, true);
+    NpTypeHandles npt(nb::module_::import_("numpy"));
+    nb::object raw = as_validated_raw_ndarray(obj, npt, name, 2, true);
     nb::tuple shp = nb::cast<nb::tuple>(raw.attr("shape"));
     rows_out = nb::cast<std::size_t>(shp[0]);
     cols_out = nb::cast<std::size_t>(shp[1]);
     const std::size_t total = checked_mul_sz(rows_out, cols_out, name);
-    return read_i32_from_validated(std::move(raw), name, total);
+    return read_i32_from_validated(npt, std::move(raw), name, total);
 }
 
 // Preserves exact 64-bit integer semantics for BOTH Python int and NumPy integer scalars (e.g. np.int64, np.uint64)
