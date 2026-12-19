@@ -141,6 +141,7 @@ private:
     bool integer_distances_ = false;
     bool all_coincident_ = false;
     double hk_bound_ = 0.0;
+    bool hk_bound_valid_ = false; // True iff hk_bound_ comes from a 1-tree on the complete graph (dense Held-Karp)
     std::uint64_t instance_id_ = next_instance_id();
     SparseBuildStats sparse_stats_{};
 #endif
@@ -1224,24 +1225,30 @@ private:
 
         const double W0 = eval_1tree(pi, false);
         if (!std::isfinite(W0) || W0 <= 1e-12) return;
-        double best_W = W0;
+        double best_W = W0, cur_W = W0;
         const int max_it = (n_ > 4000) ? 6 : ((n_ > 1500) ? 10 : 18);
         double step = W0 / (2.0 * double(n_));
         for (int it = 0; it < max_it; ++it) {
+            // `deg` describes the 1-tree of the current `pi`: if it is already a tour, keep that exact `pi`
+            // (checked BEFORE the subgradient step, like the dense ascent).
             bool all_two = true;
+            for (int i = 0; i < n_ && all_two; ++i) all_two = (deg[static_cast<std::size_t>(i)] == 2);
+            if (all_two) {
+                if (cur_W >= best_W) { best_W = cur_W; best_pi = pi; }
+                break;
+            }
             double mean = 0.0;
             for (int i = 0; i < n_; ++i) {
                 const int v = deg[static_cast<std::size_t>(i)] - 2;
-                if (v != 0) all_two = false;
                 pi[static_cast<std::size_t>(i)] += step * (0.7 * double(v) + 0.3 * double(last_v[static_cast<std::size_t>(i)]));
                 last_v[static_cast<std::size_t>(i)] = v;
                 mean += pi[static_cast<std::size_t>(i)];
             }
-            if (all_two) { best_pi = pi; break; }
             mean /= double(n_);
             for (double& x : pi) x -= mean;
             const double W = eval_1tree(pi, false);
             if (!std::isfinite(W)) break;
+            cur_W = W;
             if (W > best_W) { best_W = W; best_pi = pi; }
             if (it == max_it / 2 || it == (3 * max_it) / 4) step *= 0.5;
         }
@@ -1250,6 +1257,7 @@ private:
             best_W = eval_1tree(best_pi, true);
         }
         hk_bound_ = best_W;
+        hk_bound_valid_ = false; // 1-tree restricted to the sparse candidate graph: NOT a proven lower bound
         sparse_stats_.hk_edges = static_cast<int>(m_edges);
         sparse_stats_.hk_1tree_bound = best_W;
 
@@ -1453,6 +1461,7 @@ private:
         if (one_tree(best_pi) < W0) { std::fill(best_pi.begin(), best_pi.end(), 0.0); one_tree(best_pi); }
 #ifndef GA_CODINGAME
         hk_bound_ = std::max(W0, best_W);
+        hk_bound_valid_ = true;
 #endif
         std::vector<int> head(n_, -1), to(2 * n_), nxt(2 * n_);
         std::vector<double> wgt(2 * n_);
@@ -2025,7 +2034,12 @@ public:
     bool is_sparse() const noexcept { return !dense_; }
     std::uint64_t instance_id() const noexcept { return instance_id_; }
     SparseBuildStats const& sparse_build_stats() const noexcept { return sparse_stats_; }
+    // Weight of the best Held-Karp 1-tree found during candidate construction (0 if none was built).
+    // Dense mode: a proven lower bound on the optimal tour (one_tree_bound_valid() == true).
+    // Sparse mode (`sparse_alpha_candidates`): the 1-tree is restricted to the sparse candidate graph, so the value
+    // is only a quality estimate and may EXCEED the optimal tour (one_tree_bound_valid() == false).
     double one_tree_bound() const noexcept { return hk_bound_; }
+    bool one_tree_bound_valid() const noexcept { return hk_bound_valid_; }
     int num_neighbours() const noexcept { return k_; }
     int num_alpha_neighbours() const noexcept { return ka_; }
     int neighbour_city(int u, int q) const noexcept { return near_[std::size_t(u) * k_ + q].city; }

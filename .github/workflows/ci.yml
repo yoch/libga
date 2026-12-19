@@ -29,13 +29,13 @@ jobs:
             cxx_flags: "-Werror"
             linker_flags: ""
             run_validate: true
-          - name: Linux Clang Release (-Werror)
+          - name: Linux Clang Release (-Werror, AVX2+FMA)
             os: ubuntu-latest
             cc: clang
             cxx: clang++
             build_type: Release
             sanitize: "OFF"
-            cxx_flags: "-Werror"
+            cxx_flags: "-Werror -mavx2 -mfma"
             linker_flags: ""
             run_validate: false
           - name: Linux Clang Debug (-Werror)

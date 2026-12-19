@@ -17,6 +17,7 @@
 #include "problems/tsp.hpp"
 #include "problems/vrptw.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <numeric>
@@ -1609,6 +1610,7 @@ void v8_2_maxsat_tests() {
         }
         const problems::MaxSat ms(n, cls);
         auto ws = ms.make_workspace();
+        auto fresh = ms.make_workspace();
         std::vector<int> x(n);
         for (int i = 0; i < n; ++i) x[i] = int(rng.next() & 1);
         const auto a0 = ga::alloc::current();
@@ -1620,8 +1622,23 @@ void v8_2_maxsat_tests() {
             CHECK(ws.cur_cost.hard_unsat == exact.hard_unsat);
             if (mode == 0) CHECK(ws.cur_cost.soft_unsat_int == exact.soft_unsat_int);
             else CHECK(std::abs(ws.cur_cost.soft_unsat - exact.soft_unsat) <= 1e-11 * std::max(1.0, exact.soft_unsat));
+            // Incremental sat_count / sat_xor / flip gains must match a from-scratch local state (the O(1)
+            // sat_xor critical-literal recovery is what feeds these gains).
+            CHECK(ms.init_local_state({x.data(), std::size_t(n)}, fresh));
+            CHECK(ws.sat_count == fresh.sat_count && ws.sat_xor == fresh.sat_xor);
+            CHECK(ws.hard_gain == fresh.hard_gain);
+            if (mode == 0) CHECK(ws.soft_gain_int == fresh.soft_gain_int);
+            else for (int i = 0; i < n; ++i)
+                CHECK(std::abs(ws.soft_gain[std::size_t(i)] - fresh.soft_gain[std::size_t(i)]) <= 1e-10 * (1.0 + std::abs(fresh.soft_gain[std::size_t(i)])));
         }
         CHECK(ga::alloc::current() == a0);
+    }
+
+    // 1b. V8.1 positional aggregate initialization of MaxSatConfig stays source-compatible (new fields appended last).
+    {
+        const problems::MaxSatConfig legacy{false, 0.25, 7, 128, 0.05};
+        CHECK(!legacy.partition_crossover && legacy.walk_noise == 0.25 && legacy.tabu_tenure == 7 &&
+              legacy.max_flips == 128 && legacy.mutation == 0.05 && legacy.px_exact_block_limit == 0);
     }
 
     // 2. Opt-in px_exact_block_limit finds strictly better non-parent sub-block truth assignment with zero allocations
@@ -1700,13 +1717,17 @@ void v8_2_maxsat_tests() {
 
 void v8_2_qap_tests() {
     ga::Random rng(202602);
-    // 1. Branchless AVX2 update_delta_after_swap exact parity on n=37 (non-multiple of 4) symmetric & asymmetric
-    for (int sym = 0; sym < 2; ++sym) {
+    // 1. Branchless AVX2 update_delta_after_swap exact parity on n=37 (non-multiple of 4): symmetric integer,
+    //    asymmetric quarter-integer, and asymmetric real-valued matrices with non-zero diagonals (sym == 2).
+    for (int sym = 0; sym < 3; ++sym) {
         const int n = 37;
         std::vector<double> F(std::size_t(n) * n, 0.0), D(std::size_t(n) * n, 0.0);
         for (int i = 0; i < n; ++i) {
             for (int j = 0; j < n; ++j) {
-                if (sym) {
+                if (sym == 2) {
+                    F[i * n + j] = 40.0 * rng.unit() - 10.0;
+                    D[i * n + j] = 25.0 * rng.unit() + (i == j ? 3.0 : 0.0);
+                } else if (sym) {
                     if (i < j) {
                         F[i * n + j] = F[j * n + i] = double(rng.index(40));
                         D[i * n + j] = D[j * n + i] = double(1 + rng.index(50));
@@ -1736,7 +1757,7 @@ void v8_2_qap_tests() {
             for (int i = 0; i < n; ++i) {
                 for (int j = i + 1; j < n; ++j) {
                     const double exact = qap.swap_delta({perm.data(), std::size_t(n)}, i, j);
-                    CHECK(std::abs(ws.delta[std::size_t(i) * n + j] - exact) < 1e-8);
+                    CHECK(std::abs(ws.delta[std::size_t(i) * n + j] - exact) < 1e-8 * (1.0 + std::abs(exact)));
                 }
             }
         }
@@ -1866,6 +1887,40 @@ void v8_2_continuous_tests() {
         CHECK(pol.best_score() < before_polish && pol.best_score() < 1e-12);
         CHECK(pol.best_score() * 1e4 < lsh_only.best_score());
     }
+
+    // 3. PowellPolisher is resumable: a work budget split across many run() calls (including slices of 1, which
+    //    interrupt every line search) yields a bit-identical trajectory, evaluation count and best point.
+    {
+        ga::real::PowellPolisher<AnisoRosen6> single(aros);
+        ga::Budget b_single(900);
+        single.run(b_single);
+        for (std::uint64_t chunk : {1ULL, 3ULL, 7ULL, 50ULL, 333ULL}) {
+            ga::real::PowellPolisher<AnisoRosen6> split(aros);
+            const auto a0 = ga::alloc::current();
+            ga::Budget total(900);
+            while (!total.stopped()) {
+                ga::Budget part = total.slice(chunk);
+                split.run(part);
+                total.absorb(part);
+                if (split.converged()) break;
+            }
+            CHECK(ga::alloc::current() == a0);
+            CHECK(split.evaluations == single.evaluations);
+            CHECK(split.best_score() == single.best_score());
+            for (std::size_t i = 0; i < 6; ++i) CHECK(split.best()[i] == single.best()[i]);
+        }
+        // A finished round consumes no further budget until seed_from() starts a new one.
+        ga::real::PowellPolisher<AnisoRosen6> conv(aros);
+        ga::Budget big(1000000);
+        conv.run(big);
+        CHECK(conv.converged() && big.work < 1000000);
+        const std::uint64_t used = conv.evaluations;
+        ga::Budget again(1000);
+        conv.run(again);
+        CHECK(conv.evaluations == used && again.work == 0);
+        conv.seed_from(conv.best(), conv.best_score());
+        CHECK(!conv.converged());
+    }
 }
 
 
@@ -1885,6 +1940,8 @@ void v8_2_sparse_alpha_tsp_tests() {
         const problems::Tsp tsp_ref(pts, false, cfg_ref);
         const problems::Tsp tsp_fast(pts, false, cfg_fast);
         CHECK(tsp_fast.one_tree_bound() > 0.0);
+        CHECK(tsp_ref.one_tree_bound_valid());   // dense Held-Karp 1-tree on the complete graph: proven lower bound
+        CHECK(!tsp_fast.one_tree_bound_valid()); // sparse candidate-graph 1-tree: estimate only
         CHECK(std::abs(tsp_fast.one_tree_bound() - tsp_ref.one_tree_bound()) <= 0.025 * tsp_ref.one_tree_bound());
 
         int top1_matches = 0;
@@ -1904,7 +1961,7 @@ void v8_2_sparse_alpha_tsp_tests() {
         ga::Budget b_chk(50000);
         e_chk.run(b_chk);
         CHECK(ga::alloc::current() == a0);
-        CHECK(tsp_fast.one_tree_bound() <= e_chk.best_score());
+        CHECK(tsp_ref.one_tree_bound() <= e_chk.best_score());
     }
 
     // 2. Truly sparse N=2100 (> DENSE_LIMIT=2000) multi-cluster cloud with sparse_alpha_candidates=true:
@@ -1937,7 +1994,7 @@ void v8_2_sparse_alpha_tsp_tests() {
         ga::Budget bg(15000);
         eng.run(bg);
         CHECK(ga::alloc::current() == a0);
-        CHECK(stsp.valid(eng.best()) && stsp.one_tree_bound() <= eng.best_score());
+        CHECK(stsp.valid(eng.best()) && !stsp.one_tree_bound_valid());
     }
 }
 
@@ -1997,6 +2054,53 @@ void v8_2_parallel_island_tests() {
         CHECK(ptsp.has_best() && tsp.valid(ptsp.best(), tws));
         CHECK(std::abs(ptsp.best_score() - tsp.evaluate(ptsp.best())) < 1e-8);
         CHECK(bt.work > 0);
+    }
+
+    // 2. islands == 1 is deterministic under a fixed work Budget (documented contract; islands > 1 is not).
+    {
+        ga::ParallelIslandConfig c1;
+        c1.islands = 1;
+        c1.migration_work = 3000;
+        c1.base.population = 12;
+        ga::ParallelIslandEngine<problems::MaxSat> a(ms, 5, c1), b(ms, 5, c1);
+        ga::Budget ba(40000), bb(40000);
+        a.run(ba);
+        b.run(bb);
+        CHECK(ba.work == bb.work && a.stats.children == b.stats.children);
+        CHECK(a.best_score() == b.best_score());
+        for (std::size_t i = 0; i < a.best().size; ++i) CHECK(a.best()[i] == b.best()[i]);
+    }
+
+    // 3. An exception thrown inside a worker island propagates to the caller after every thread has joined.
+    {
+        struct ThrowingProblem {
+            mutable std::atomic<long> calls{0};
+            std::size_t size() const noexcept { return 16; }
+            void initialize(ga::View<int> x, ga::Random& r, std::size_t) const { for (auto& g : x) g = int(r.next() & 1); }
+            double evaluate(ga::View<const int> x) const {
+                if (++calls == 5000) throw std::runtime_error("v8.2 island failure");
+                double s = 0.0;
+                for (int g : x) s += g;
+                return s;
+            }
+            void crossover(ga::View<const int> p, ga::View<const int> q, ga::View<int> out, ga::Random& r, ga::Budget&) const {
+                for (std::size_t i = 0; i < out.size; ++i) out[i] = (r.next() & 1) ? p[i] : q[i];
+            }
+            void mutate(ga::View<int> out, ga::Random& r) const { out[r.index(out.size)] ^= 1; }
+        } thrower;
+        ga::ParallelIslandConfig ce;
+        ce.islands = 4;
+        ce.migration_work = 500;
+        ce.base.population = 8;
+        ga::ParallelIslandEngine<ThrowingProblem> pe(thrower, 3, ce);
+        ga::Budget be(1000000);
+        bool caught = false;
+        try {
+            pe.run(be);
+        } catch (std::runtime_error const& e) {
+            caught = std::string(e.what()) == "v8.2 island failure";
+        }
+        CHECK(caught);
     }
 }
 

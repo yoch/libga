@@ -92,11 +92,12 @@ struct MaxSatPxResult {
 
 struct MaxSatConfig {
     bool partition_crossover = true;
-    int px_exact_block_limit = 0; // Optional exact 2^k sub-block DP cap inside PX (0 => strict {A, B} component choice, max 12)
     double walk_noise = 0.30;
     int tabu_tenure = 5;
     int max_flips = 256;
     double mutation = 0.02;
+    // V8.2 (appended last to keep positional aggregate initialization of V8.1 fields source-compatible):
+    int px_exact_block_limit = 0; // Optional exact 2^k sub-block DP cap inside PX (0 => strict {A, B} component choice, max 12)
 };
 
 // Gray-box Partial Weighted MAX-kSAT & Max-Cut adapter (ga::Objective::minimize MaxSatCost):

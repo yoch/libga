@@ -1187,13 +1187,18 @@ public:
 
 struct ParallelIslandConfig {
     std::size_t islands = 4;              // Number of concurrent worker islands (>= 1)
-    std::uint64_t migration_work = 65536; // Work slice per island between asynchronous ring mailbox polls
+    std::uint64_t migration_work = 400000; // Work slice per island between asynchronous ring mailbox polls
+                                           // (same default as IslandConfig: small slices truncate local search)
     double migration_seconds = 0.010;     // Wall-clock slice cap (seconds) for timed Budgets
     Config base = {};
     bool heterogeneous = true;            // Alternate crowding-exploitation and diversity-exploration islands
 };
 
 // Native C++17 multi-threaded asynchronous ring-mailbox island orchestrator.
+// DETERMINISM: unlike Engine and IslandEngine, results are NOT reproducible for islands > 1, even under a fixed
+// work Budget and a fixed seed: islands claim work slices from a shared atomic counter and read migrants
+// asynchronously, so the work each island receives and the migrants it sees depend on thread scheduling.
+// With islands == 1 the run is deterministic. Use IslandEngine when bit-reproducibility is required.
 // - Instantiates per-island Engine<const BaseProblem, Direction> so const-thread-safety & per-thread Workspace
 //   isolation are enforced statically at compile time.
 // - Cache-line padded per-island Mailboxes eliminate global lock contention; global winner & Stats reduction
@@ -1391,10 +1396,14 @@ public:
         workers.reserve(M - 1);
         struct JoinGuard {
             std::vector<std::thread>& ths;
+            std::atomic<bool>& stop;
             ~JoinGuard() {
+                // On an exceptional exit (e.g. std::thread creation failure) ask running islands to stop at their
+                // next slice boundary instead of letting them consume the whole remaining budget.
+                stop.store(true, std::memory_order_relaxed);
                 for (auto& t : ths) if (t.joinable()) t.join();
             }
-        } jg{workers};
+        } jg{workers, stop_flag};
 
         for (std::size_t m = 1; m < M; ++m) workers.emplace_back(worker_fn, m);
         worker_fn(0);

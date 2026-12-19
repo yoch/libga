@@ -948,8 +948,8 @@ struct CovCmaConfig {
 };
 
 // Full-Covariance Rank-(1 + mu) CMA-ES with Lazy Cyclic-Jacobi Eigendecomposition (Hansen 2016).
-// Refreshing C = B * D^2 * B^T every max(lambda, floor(n / (10 * (c1 + cmu)))) evaluations reduces
-// eigendecomposition overhead to O(n^2) amortized per evaluation while learning arbitrary rotated valleys.
+// C = B * D^2 * B^T is re-decomposed every max(lambda, ceil(lambda / ((c1 + cmu) * n * 10))) evaluations
+// (Hansen's lazy-update rule), i.e. an O(n^3) Jacobi sweep amortized over O(n^2)-ish evaluations at large n.
 // Internal state operates in unit-normalized [0, 1]^n coordinates with smooth mirror reflection.
 // Zero heap allocations inside run(); resumable across Budgets; deterministic under fixed work Budget.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class CovCmaEs {
@@ -1103,8 +1103,10 @@ public:
         cmu_ = std::min(1.0 - c1_, 2.0 * (mueff_ - 2.0 + 1.0 / mueff_) / ((dn + 2.0) * (dn + 2.0) + mueff_));
         damps_ = 1.0 + 2.0 * std::max(0.0, std::sqrt((mueff_ - 1.0) / (dn + 1.0)) - 1.0) + cs_;
         chi_n_ = std::sqrt(dn) * (1.0 - 1.0 / (4.0 * dn) + 1.0 / (21.0 * dn * dn));
+        // Hansen's lazy-update rule (purecma / CMA tutorial): refresh B, D once more than
+        // lambda / ((c1 + cmu) * n * 10) evaluations have elapsed, i.e. at most every generation.
         eigen_period_ = std::max<std::size_t>(lambda_,
-            static_cast<std::size_t>(dn / (10.0 * (c1_ + cmu_) + 1e-9)));
+            static_cast<std::size_t>(std::ceil(double(lambda_) / ((c1_ + cmu_) * dn * 10.0))));
 
         samples_u_.resize(detail::SepCmaCore::checked_mul(lambda_, n_));
         cur_x_.resize(n_);
@@ -1258,6 +1260,11 @@ struct PowellConfig {
 // Scale-invariant derivative-free Powell conjugate-direction local polisher in unit-normalized [0, 1]^n coordinates.
 // Supports arbitrary finite box bounds lo <= hi (including fixed coordinates lo == hi and huge spans near DBL_MAX).
 // Can run standalone or warm-started from LShade/SepCmaEs/CovCmaEs via seed_from(). Zero heap allocations inside run().
+// Resumable: splitting a work budget across several run() calls yields a bit-identical trajectory to a single run().
+// A line search interrupted by the budget commits nothing; the next run() replays it from a bounded memo of the
+// evaluations already paid for (no re-evaluation, no extra budget). One polishing round lasts at most
+// `max_cycles` cycles (or until the step underflows); converged() then reports true and run() returns immediately.
+// Call seed_from() (e.g. seed_from(best(), best_score())) to start a new round.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class PowellPolisher {
     static constexpr std::size_t MAX_DIM = 2048;
 
@@ -1268,6 +1275,29 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     double cur_obj_ = std::numeric_limits<double>::infinity();
     double best_score_;
     bool has_best_ = false, need_init_eval_ = true;
+
+    // Persistent round state (resumability across run() calls).
+    enum class Phase : unsigned char { cycle_start, directions, new_direction, cycle_end, done };
+    Phase phase_ = Phase::cycle_start;
+    std::size_t cycle_ = 0, dir_i_ = 0, biggest_idx_ = 0;
+    double step_ = 0.0, f0_ = 0.0, biggest_drop_ = 0.0;
+    // Replay memo of the evaluations of the current (possibly interrupted) line search. A line search performs at
+    // most 1 + 1 + 6 + 1 = 9 evaluations, so the memo is fixed-size and never allocates.
+    static constexpr std::size_t MEMO_CAP = 16;
+    double memo_alpha_[MEMO_CAP] = {};
+    double memo_raw_[MEMO_CAP] = {};
+    std::size_t memo_n_ = 0, memo_pos_ = 0;
+
+    void reset_round() noexcept {
+        phase_ = Phase::cycle_start;
+        cycle_ = 0;
+        dir_i_ = 0;
+        biggest_idx_ = n_;
+        step_ = cfg_.initial_step;
+        f0_ = 0.0;
+        biggest_drop_ = 0.0;
+        memo_n_ = memo_pos_ = 0;
+    }
 
     static double to_min_obj(double raw) noexcept {
         if constexpr (Direction == Objective::minimize) return raw;
@@ -1300,6 +1330,11 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     }
 
     bool eval_alpha(const double* dir, double alpha, Budget& budget, double& f_min_out) {
+        if (memo_pos_ < memo_n_) { // Replay of an interrupted line search: already evaluated & budgeted.
+            if (memo_alpha_[memo_pos_] != alpha) throw std::logic_error("PowellPolisher replay diverged");
+            f_min_out = to_min_obj(memo_raw_[memo_pos_++]);
+            return true;
+        }
         if (evaluations > 0 && !budget.evaluation_tick()) return false;
         if (evaluations == 0) (void)budget.evaluation_tick();
         for (std::size_t j = 0; j < n_; ++j) {
@@ -1314,11 +1349,24 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             copy(View<const double>{cand_x_.data(), n_}, View<double>{best_.data(), n_});
             has_best_ = true;
         }
+        if (memo_n_ >= MEMO_CAP) throw std::logic_error("PowellPolisher line-search memo overflow");
+        memo_alpha_[memo_n_] = alpha;
+        memo_raw_[memo_n_] = raw;
+        memo_pos_ = ++memo_n_;
         f_min_out = to_min_obj(raw);
         return true;
     }
 
+    // Returns false iff the budget interrupted the line search; nothing is committed then, and the next attempt
+    // (same u_, dir, step) replays the memoized evaluations, so the outcome is independent of budget splitting.
     bool line_search(const double* dir, double step_init, Budget& budget) {
+        memo_pos_ = 0;
+        const bool done = line_search_impl(dir, step_init, budget);
+        if (done) memo_n_ = memo_pos_ = 0;
+        return done;
+    }
+
+    bool line_search_impl(const double* dir, double step_init, Budget& budget) {
         double fa = cur_obj_, b = step_init, fb = 0.0;
         if (!eval_alpha(dir, b, budget, fb)) return false;
         if (fb >= fa) {
@@ -1340,18 +1388,19 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             }
         }
         double prev_a = 0.0, prev_fa = fa, cur_b = b, cur_fb = fb, step = b;
-        for (int k = 0; k < 6 && !budget.stopped(); ++k) {
+        for (int k = 0; k < 6; ++k) {
             step *= 1.8;
             const double nxt = cur_b + step;
             double fnxt = 0.0;
-            if (!eval_alpha(dir, nxt, budget, fnxt)) break;
+            if (!eval_alpha(dir, nxt, budget, fnxt)) return false;
             if (fnxt < cur_fb) {
                 prev_a = cur_b; prev_fa = cur_fb;
                 cur_b = nxt; cur_fb = fnxt;
             } else {
                 double xp = 0.0, fp = 0.0;
                 if (try_parabola(prev_a, prev_fa, cur_b, cur_fb, nxt, fnxt, xp)) {
-                    if (eval_alpha(dir, xp, budget, fp) && fp < cur_fb) {
+                    if (!eval_alpha(dir, xp, budget, fp)) return false;
+                    if (fp < cur_fb) {
                         cur_b = xp; cur_fb = fp;
                     }
                 }
@@ -1360,7 +1409,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         }
         for (std::size_t j = 0; j < n_; ++j) u_[j] = clamp_box(u_[j] + cur_b * dir[j], 0.0, 1.0);
         cur_obj_ = cur_fb;
-        return !budget.stopped();
+        return true;
     }
 
 public:
@@ -1389,6 +1438,7 @@ public:
         best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
                                                          : -std::numeric_limits<double>::infinity();
         reset_directions();
+        reset_round();
     }
 
     // Warm-start from an existing point (and optional already-verified objective score). Zero allocation.
@@ -1396,16 +1446,26 @@ public:
         if (x.size != n_) throw std::invalid_argument("PowellPolisher::seed_from dimension mismatch");
         for (std::size_t d = 0; d < n_; ++d) u_[d] = world_to_unit(x[d], lo_[d], hi_[d]);
         reset_directions();
+        reset_round();
         need_init_eval_ = true;
     }
+    // `known_score` must be the objective value at `x`. If `x` lies outside the box, it is clamped and the score is
+    // not trusted: the clamped point is re-evaluated on the next run() instead.
     void seed_from(View<const double> x, double known_score) {
         if (x.size != n_ || !std::isfinite(known_score))
             throw std::invalid_argument("PowellPolisher::seed_from invalid point or nonfinite score");
+        bool inside = true;
         for (std::size_t d = 0; d < n_; ++d) {
             u_[d] = world_to_unit(x[d], lo_[d], hi_[d]);
             cand_x_[d] = clamp_box(x[d], lo_[d], hi_[d]);
+            if (!(cand_x_[d] == x[d])) inside = false;
         }
         reset_directions();
+        reset_round();
+        if (!inside) {
+            need_init_eval_ = true;
+            return;
+        }
         cur_obj_ = to_min_obj(known_score);
         if (!has_best_ || better(known_score, best_score_)) {
             best_score_ = known_score;
@@ -1419,51 +1479,80 @@ public:
         budget.reset_poll();
         if (need_init_eval_) {
             double f0 = 0.0;
+            memo_n_ = memo_pos_ = 0;
             if (!eval_alpha(dirs_.data(), 0.0, budget, f0)) return;
+            memo_n_ = memo_pos_ = 0;
             cur_obj_ = f0;
             need_init_eval_ = false;
         }
-        if (budget.stopped()) return;
-
-        double step = cfg_.initial_step;
-        for (std::size_t cycle = 0; cycle < cfg_.max_cycles && !budget.stopped(); ++cycle) {
-            std::copy(u_.begin(), u_.end(), u0_.begin());
-            const double f0 = cur_obj_;
-            double biggest_drop = 0.0;
-            std::size_t biggest_idx = n_;
-
-            for (std::size_t i = 0; i < n_ && !budget.stopped(); ++i) {
-                const double* dir_i = dirs_.data() + i * n_;
+        while (phase_ != Phase::done) {
+            if (budget.stopped()) return;
+            switch (phase_) {
+            case Phase::cycle_start:
+                if (cycle_ >= cfg_.max_cycles) {
+                    phase_ = Phase::done;
+                    break;
+                }
+                std::copy(u_.begin(), u_.end(), u0_.begin());
+                f0_ = cur_obj_;
+                biggest_drop_ = 0.0;
+                biggest_idx_ = n_;
+                dir_i_ = 0;
+                phase_ = Phase::directions;
+                break;
+            case Phase::directions: {
+                if (dir_i_ >= n_) {
+                    phase_ = Phase::new_direction;
+                    break;
+                }
+                const double* dir_i = dirs_.data() + dir_i_ * n_;
                 double norm2 = 0.0;
                 for (std::size_t j = 0; j < n_; ++j) norm2 += dir_i[j] * dir_i[j];
-                if (norm2 < 1e-24) continue;
-                const double f_before = cur_obj_;
-                if (!line_search(dir_i, step, budget)) break;
-                if (f_before - cur_obj_ > biggest_drop) {
-                    biggest_drop = f_before - cur_obj_;
-                    biggest_idx = i;
+                if (norm2 >= 1e-24) {
+                    const double f_before = cur_obj_;
+                    if (!line_search(dir_i, step_, budget)) return; // interrupted: replayed by the next run()
+                    if (f_before - cur_obj_ > biggest_drop_) {
+                        biggest_drop_ = f_before - cur_obj_;
+                        biggest_idx_ = dir_i_;
+                    }
                 }
+                ++dir_i_;
+                break;
             }
-            if (budget.stopped()) break;
-
-            double norm2 = 0.0;
-            for (std::size_t j = 0; j < n_; ++j) {
-                new_dir_[j] = u_[j] - u0_[j];
-                norm2 += new_dir_[j] * new_dir_[j];
+            case Phase::new_direction: {
+                double norm2 = 0.0;
+                for (std::size_t j = 0; j < n_; ++j) {
+                    new_dir_[j] = u_[j] - u0_[j];
+                    norm2 += new_dir_[j] * new_dir_[j];
+                }
+                const double norm = std::sqrt(norm2);
+                if (norm > 1e-13 && biggest_idx_ < n_) {
+                    for (std::size_t j = 0; j < n_; ++j) new_dir_[j] /= norm;
+                    if (!line_search(new_dir_.data(), norm, budget)) return; // interrupted: replayed by the next run()
+                    std::copy(new_dir_.begin(), new_dir_.end(), dirs_.data() + biggest_idx_ * n_);
+                }
+                phase_ = Phase::cycle_end;
+                break;
             }
-            const double norm = std::sqrt(norm2);
-            if (norm > 1e-13 && biggest_idx < n_) {
-                for (std::size_t j = 0; j < n_; ++j) new_dir_[j] /= norm;
-                if (!line_search(new_dir_.data(), norm, budget)) break;
-                std::copy(new_dir_.begin(), new_dir_.end(), dirs_.data() + biggest_idx * n_);
-            }
-            if (f0 - cur_obj_ < cfg_.tol * (1.0 + std::abs(f0))) {
-                step *= 0.25;
-                if (step < 1e-12) break;
+            case Phase::cycle_end:
+                if (f0_ - cur_obj_ < cfg_.tol * (1.0 + std::abs(f0_))) {
+                    step_ *= 0.25;
+                    if (step_ < 1e-12) {
+                        phase_ = Phase::done;
+                        break;
+                    }
+                }
+                ++cycle_;
+                phase_ = Phase::cycle_start;
+                break;
+            case Phase::done:
+                break;
             }
         }
     }
 
+    // True once the current polishing round has finished (max_cycles reached or step underflow).
+    bool converged() const noexcept { return phase_ == Phase::done; }
     bool has_best() const noexcept { return has_best_; }
     View<const double> best() const noexcept { return {best_.data(), n_}; }
     double best_score() const noexcept { return best_score_; }
