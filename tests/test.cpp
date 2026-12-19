@@ -1941,6 +1941,65 @@ void v8_2_sparse_alpha_tsp_tests() {
     }
 }
 
+
+void v8_2_parallel_island_tests() {
+    ga::Random rng(202605);
+    // 1. ParallelIslandEngine on MaxSat: zero-budget safety, work-bounded exact cap, real ring migrations, and timed run
+    const int n = 48;
+    std::vector<problems::WeightedClause> cls;
+    for (int c = 0; c < 140; ++c) {
+        std::vector<int> lits;
+        for (int k = 0; k < 3; ++k) {
+            const int v = 1 + int(rng.index(n));
+            lits.push_back((rng.next() & 1) ? v : -v);
+        }
+        if (c < 15) cls.push_back(problems::WeightedClause::make_hard(std::move(lits)));
+        else cls.push_back(problems::WeightedClause::make_soft_int(1 + int(rng.index(25)), std::move(lits)));
+    }
+    const problems::MaxSat ms(n, cls);
+
+    {
+        ga::ParallelIslandConfig pcfg0;
+        pcfg0.islands = 3;
+        ga::ParallelIslandEngine<problems::MaxSat> pe0(ms, 7, pcfg0);
+        ga::Budget b0(0);
+        pe0.run(b0);
+        CHECK(pe0.has_best() && ms.valid(pe0.best()));
+        CHECK(pe0.best_score() == ms.evaluate(pe0.best()));
+    }
+
+    {
+        ga::ParallelIslandConfig pcfg;
+        pcfg.islands = 4;
+        pcfg.migration_work = 4000;
+        pcfg.base.population = 12;
+        ga::ParallelIslandEngine<problems::MaxSat> pe(ms, 42, pcfg);
+        ga::Budget bw(120000);
+        pe.run(bw);
+        CHECK(pe.has_best() && ms.valid(pe.best()));
+        CHECK(pe.best_score() == ms.evaluate(pe.best()));
+        CHECK(bw.work == 120000 && bw.stopped());
+        CHECK(pe.stats.children > 0);
+
+        // Timed parallel run across 4 concurrent Tsp islands
+        std::vector<problems::Point> pts(60);
+        for (int i = 0; i < 60; ++i) pts[i] = {rng.unit() * 500.0, rng.unit() * 500.0};
+        const problems::Tsp tsp(pts);
+        ga::ParallelIslandConfig tcfg;
+        tcfg.islands = 4;
+        tcfg.migration_work = 8192;
+        tcfg.migration_seconds = 0.005;
+        tcfg.base.population = 10;
+        ga::ParallelIslandEngine<problems::Tsp> ptsp(tsp, 123, tcfg);
+        ga::Budget bt(ga::Budget::Clock::now(), 0.030);
+        ptsp.run(bt);
+        auto tws = tsp.make_workspace();
+        CHECK(ptsp.has_best() && tsp.valid(ptsp.best(), tws));
+        CHECK(std::abs(ptsp.best_score() - tsp.evaluate(ptsp.best())) < 1e-8);
+        CHECK(bt.work > 0);
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -1962,6 +2021,7 @@ int main() {
         v8_2_qap_tests();
         v8_2_continuous_tests();
         v8_2_sparse_alpha_tsp_tests();
+        v8_2_parallel_island_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
