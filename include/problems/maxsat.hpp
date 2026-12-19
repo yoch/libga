@@ -7,6 +7,9 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace problems {
 
@@ -89,6 +92,7 @@ struct MaxSatPxResult {
 
 struct MaxSatConfig {
     bool partition_crossover = true;
+    int px_exact_block_limit = 0; // Optional exact 2^k sub-block DP cap inside PX (0 => strict {A, B} component choice, max 12)
     double walk_noise = 0.30;
     int tabu_tenure = 5;
     int max_flips = 256;
@@ -128,38 +132,47 @@ class MaxSat {
     std::vector<int> neg_clauses_, neg_start_;
 
 public:
+    struct PxPackedClause {
+        std::uint32_t pm = 0, nm = 0;
+        std::int64_t wi = 0;
+        double wd = 0.0;
+        unsigned char hard = 0;
+    };
+
     struct Workspace {
-        std::vector<int> sat_count;
+        std::vector<int> sat_count, sat_xor;
         std::vector<int> hard_unsat_list, hard_unsat_pos;
         std::vector<int> soft_unsat_list, soft_unsat_pos;
         std::vector<int> good_list, good_pos;
         std::vector<int> tabu;
         std::vector<std::int64_t> hard_gain, soft_gain_int;
         std::vector<double> soft_gain;
-        // Partition crossover buffers
-        std::vector<int> comp, bfs_q;
+        // Partition crossover & zero-alloc exact sub-block DP buffers
+        std::vector<int> comp, bfs_q, px_lidx;
         std::vector<std::int64_t> comp_ha, comp_hb, comp_sa_int, comp_sb_int;
         std::vector<double> comp_sa, comp_sb;
         std::vector<std::uint32_t> seen_clause;
+        std::vector<PxPackedClause> px_packed;
         int problem_n = 0, problem_m = 0;
         int hard_unsat_cnt = 0;
         int soft_unsat_cnt = 0;
         int good_cnt = 0;
         MaxSatCost cur_cost{};
         std::uint32_t stamp = 1;
-        std::uint64_t px_calls = 0, px_success = 0, px_components = 0, flips = 0;
+        std::uint64_t px_calls = 0, px_success = 0, px_components = 0, px_block_solves = 0, flips = 0;
 
         Workspace(int n, int m) :
             sat_count((n >= 1 && m >= 1) ? m : throw std::invalid_argument("MaxSat::Workspace requires n >= 1 and m >= 1"), 0),
+            sat_xor(m, 0),
             hard_unsat_list(m, 0), hard_unsat_pos(m, -1),
             soft_unsat_list(m, 0), soft_unsat_pos(m, -1),
             good_list(n, 0), good_pos(n, -1),
             tabu(n, 0),
             hard_gain(n, 0), soft_gain_int(n, 0), soft_gain(n, 0.0),
-            comp(n, -1), bfs_q(n, 0),
+            comp(n, -1), bfs_q(n, 0), px_lidx(n, -1),
             comp_ha(n, 0), comp_hb(n, 0), comp_sa_int(n, 0), comp_sb_int(n, 0),
             comp_sa(n, 0.0), comp_sb(n, 0.0),
-            seen_clause(m, 0),
+            seen_clause(m, 0), px_packed(m),
             problem_n(n), problem_m(m) {}
     };
 
@@ -174,9 +187,22 @@ private:
         const int req_m = std::max(1, m_);
         if (ws.problem_n != n_ || ws.problem_m != req_m ||
             ws.good_list.size() != static_cast<std::size_t>(n_) ||
+            ws.px_lidx.size() != static_cast<std::size_t>(n_) ||
             ws.sat_count.size() != static_cast<std::size_t>(req_m) ||
-            ws.seen_clause.size() != static_cast<std::size_t>(req_m))
+            ws.sat_xor.size() != static_cast<std::size_t>(req_m) ||
+            ws.seen_clause.size() != static_cast<std::size_t>(req_m) ||
+            ws.px_packed.size() != static_cast<std::size_t>(req_m))
             throw std::invalid_argument(ctx);
+    }
+
+    static int ctz64(std::uint64_t x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        return __builtin_ctzll(x);
+#else
+        int c = 0;
+        while ((x & 1ULL) == 0ULL) { x >>= 1; ++c; }
+        return c;
+#endif
     }
     void validate_genes(ga::ConstGenes x, const char* ctx) const {
         if (x.size != static_cast<std::size_t>(n_))
@@ -271,6 +297,8 @@ private:
 public:
     MaxSat(int num_vars, std::vector<WeightedClause> const& clauses, MaxSatConfig cfg = {}) :
         n_(validate_vars(num_vars)), m_(0), config_(cfg), default_ws_(1, 1) {
+        if (config_.px_exact_block_limit < 0 || config_.px_exact_block_limit > 12)
+            throw std::invalid_argument("MaxSat px_exact_block_limit must be in [0, 12]");
         // Pass 1 (order-invariant domain classification & per-clause validation, zero accumulation):
         // Exact 64-bit integer mode is selected iff EVERY soft clause is an exact integer (use_int_weight or <= 2^53).
         bool all_int = true;
@@ -481,6 +509,129 @@ public:
         return evaluate(x);
     }
 
+private:
+    void evaluate_batch64_strided(const std::uint64_t* soa, std::size_t stride, MaxSatCost* out) const noexcept {
+        std::uint64_t h_arr[64];
+        std::int64_t si_arr[64];
+        double sd_arr[64], sc_arr[64];
+        for (int l = 0; l < 64; ++l) {
+            h_arr[l] = const_hard_unsat_;
+            si_arr[l] = const_soft_unsat_int_;
+            sd_arr[l] = const_soft_unsat_;
+            sc_arr[l] = 0.0;
+        }
+        for (int c = 0; c < m_; ++c) {
+            std::uint64_t unsat = ~std::uint64_t(0);
+            for (int k = c_start_[c]; k < c_start_[c + 1]; ++k) {
+                const int lit = c_lits_[k];
+                const std::uint64_t val = soa[static_cast<std::size_t>(lit_var(lit)) * stride];
+                unsat &= (lit < 0) ? val : ~val;
+                if (!unsat) break;
+            }
+            if (!unsat) continue;
+            if (c_hard_[c]) {
+                while (unsat) { ++h_arr[ctz64(unsat)]; unsat &= (unsat - 1); }
+            } else if (exact_int_) {
+                const std::int64_t w = c_weight_int_[c];
+                while (unsat) { si_arr[ctz64(unsat)] += w; unsat &= (unsat - 1); }
+            } else {
+                const double w = c_weight_[c];
+                while (unsat) {
+                    const int idx = ctz64(unsat);
+                    neumaier_add(sd_arr[idx], sc_arr[idx], w);
+                    unsat &= (unsat - 1);
+                }
+            }
+        }
+        for (int l = 0; l < 64; ++l) {
+            const double d = exact_int_ ? static_cast<double>(si_arr[l]) : (sd_arr[l] + sc_arr[l]);
+            out[l] = {h_arr[l], exact_int_ ? si_arr[l] : 0, d, exact_int_};
+        }
+    }
+
+public:
+    // Pack up to 64 0/1 genomes into Structure-of-Arrays bitplanes (`soa_out.size == size()`). Zero allocation.
+    void pack_soa64(ga::View<const int> const* individuals, std::size_t count,
+                    ga::View<std::uint64_t> soa_out) const {
+        if (count > 64 || soa_out.size != static_cast<std::size_t>(n_))
+            throw std::invalid_argument("MaxSat::pack_soa64 invalid count or buffer dimension");
+        std::fill(soa_out.begin(), soa_out.end(), std::uint64_t(0));
+        for (std::size_t i = 0; i < count; ++i) {
+            validate_genes(individuals[i], "MaxSat::pack_soa64 genome dimension mismatch");
+            const std::uint64_t bit = std::uint64_t(1) << i;
+            for (int v = 0; v < n_; ++v) {
+                if (individuals[i][v] != 0) soa_out[v] |= bit;
+            }
+        }
+    }
+
+    // Exact 64-way bit-parallel SoA batch evaluation (`soa.size == size()`, `out.size == 64`).
+    // Produces MaxSatCost values identical to calling evaluate() on each of the 64 bitplanes. Zero allocation.
+    void evaluate_batch64(ga::View<const std::uint64_t> soa, ga::View<MaxSatCost> out) const {
+        if (soa.size != static_cast<std::size_t>(n_) || out.size != 64)
+            throw std::invalid_argument("MaxSat::evaluate_batch64 requires soa.size == n and out.size == 64");
+        evaluate_batch64_strided(soa.data, 1, out.data);
+    }
+
+    // Exact 256-way SIMD/AVX2 bit-parallel SoA batch evaluation (`soa256.size == 4 * size()`, `out.size == 256`).
+    // Layout: for variable v in [0, n), words soa256[v*4 + w] (w in 0..3) hold individuals [64*w .. 64*w + 63].
+    // Zero heap allocation on both AVX2 and non-AVX2 targets.
+    void evaluate_batch256(ga::View<const std::uint64_t> soa256, ga::View<MaxSatCost> out) const {
+        if (soa256.size != static_cast<std::size_t>(n_) * 4 || out.size != 256)
+            throw std::invalid_argument("MaxSat::evaluate_batch256 requires soa256.size == 4*n and out.size == 256");
+#if defined(__AVX2__)
+        std::uint64_t h_arr[256];
+        std::int64_t si_arr[256];
+        double sd_arr[256], sc_arr[256];
+        for (int l = 0; l < 256; ++l) {
+            h_arr[l] = const_hard_unsat_;
+            si_arr[l] = const_soft_unsat_int_;
+            sd_arr[l] = const_soft_unsat_;
+            sc_arr[l] = 0.0;
+        }
+        const __m256i all_ones = _mm256_set1_epi64x(-1LL);
+        std::uint64_t lanes[4];
+        for (int c = 0; c < m_; ++c) {
+            __m256i unsat = all_ones;
+            bool any = true;
+            for (int k = c_start_[c]; k < c_start_[c + 1]; ++k) {
+                const int lit = c_lits_[k];
+                const __m256i val = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(soa256.data + static_cast<std::size_t>(lit_var(lit)) * 4));
+                unsat = _mm256_and_si256(unsat, (lit < 0) ? val : _mm256_andnot_si256(val, all_ones));
+                if (_mm256_testz_si256(unsat, unsat)) { any = false; break; }
+            }
+            if (!any) continue;
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(lanes), unsat);
+            for (int w = 0; w < 4; ++w) {
+                std::uint64_t msk = lanes[w];
+                const int base = w * 64;
+                if (c_hard_[c]) {
+                    while (msk) { ++h_arr[base + ctz64(msk)]; msk &= (msk - 1); }
+                } else if (exact_int_) {
+                    const std::int64_t wt = c_weight_int_[c];
+                    while (msk) { si_arr[base + ctz64(msk)] += wt; msk &= (msk - 1); }
+                } else {
+                    const double wt = c_weight_[c];
+                    while (msk) {
+                        const int idx = base + ctz64(msk);
+                        neumaier_add(sd_arr[idx], sc_arr[idx], wt);
+                        msk &= (msk - 1);
+                    }
+                }
+            }
+        }
+        for (int l = 0; l < 256; ++l) {
+            const double d = exact_int_ ? static_cast<double>(si_arr[l]) : (sd_arr[l] + sc_arr[l]);
+            out[l] = {h_arr[l], exact_int_ ? si_arr[l] : 0, d, exact_int_};
+        }
+#else
+        for (int w = 0; w < 4; ++w) {
+            evaluate_batch64_strided(soa256.data + w, 4, out.data + w * 64);
+        }
+#endif
+    }
+
     bool is_feasible(ga::ConstGenes x) const { return evaluate(x).feasible(); }
     std::int64_t satisfied_weight_int(ga::ConstGenes x) const {
         if (!exact_int_) throw std::logic_error("MaxSat::satisfied_weight_int() requires exact integer mode");
@@ -526,6 +677,7 @@ public:
         if (n_diff == 0 || m_ == 0) return {true, false, 0};
 
         const std::uint32_t st = next_stamp(ws);
+        const int dp_cap = config_.px_exact_block_limit;
         int num_comps = 0;
         std::uint64_t bfs_ops = 0;
         for (int v = 0; v < n_; ++v) if (ws.comp[v] == -2) {
@@ -533,7 +685,7 @@ public:
                 ga::copy(a, out);
                 return {false, false, 0};
             }
-            int qh = 0, qt = 0;
+            int qh = 0, qt = 0, px_cl_cnt = 0;
             ws.bfs_q[qt++] = v;
             ws.comp[v] = num_comps;
             ws.comp_ha[num_comps] = ws.comp_hb[num_comps] = 0;
@@ -579,6 +731,9 @@ public:
                             ws.bfs_q[qt++] = w;
                         }
                     }
+                    if (dp_cap >= 2 && qt <= dp_cap) {
+                        ws.px_packed[px_cl_cnt++].pm = static_cast<std::uint32_t>(c);
+                    }
                     return true;
                 };
                 for (int idx = pos_start_[u]; idx < pos_start_[u + 1]; ++idx)
@@ -588,25 +743,86 @@ public:
             }
             ws.comp_sa[num_comps] = sa_sum + sa_c;
             ws.comp_sb[num_comps] = sb_sum + sb_c;
+
+            const bool use_b = (ws.comp_hb[num_comps] != ws.comp_ha[num_comps])
+                ? (ws.comp_hb[num_comps] < ws.comp_ha[num_comps])
+                : (exact_int_ ? (ws.comp_sb_int[num_comps] < ws.comp_sa_int[num_comps])
+                              : (ws.comp_sb[num_comps] < ws.comp_sa[num_comps]));
+            for (int qi = 0; qi < qt; ++qi) {
+                const int u = ws.bfs_q[qi];
+                out[u] = use_b ? b[u] : a[u];
+            }
+
+            if (dp_cap >= 2 && qt >= 2 && qt <= dp_cap && px_cl_cnt > 0) {
+                for (int qi = 0; qi < qt; ++qi) ws.px_lidx[ws.bfs_q[qi]] = qi;
+                for (int ci = 0; ci < px_cl_cnt; ++ci) {
+                    const int c = static_cast<int>(ws.px_packed[ci].pm);
+                    std::uint32_t pm = 0, nm = 0;
+                    for (int k = c_start_[c]; k < c_start_[c + 1]; ++k) {
+                        const int l = c_lits_[k];
+                        const int li = ws.px_lidx[lit_var(l)];
+                        if (li >= 0) {
+                            if (l > 0) pm |= (std::uint32_t(1) << li);
+                            else nm |= (std::uint32_t(1) << li);
+                        }
+                    }
+                    ws.px_packed[ci] = {pm, nm, c_weight_int_[c], c_weight_[c], c_hard_[c]};
+                }
+                for (int qi = 0; qi < qt; ++qi) ws.px_lidx[ws.bfs_q[qi]] = -1;
+
+                std::int64_t best_h = use_b ? ws.comp_hb[num_comps] : ws.comp_ha[num_comps];
+                std::int64_t best_si = use_b ? ws.comp_sb_int[num_comps] : ws.comp_sa_int[num_comps];
+                double best_sd = use_b ? ws.comp_sb[num_comps] : ws.comp_sa[num_comps];
+                int best_mask = -1;
+                const std::uint32_t n_masks = std::uint32_t(1) << qt;
+                for (std::uint32_t msk = 0; msk < n_masks; ++msk) {
+                    bfs_ops += static_cast<std::uint64_t>(px_cl_cnt);
+                    if (budget && (bfs_ops >= 64)) {
+                        bfs_ops &= 63;
+                        if (!budget->tick()) { ga::copy(a, out); return {false, false, 0}; }
+                    }
+                    std::int64_t ch = 0, csi = 0;
+                    double csd = 0.0, csc = 0.0;
+                    bool pruned = false;
+                    for (int ci = 0; ci < px_cl_cnt; ++ci) {
+                        const auto& pc = ws.px_packed[ci];
+                        if (((msk & pc.pm) == 0U) && (((~msk) & pc.nm) == 0U)) {
+                            if (pc.hard) {
+                                if (++ch > best_h) { pruned = true; break; }
+                            } else if (exact_int_) {
+                                csi += pc.wi;
+                                if (ch == best_h && csi >= best_si) { pruned = true; break; }
+                            } else {
+                                neumaier_add(csd, csc, pc.wd);
+                            }
+                        }
+                    }
+                    if (pruned) continue;
+                    const double tot_d = csd + csc;
+                    const bool better = (ch != best_h) ? (ch < best_h)
+                                                       : (exact_int_ ? (csi < best_si) : (tot_d < best_sd));
+                    if (better) {
+                        best_h = ch;
+                        best_si = csi;
+                        best_sd = tot_d;
+                        best_mask = static_cast<int>(msk);
+                    }
+                }
+                ++ws.px_block_solves;
+                if (best_mask >= 0) {
+                    for (int qi = 0; qi < qt; ++qi) out[ws.bfs_q[qi]] = (best_mask >> qi) & 1;
+                }
+            }
             ++num_comps;
         }
 
-        auto pick_b = [&](int r) noexcept -> bool {
-            if (ws.comp_hb[r] != ws.comp_ha[r]) return ws.comp_hb[r] < ws.comp_ha[r];
-            return exact_int_ ? (ws.comp_sb_int[r] < ws.comp_sa_int[r])
-                              : (ws.comp_sb[r] < ws.comp_sa[r]);
-        };
-
-        int taken_b = 0, taken_a = 0;
-        for (int r = 0; r < num_comps; ++r) {
-            if (pick_b(r)) ++taken_b;
-            else ++taken_a;
-        }
         ws.px_components += static_cast<std::uint64_t>(num_comps);
-        for (int v = 0; v < n_; ++v) if (ws.comp[v] >= 0) {
-            out[v] = pick_b(ws.comp[v]) ? b[v] : a[v];
+        bool eq_a = true, eq_b = true;
+        for (int v = 0; v < n_; ++v) {
+            if (out[v] != a[v]) eq_a = false;
+            if (out[v] != b[v]) eq_b = false;
         }
-        const bool distinct = (taken_b > 0 && taken_a > 0);
+        const bool distinct = (!eq_a && !eq_b);
         if (distinct) ++ws.px_success;
         return {true, distinct, num_comps};
     }
@@ -657,16 +873,17 @@ public:
             if (budget && (c & 31) == 0 && !budget->tick()) return false;
             ws.hard_unsat_pos[c] = -1;
             ws.soft_unsat_pos[c] = -1;
-            int sc = 0, sole_var = -1;
+            int sc = 0, sx = 0;
             for (int k = c_start_[c]; k < c_start_[c + 1]; ++k) {
                 const int l = c_lits_[k];
-                if (lit_true(l, x)) { ++sc; sole_var = lit_var(l); }
+                if (lit_true(l, x)) { ++sc; sx ^= lit_var(l); }
             }
             ws.sat_count[c] = sc;
+            ws.sat_xor[c] = sx;
             if (sc > 0) {
                 if (sc == 1) {
-                    if (c_hard_[c]) ws.hard_gain[sole_var] += 1;
-                    else if (exact_int_) ws.soft_gain_int[sole_var] += c_weight_int_[c];
+                    if (c_hard_[c]) ws.hard_gain[sx] += 1;
+                    else if (exact_int_) ws.soft_gain_int[sx] += c_weight_int_[c];
                 }
             } else {
                 if (c_hard_[c]) {
@@ -717,6 +934,8 @@ public:
         for (int idx = make_s; idx < make_e; ++idx) {
             const int c = (old_val == 0) ? pos_clauses_[idx] : neg_clauses_[idx];
             const int prev_sc = ws.sat_count[c]++;
+            const int prev_sole = ws.sat_xor[c];
+            ws.sat_xor[c] = prev_sole ^ v;
             if (prev_sc == 0) {
                 if (c_hard_[c]) {
                     list_pop(ws.hard_unsat_list, ws.hard_unsat_pos, ws.hard_unsat_cnt, c);
@@ -734,16 +953,10 @@ public:
                     }
                 }
             } else if (prev_sc == 1) {
-                for (int k = c_start_[c]; k < c_start_[c + 1]; ++k) {
-                    const int l = c_lits_[k];
-                    const int u = lit_var(l);
-                    if (u != v && lit_true(l, ga::readonly(x))) {
-                        if (c_hard_[c]) { ws.hard_gain[u] -= 1; sync_good(ws, u); }
-                        else if (exact_int_) { ws.soft_gain_int[u] -= c_weight_int_[c]; sync_good(ws, u); }
-                        else recompute_float_gain(ga::readonly(x), ws, u);
-                        break;
-                    }
-                }
+                const int u = prev_sole;
+                if (c_hard_[c]) { ws.hard_gain[u] -= 1; sync_good(ws, u); }
+                else if (exact_int_) { ws.soft_gain_int[u] -= c_weight_int_[c]; sync_good(ws, u); }
+                else recompute_float_gain(ga::readonly(x), ws, u);
             }
         }
 
@@ -752,6 +965,7 @@ public:
         for (int idx = brk_s; idx < brk_e; ++idx) {
             const int c = (old_val == 1) ? pos_clauses_[idx] : neg_clauses_[idx];
             const int next_sc = --ws.sat_count[c];
+            const int next_xor = (ws.sat_xor[c] ^= v);
             if (next_sc == 0) {
                 if (c_hard_[c]) {
                     list_push(ws.hard_unsat_list, ws.hard_unsat_pos, ws.hard_unsat_cnt, c);
@@ -769,16 +983,10 @@ public:
                     }
                 }
             } else if (next_sc == 1) {
-                for (int k = c_start_[c]; k < c_start_[c + 1]; ++k) {
-                    const int l = c_lits_[k];
-                    if (lit_true(l, ga::readonly(x))) {
-                        const int u = lit_var(l);
-                        if (c_hard_[c]) { ws.hard_gain[u] += 1; sync_good(ws, u); }
-                        else if (exact_int_) { ws.soft_gain_int[u] += c_weight_int_[c]; sync_good(ws, u); }
-                        else recompute_float_gain(ga::readonly(x), ws, u);
-                        break;
-                    }
-                }
+                const int u = next_xor;
+                if (c_hard_[c]) { ws.hard_gain[u] += 1; sync_good(ws, u); }
+                else if (exact_int_) { ws.soft_gain_int[u] += c_weight_int_[c]; sync_good(ws, u); }
+                else recompute_float_gain(ga::readonly(x), ws, u);
             }
         }
         if (!exact_int_) {

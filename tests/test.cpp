@@ -1589,6 +1589,114 @@ static void v7_tests() {
     }
 }
 
+
+void v8_2_maxsat_tests() {
+    // 1. sat_xor O(1) critical-literal flip oracle on wide clauses (both exact_int and float)
+    ga::Random rng(202601);
+    for (int mode = 0; mode < 2; ++mode) {
+        const int n = 24;
+        std::vector<problems::WeightedClause> cls;
+        for (int c = 0; c < 48; ++c) {
+            const int len = 3 + int(rng.index(7)); // wide 3..9-literal clauses stress sat_xor transitions
+            std::vector<int> lits;
+            for (int k = 0; k < len; ++k) {
+                const int v = 1 + int(rng.index(n));
+                lits.push_back((rng.next() & 1) ? v : -v);
+            }
+            if (c < 10) cls.push_back(problems::WeightedClause::make_hard(std::move(lits)));
+            else if (mode == 0) cls.push_back(problems::WeightedClause::make_soft_int(1 + int(rng.index(100)), std::move(lits)));
+            else cls.push_back(problems::WeightedClause::make_soft(0.25 + 3.5 * rng.unit(), std::move(lits)));
+        }
+        const problems::MaxSat ms(n, cls);
+        auto ws = ms.make_workspace();
+        std::vector<int> x(n);
+        for (int i = 0; i < n; ++i) x[i] = int(rng.next() & 1);
+        const auto a0 = ga::alloc::current();
+        CHECK(ms.init_local_state({x.data(), std::size_t(n)}, ws));
+        for (int step = 0; step < 200; ++step) {
+            const int v = int(rng.index(n));
+            ms.apply_flip({x.data(), std::size_t(n)}, v, ws);
+            const auto exact = ms.evaluate({x.data(), std::size_t(n)});
+            CHECK(ws.cur_cost.hard_unsat == exact.hard_unsat);
+            if (mode == 0) CHECK(ws.cur_cost.soft_unsat_int == exact.soft_unsat_int);
+            else CHECK(std::abs(ws.cur_cost.soft_unsat - exact.soft_unsat) <= 1e-11 * std::max(1.0, exact.soft_unsat));
+        }
+        CHECK(ga::alloc::current() == a0);
+    }
+
+    // 2. Opt-in px_exact_block_limit finds strictly better non-parent sub-block truth assignment with zero allocations
+    {
+        // Single coupled 3-var block where A = (0,0,0) has cost 10, B = (1,1,1) has cost 10,
+        // while exact optimum (1,0,1) satisfies all clauses (cost 0)!
+        std::vector<problems::WeightedClause> cls = {
+            problems::WeightedClause::make_soft_int(5, {1, 2}),      // unsat by A=(0,0,0)
+            problems::WeightedClause::make_soft_int(5, {2, 3}),      // unsat by A=(0,0,0)
+            problems::WeightedClause::make_soft_int(5, {-1, -2}),    // unsat by B=(1,1,1)
+            problems::WeightedClause::make_soft_int(5, {-2, -3}),    // unsat by B=(1,1,1)
+            problems::WeightedClause::make_soft_int(4, {1}),         // rewards x0=1
+            problems::WeightedClause::make_soft_int(4, {3}),         // rewards x2=1
+        };
+        problems::MaxSatConfig cfg_dp;
+        cfg_dp.px_exact_block_limit = 6;
+        const problems::MaxSat ms_dp(3, cls, cfg_dp);
+        auto ws = ms_dp.make_workspace();
+        const int a[3] = {0, 0, 0}, b[3] = {1, 1, 1};
+        int out[3] = {0, 0, 0};
+        const auto a0 = ga::alloc::current();
+        const auto r = ms_dp.partition_crossover_exact({a, 3}, {b, 3}, {out, 3}, ws);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(r.completed && r.distinct_from_parents && r.components == 1 && ws.px_block_solves == 1);
+        CHECK(out[0] == 1 && out[1] == 0 && out[2] == 1);
+        CHECK(ms_dp.evaluate({out, 3}).soft_unsat_int == 0);
+    }
+
+    // 3. Bit-parallel SoA evaluate_batch64 & AVX2 evaluate_batch256 exact parity (hard + soft int + float + empty clauses, 0 allocs)
+    for (int mode = 0; mode < 2; ++mode) {
+        const int n = 37;
+        std::vector<problems::WeightedClause> cls;
+        cls.push_back(problems::WeightedClause::make_hard({})); // empty hard clause
+        if (mode == 0) cls.push_back(problems::WeightedClause::make_soft_int(7, {}));
+        else cls.push_back(problems::WeightedClause::make_soft(1.75, {}));
+        for (int c = 0; c < 65; ++c) {
+            const int len = 1 + int(rng.index(5));
+            std::vector<int> lits;
+            for (int k = 0; k < len; ++k) {
+                const int v = 1 + int(rng.index(n));
+                lits.push_back((rng.next() & 1) ? v : -v);
+            }
+            if (c % 5 == 0) cls.push_back(problems::WeightedClause::make_hard(std::move(lits)));
+            else if (mode == 0) cls.push_back(problems::WeightedClause::make_soft_int(1 + int(rng.index(500)), std::move(lits)));
+            else cls.push_back(problems::WeightedClause::make_soft(0.1 + 10.0 * rng.unit(), std::move(lits)));
+        }
+        const problems::MaxSat ms(n, cls);
+        std::vector<int> pop(256 * n);
+        for (int& g : pop) g = int(rng.next() & 1);
+        std::vector<ga::View<const int>> views64(64);
+        for (int i = 0; i < 64; ++i) views64[i] = {pop.data() + i * n, std::size_t(n)};
+
+        std::vector<std::uint64_t> soa64(n), soa256(std::size_t(n) * 4, 0);
+        std::vector<problems::MaxSatCost> out64(64), out256(256);
+        for (int w = 0; w < 4; ++w) {
+            std::vector<ga::View<const int>> vw(64);
+            for (int i = 0; i < 64; ++i) vw[i] = {pop.data() + (w * 64 + i) * n, std::size_t(n)};
+            ms.pack_soa64(vw.data(), 64, {soa64.data(), std::size_t(n)});
+            for (int v = 0; v < n; ++v) soa256[std::size_t(v) * 4 + w] = soa64[v];
+        }
+        ms.pack_soa64(views64.data(), 64, {soa64.data(), std::size_t(n)});
+
+        const auto a0 = ga::alloc::current();
+        ms.evaluate_batch64({soa64.data(), std::size_t(n)}, {out64.data(), 64});
+        ms.evaluate_batch256({soa256.data(), std::size_t(n) * 4}, {out256.data(), 256});
+        CHECK(ga::alloc::current() == a0);
+
+        for (int i = 0; i < 256; ++i) {
+            const auto ref = ms.evaluate({pop.data() + i * n, std::size_t(n)});
+            CHECK(out256[i] == ref);
+            if (i < 64) CHECK(out64[i] == ref);
+        }
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -1606,6 +1714,7 @@ int main() {
         sparse_tsp_tests();
         surrogate_tests();
         v7_tests();
+        v8_2_maxsat_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
