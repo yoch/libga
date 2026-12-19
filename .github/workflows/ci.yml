@@ -109,6 +109,8 @@ jobs:
           python3 -O tools/verify_frozen_reports.py
           python3 benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md > /dev/null
           python3 -O benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md > /dev/null
+          python3 benchmarks/v8_1/report.py --check --check-md > /dev/null
+          python3 -O benchmarks/v8_1/report.py --check --check-md > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v6_1/qual.cpp -o build/v6_1_qual
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV62_OPT benchmarks/v6_2/qual.cpp -o build/v6_2_qual -pthread
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v7/qual.cpp -o build/v7_qual -pthread
@@ -179,6 +181,96 @@ jobs:
           ./build/consumer-build/app
           ./build/consumer-build/legacy_app
           ./build/consumer-build/async_example
+
+  python-bindings:
+    name: Linux Python ${{ matrix.python-version }} Bindings (GCC -Werror, sdist + wheel round-trip)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python test and build frontend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build numpy pytest
+
+      - name: Build clean sdist (PEP 517 isolated) and verify contents
+        run: |
+          rm -rf /tmp/libga-dist /tmp/libga-sdist /tmp/libga-wheel
+          python -m build --sdist --outdir /tmp/libga-dist .
+          python -c "
+          import glob, tarfile
+          tars = glob.glob('/tmp/libga-dist/libga-*.tar.gz')
+          assert len(tars) == 1, tars
+          with tarfile.open(tars[0], 'r:gz') as tf:
+              names = tf.getnames()
+          for n in names:
+              assert '__pycache__' not in n and not n.endswith('.pyc'), f'unexpected cache in sdist: {n}'
+              assert '.pytest_cache' not in n, f'unexpected pytest cache in sdist: {n}'
+              assert '/benchmarks/' not in n and '/docs/' not in n, f'unexpected non-package dir in sdist: {n}'
+          assert any(n.endswith('/pyproject.toml') for n in names)
+          assert any(n.endswith('/include/ga/core.hpp') for n in names)
+          assert any(n.endswith('/python/CMakeLists.txt') for n in names)
+          print(f'sdist clean ({len(names)} entries)')
+          "
+          mkdir -p /tmp/libga-sdist
+          tar -xzf /tmp/libga-dist/libga-*.tar.gz -C /tmp/libga-sdist
+
+      - name: Build wheel from isolated sdist (-Werror), inspect wheel, install & run pytest
+        run: |
+          python -m build --wheel --config-setting=cmake.define.LIBGA_PYTHON_WERROR=ON --outdir /tmp/libga-wheel /tmp/libga-sdist/libga-*
+          python -c "
+          import glob, zipfile
+          whls = glob.glob('/tmp/libga-wheel/libga-*.whl')
+          assert len(whls) == 1, whls
+          with zipfile.ZipFile(whls[0], 'r') as zf:
+              names = zf.namelist()
+          assert 'libga/__init__.py' in names, names
+          assert 'libga/py.typed' in names, names
+          assert any(n.startswith('libga/_libga') and (n.endswith('.so') or n.endswith('.pyd')) for n in names), names
+          for n in names:
+              assert '__pycache__' not in n and not n.endswith('.pyc'), f'unexpected cache in wheel: {n}'
+              assert '/tests/' not in n and not n.startswith('tests/'), f'unexpected tests in wheel: {n}'
+          print(f'wheel clean ({len(names)} entries):', [n for n in names if not n.startswith('libga-')])
+          "
+          python -m pip install --no-deps --force-reinstall /tmp/libga-wheel/libga-*.whl
+          python -c "import libga; from benchmarks.v8_1.report import compute_headers_digest, compute_python_bindings_digest; from pathlib import Path; r = Path('.').resolve(); assert libga.__version__ == '8.1.0'; assert libga.__headers_digest__ == compute_headers_digest(r); assert libga.__python_bindings_digest__ == compute_python_bindings_digest(r); print('libga', libga.__version__, 'provenance OK:', libga.__source_tree_digest__[:16])"
+          pytest -v /tmp/libga-sdist/libga-*/python/tests
+
+  python-bindings-ubsan:
+    name: Linux Python 3.12 Bindings UBSan (GCC -Werror, -fsanitize=undefined)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test and build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build numpy pytest
+
+      - name: Build wheel with UBSan (-fsanitize=undefined -fno-sanitize-recover=undefined) and run pytest
+        env:
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+        run: |
+          rm -rf /tmp/libga-ubsan-wheel
+          python -m build --wheel \
+            --config-setting=cmake.define.LIBGA_PYTHON_WERROR=ON \
+            "--config-setting=cmake.define.CMAKE_CXX_FLAGS=-fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" \
+            "--config-setting=cmake.define.CMAKE_SHARED_LINKER_FLAGS=-fsanitize=undefined" \
+            --outdir /tmp/libga-ubsan-wheel .
+          python -m pip install --no-deps --force-reinstall /tmp/libga-ubsan-wheel/libga-*.whl
+          pytest -v python/tests
 
   macos-optional:
     name: macOS AppleClang Release (-Werror, optional)

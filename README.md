@@ -203,9 +203,58 @@ For heterogeneous external evaluators (e.g., variable-latency simulations or rem
 
 ---
 
+## Python Bindings (Opt-In, `nanobind`)
+
+`libga` ships strictly opt-in C++17 Python bindings (`pyproject.toml` + `python/CMakeLists.txt`, built via `scikit-build-core` and `nanobind`) with **zero impact** on the pure header-only C++17 CMake build (`CMakeLists.txt` remains free of Python dependencies).
+
+### Install from source
+
+```sh
+pip install .
+```
+
+### Quick examples
+
+```python
+import numpy as np
+import libga
+
+# 1. Expensive black-box optimization (Trust-Region Rank-GP BayesOpt)
+bo = libga.BayesOpt(lambda x: float(np.sum((x - 0.3) ** 2)), [-2.0]*6, [2.0]*6, seed=1)
+bo.run(libga.Budget(100))
+print("BayesOpt:", bo.best_score, bo.best)
+
+# 2. Asynchronous token Ask/Tell with busy-point Schur conditioning (func=None supported)
+cfg = libga.BatchBayesOptConfig()
+cfg.batch_size = 4
+cfg.diversity_mode = libga.BatchDiversityMode.posterior_schur
+opt = libga.BatchBayesOpt(None, [-2.0]*6, [2.0]*6, seed=1, config=cfg)
+tok, x = opt.ask_async()
+if tok:
+    opt.try_tell(tok, float(np.sum((x - 0.3) ** 2)))
+
+# 3. Pure-C++ GIL-released Euclidean TSP (runs concurrently across Python threads)
+coords = np.random.default_rng(1).uniform(0.0, 1000.0, size=(200, 2))
+tsp = libga.TspSolver(coords, seed=1, islands=3)
+tsp.run(libga.Budget.from_seconds(0.25))
+print("TSP length:", tsp.best_score, "tour len:", len(tsp.best))
+```
+
+All engines (`LShade`, `SepCmaEs`, `BayesOpt`, `SurrogateLShade`, `SurrogateSepCmaEs`, `ConstrainedLShade`, `ConstrainedBayesOpt`, `BatchBayesOpt` sync/parallel/async, `MoeaD`, `SurrogateMoeaD`, `MapElites`) and combinatorial solvers (`TspSolver`, `VrpTwSolver`, `CvrpSolver`, `PfspSolver`, `GcpSolver`, `QapSolver`, `MaxSatSolver` / `MaxSatSolver.from_maxcut`) are exposed with freshly owned NumPy arrays (`nb::capsule`, zero dangling views into C++ scratch buffers), explicit `C_CONTIGUOUS + ALIGNED` buffer normalization with untyped `std::memcpy` across all 1D/2D `float64` and signed/unsigned `int32` paths (UBSan-clean even on C-contiguous unaligned byte views), strict pre-coercion sequence validation rejecting heterogeneous `bool` / `numpy.bool_` mixes before `np.asarray()`, unified exact 64-bit integer conversion across Python `int`, `IntEnum`, NumPy scalars, 0D NumPy arrays, and `__index__` objects with pre-float domain checks (preserving weights `> 2^53` in MaxSAT), value-snapshotted mutable configs (`def_rw`) under the GIL prior to any GIL release, compile-time source SHA-256 provenance baked into `_libga` (`libga.__build_info__` & `.rodata` stamp), and thread-safe Python exception forwarding across `BatchBayesOpt.run_parallel()`.
+
+---
+
 ## Performance Highlights
 
 Full reproducible benchmark campaigns and integrity reports live in `docs/`:
+
+- **Python Bindings vs SciPy, Optuna & OR-Tools (V8.1, [Report](docs/REPORT-V8-1.md))**:
+  - **Low-Budget Surrogate / Bayesian Optimization (`100` evals, 10 seeds)**: `libga.BayesOpt` (built at `-O3` via `NOMINSIZE`) exhibits **~185×–340× lower optimizer/acquisition overhead** than Optuna's PyTorch `GPSampler` on fast synthetic objectives (`7.4–8.8 ms` vs `1,464–3,013 ms`; on multi-second external simulations, end-to-end wall time is bounded by the objective evaluation cost) while matching `hartmann6` (`-3.3099` vs `-3.3197`, tighter IQR `0.0276` vs `0.1187`), leading on `ackley10` (`2.4812` vs `2.8858`), and beating `GPSampler` by **2.9×** on `rosenbrock10` (`17.07` vs `50.11`, Optuna `TPESampler` `94.91`, SciPy DE `454.89`).
+  - **Derivative-Free Continuous (`2,000` evals, 10 seeds)**: `libga.LShade` / `libga.SepCmaEs` finish in `2.4–2.7 ms` (**~5–7× faster** than SciPy DE/DA, **~210–235× faster** than Optuna `CmaEsSampler`); `libga.SepCmaEs` reaches `0.0000` on `ackley10` while SciPy `dual_annealing` (with local L-BFGS-B) leads on smooth `rosenbrock10` (`0.0000`) and `rastrigin10` (`3.98` vs `13.93`).
+  - **Constrained Engineering (`150` evals, 10 seeds)**: `libga.ConstrainedBayesOpt` achieves `10/10` feasible solutions on all 4 problems (`50.5–141.0 ms`) and beats both Optuna constrained `TPESampler` and SciPy `differential_evolution(NonlinearConstraint)` on `spring` (`0.0127` vs `0.0397` / `0.0216`), `vessel` (`6240.5` vs `12954` / `13619`), and `beam` (`1.8337` vs `2.3486` / `3.1610`), while `scipy_de_cons` (`-0.0956`) and `libga.ConstrainedLShade` (`-0.0907`, `0.3 ms`) lead on sinusoidal `g08`.
+  - **Multi-Objective (`150` evals, 10 seeds)**: `libga.SurrogateMoeaD` achieves **8.1× higher all-evaluated Hypervolume** than Optuna `NSGAIISampler` on `zdt1_6d` (`0.3355` vs `0.0414`) and `5.4264` vs `5.1613` on `dtlz2_6d` while running **~2.3× faster** (`6.4–6.6 ms` vs `14.9 ms`).
+  - **Combinatorial Routing vs Native-Matrix OR-Tools GLS (`PATH_CHEAPEST_ARC + GUIDED_LOCAL_SEARCH`, 5 runs/cell)**: compared against this standard native-matrix OR-Tools GLS configuration at sub-second budgets (`0.15–0.50 s`, zero Python callbacks during search), `libga.TspSolver` hits the exact TSPLIB global optimum on all 4 TSPLIB instances (`kroA100`, `ch150`, `pr226`, `a280`) within `0.15 s` and leads on `10/10` cells for both 1-island and 3-island (`-0.12%` to `-5.76%`, cooperative deadline overshoot `<= 0.017 ms` vs `0.612 ms` for OR-Tools), and `libga.VrpTwSolver` leads on `4/4` Solomon VRPTW cells (`-0.83%` to `-3.35%`, `5/5` exact float64 feasibility, max deadline overshoot `0.028 ms` vs `38.2 ms` for OR-Tools VRPTW).
+  - **Bit-Exact Trajectory Parity, Witness-Verified Equal-Work GIL Scaling & Sweep-Verified Async Python**: C++ vs Python matches **100% of evaluated points and scores in exact order** (`2000/2000` on `LShade/ackley10` and `100/100` on `BayesOpt/hartmann6`, `0.00e+00` max coordinate and score diff; warmed 15-rep end-to-end delta `+0.79 µs/eval` on `LShade` and `+2.18 µs/eval` on `BayesOpt`, the latter within run-to-run timing noise); 4 Python threads running `TspSolver(a280, Budget(10,000,000))` execute bit-identical `Budget.work`, evolutionary `Stats`, 280-city tours (`2579.0`), and trajectory SHA-256 fingerprints at **`3.62×` equal-work speedup** (`321.6 ms -> 88.8 ms`, `90.6%` of the 4-thread ceiling); sweep-line verified Python `ThreadPoolExecutor` async token `BatchBayesOpt` (`max_active_workers <= 4`, unclamped utilization, exact `ProposalToken`/`try_tell()` completed vs integrated tracking) achieves **`2.24×` throughput** (`65.0` vs `29.0` completed `<= 120 ms`, `65.0` vs `28.0` GP-integrated, `93.6%` vs `41.5%` `[0, T]` utilization).
 
 - **Large-scale TSP (up to 15,000 cities)**: the adaptive sparse k-NN builder (contiguous uniform spatial grid on balanced clouds, flat-array 2D KD-tree on clustered/collinear/anisotropic/outlier clouds, and $O(N \cdot k)$ exact coincident fast-path) uses **31.5 MiB RSS** at 15,000 cities (less than the 36.3 MiB dense matrix at 2,000 cities), builds in **0.22–14.79 ms** across all 6 distributions (`uniform` **11.54 ms** / `1.02×`, `clustered` **14.79 ms** / `2.54×`, `collinear` **6.96 ms** / `3.91×`, `anisotropic` **8.97 ms** / `36.8×`, `coincident` **0.22 ms** / `856×`, `single_outlier` **14.78 ms** / `17.6×` vs V6.1), and improves on multi-start Lin-Kernighan by **+1.38%** at 2,500 cities and **+0.74%** at 4,000 cities.
 - **VRPTW (Solomon)**: a deterministic content-verified 4-way Split cache (95.4%–97.3% hit rate, exact fixed-work equivalence) delivers **1.80×–2.02×** full paired throughput (**14.0×** no-LS) and achieves **5/5 feasible solutions** on `solomon50` (857.6) and `solomon100` (mean **1,519.3**).
@@ -224,13 +273,13 @@ Full reproducible benchmark campaigns and integrity reports live in `docs/`:
 - **Surrogate-Assisted Multi-Objective (`SurrogateMoeaD`)**: beats unassisted `MoeaD`, no-screening `sa-moead-rand`, `sa-moead-p1`, and `random` across **8/8** 2D benchmark×budget combinations (`zdt1`, `zdt2`, `zdt3`, `dtlz2` 10D at 150 & 250 real evaluations on comparable all-evaluated fronts), cuts `IGD+` by **2.1×–4.5×**, wins direct search-only equal-wall-clock break-even on strictly deadline-admissible fronts at **100 µs/eval**, and cuts 3-objective `dtlz2_3obj` `IGD+` nearly in half.
 - **Multi-Objective & Quality-Diversity (large budgets)**: `MoeaD` reaches **98.1%–99.3%** of analytical continuous Pareto Hypervolume on 10D ZDT1–ZDT3 & DTLZ2 (IGD+ `0.0038–0.0055`), and `MapElites` achieves **3.25×** higher QD-score than equal-budget random search on the 6-DOF planar arm.
 
-Detailed campaign reports: [V8.0b](docs/REPORT-V8-0b.md) · [V8.0a](docs/REPORT-V8-0a.md) · [V7](docs/REPORT-V7.md) · [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md). *(Historical proofs for V4 (`cd89a23`) and V5/V6–V8.0a (`4c87f96`) are cryptographically authenticated as immutable frozen snapshots against their merged Git commits via `tools/verify_frozen_reports.py`; `REPORT-V8-0b.md` is verified live against current `include/` headers.)*
+Detailed campaign reports: [V8.1](docs/REPORT-V8-1.md) · [V8.0b](docs/REPORT-V8-0b.md) · [V8.0a](docs/REPORT-V8-0a.md) · [V7](docs/REPORT-V7.md) · [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md). *(Historical proofs for V4 (`cd89a23`) and V5/V6–V8.0a (`4c87f96`) are cryptographically authenticated as immutable frozen snapshots against their merged Git commits via `tools/verify_frozen_reports.py`; `REPORT-V8-0b.md` and `REPORT-V8-1.md` are verified live against current `include/` and `python/` sources.)*
 
 ---
 
 ## Testing, Sanitizers, and Verification
 
-CI runs 5 Linux configurations on every push and pull request under `-Werror`: Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` multi-consumer smoke test compiling [`examples/async_coordinator.cpp`](examples/async_coordinator.cpp), `--verify-git-ref`, autonomous frozen historical authentication, and 209 integrity mutations + 15 positive tests), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
+CI runs 9 Linux jobs on every push and pull request under `-Werror`: 5 pure C++17 jobs — Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` multi-consumer smoke test compiling [`examples/async_coordinator.cpp`](examples/async_coordinator.cpp), `--verify-git-ref`, autonomous frozen historical authentication, live V8.0b & V8.1 report verification, and 246 integrity mutations + 17 positive tests), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast) — plus 4 isolated Linux Python jobs (Python 3.10, 3.12 & 3.13 GCC `-Werror` sdist + wheel provenance round-trip + `pytest`, and a dedicated Python 3.12 `UBSan` `-fsanitize=undefined` fail-fast job). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
 
 ```sh
 # 1. Fail-fast AddressSanitizer + UndefinedBehaviorSanitizer build
@@ -239,11 +288,12 @@ cmake --build build-san -j4
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   ctest --test-dir build-san --output-on-failure
 
-# 2. Report & witness integrity checks (live V8.0b + autonomous frozen historical V4..V8.0a)
+# 2. Report & witness integrity checks (live V8.0b + V8.1, autonomous frozen historical V4..V8.0a)
 python3 -O benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md
+python3 -O benchmarks/v8_1/report.py --check --check-md
 python3 -O tools/verify_frozen_reports.py
 python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check
-python3 -O tests/test_report_integrity.py   # 209 tampering mutations rejected + 15 positive acceptance tests
+python3 -O tests/test_report_integrity.py   # 246 tampering mutations rejected + 17 positive acceptance tests
 ```
 
 ---
@@ -254,11 +304,12 @@ python3 -O tests/test_report_integrity.py   # 209 tampering mutations rejected +
 include/
   ga/           Header-only generic engines (core, real, linkage, moqd, surrogate, constrained, batch, surrogate_mo, alloc_tracker)
   problems/     Combinatorial & continuous problem adapters (tsp, cvrp, vrptw, pfsp, gcp, maxsat, qap, ranking, assignment)
+python/         Opt-in nanobind C++17 Python bindings, CMakeLists.txt, libga package, and pytest suite
 apps/           11 CLI executables
 examples/       Self-contained compiled usage examples (e.g., async_coordinator.cpp)
 tests/          C++ suites (correctness, audit oracles, multi-TU), CLI validator, and integrity mutation tests
-benchmarks/     Frozen corpora, evaluation/reporting scripts, and V1–V8.0b artifacts
-docs/           Detailed benchmark reports (V1–V8.0b)
+benchmarks/     Frozen corpora, evaluation/reporting scripts, and V1–V8.1 artifacts
+docs/           Detailed benchmark reports (V1–V8.1)
 tools/          Single-file C++ bundle export & frozen historical report authenticator
 codingame/      Historical single-file TSP exports
 ```
