@@ -1868,6 +1868,79 @@ void v8_2_continuous_tests() {
     }
 }
 
+
+void v8_2_sparse_alpha_tsp_tests() {
+    ga::Random rng(202604);
+    // 1. Dense N=400 with sparse_alpha_candidates=true: tight 1-tree bound, high overlap with exact dense alpha_near_,
+    //    strictly sorted (dist, city) monotonicity on near_, and zero-alloc Engine run
+    {
+        const int n = 400;
+        std::vector<problems::Point> pts(n);
+        for (int i = 0; i < n; ++i) pts[i] = {rng.unit() * 1000.0, rng.unit() * 1000.0};
+        problems::TspConfig cfg_ref, cfg_fast;
+        cfg_ref.neighbours = 16;
+        cfg_fast.neighbours = 16;
+        cfg_fast.sparse_alpha_candidates = true;
+
+        const problems::Tsp tsp_ref(pts, false, cfg_ref);
+        const problems::Tsp tsp_fast(pts, false, cfg_fast);
+        CHECK(tsp_fast.one_tree_bound() > 0.0);
+        CHECK(std::abs(tsp_fast.one_tree_bound() - tsp_ref.one_tree_bound()) <= 0.025 * tsp_ref.one_tree_bound());
+
+        int top1_matches = 0;
+        for (int u = 0; u < n; ++u) {
+            if (tsp_fast.alpha_neighbour_city(u, 0) == tsp_ref.alpha_neighbour_city(u, 0)) ++top1_matches;
+            for (int q = 0; q + 1 < 16; ++q) {
+                const double d0 = tsp_fast.neighbour_dist(u, q), d1 = tsp_fast.neighbour_dist(u, q + 1);
+                const int c0 = tsp_fast.neighbour_city(u, q), c1 = tsp_fast.neighbour_city(u, q + 1);
+                CHECK(c0 != u && c1 != u && c0 != c1);
+                CHECK(d0 < d1 || (d0 == d1 && c0 < c1));
+            }
+        }
+        CHECK(top1_matches > n / 2);
+
+        ga::Engine<const problems::Tsp> e_chk(tsp_fast, 1);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b_chk(50000);
+        e_chk.run(b_chk);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(tsp_fast.one_tree_bound() <= e_chk.best_score());
+    }
+
+    // 2. Truly sparse N=2100 (> DENSE_LIMIT=2000) multi-cluster cloud with sparse_alpha_candidates=true:
+    //    computes quadrant-bridged Held-Karp 1-tree candidates without N^2 dist_ allocation and runs zero-alloc Engine
+    {
+        const int n = 2100;
+        std::vector<problems::Point> pts(n);
+        for (int i = 0; i < n; ++i) {
+            const double cx = 2500.0 * double(i % 6), cy = 2500.0 * double((i / 6) % 4);
+            pts[i] = {cx + rng.normal() * 80.0, cy + rng.normal() * 80.0};
+        }
+        problems::TspConfig scfg;
+        scfg.neighbours = 14;
+        scfg.sparse_alpha_candidates = true;
+        problems::Tsp stsp(pts, true, scfg);
+        CHECK(stsp.is_sparse());
+        CHECK(stsp.sparse_build_stats().hk_edges >= n && stsp.one_tree_bound() > 0.0);
+
+        for (int u : {0, 333, 1050, 2099}) {
+            for (int q = 0; q + 1 < 14; ++q) {
+                const double d0 = stsp.neighbour_dist(u, q), d1 = stsp.neighbour_dist(u, q + 1);
+                const int c0 = stsp.neighbour_city(u, q), c1 = stsp.neighbour_city(u, q + 1);
+                CHECK(d0 < d1 || (d0 == d1 && c0 < c1));
+            }
+        }
+
+        ga::Config ec; ec.population = 4;
+        ga::Engine<problems::Tsp> eng(stsp, 19, ec);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bg(15000);
+        eng.run(bg);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(stsp.valid(eng.best()) && stsp.one_tree_bound() <= eng.best_score());
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -1888,6 +1961,7 @@ int main() {
         v8_2_maxsat_tests();
         v8_2_qap_tests();
         v8_2_continuous_tests();
+        v8_2_sparse_alpha_tsp_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
