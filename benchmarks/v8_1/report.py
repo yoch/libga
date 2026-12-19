@@ -1250,6 +1250,11 @@ struct Ackley10 {{
     double lower(std::size_t) const noexcept {{ return -5.0; }}
     double upper(std::size_t) const noexcept {{ return 5.0; }}
     double evaluate(ga::View<const double> x) const {{
+#if defined(__clang__)
+        // Bit-exact trajectory parity: forbid FMA contraction in the objective only (AppleClang arm64 defaults
+        // to -ffp-contract=on), mirroring the unfused CPython `math` reference objective evaluated via the bindings.
+#pragma clang fp contract(off)
+#endif
         double s1 = 0.0, s2 = 0.0;
         constexpr double tp = 2.0 * 3.14159265358979323846;
         constexpr double e1 = 2.71828182845904523536;
@@ -1266,6 +1271,11 @@ struct Hartmann6 {{
     double lower(std::size_t) const noexcept {{ return 0.0; }}
     double upper(std::size_t) const noexcept {{ return 1.0; }}
     double evaluate(ga::View<const double> x) const {{
+#if defined(__clang__)
+        // Bit-exact trajectory parity: forbid FMA contraction in the objective only (AppleClang arm64 defaults
+        // to -ffp-contract=on), mirroring the unfused CPython `math` reference objective evaluated via the bindings.
+#pragma clang fp contract(off)
+#endif
         static constexpr double alpha[4] = {{1.0, 1.2, 3.0, 3.2}};
         static constexpr double A[4][6] = {{
             {{10.0, 3.0, 17.0, 3.5, 1.7, 8.0}},
