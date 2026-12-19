@@ -4,6 +4,9 @@
 #include <cassert>
 #include <cmath>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace problems {
 
@@ -11,6 +14,7 @@ struct QapConfig {
     int tabu_steps = 128;
     int tabu_tenure = 8;
     double mutation = 0.25;
+    int bls_escapes = 0; // Optional Breakout Local Search perturbation escapes in improve() (0 => fast short tabu)
 };
 
 // Quadratic Assignment Problem (QAPLIB: min_p sum_{i,j} F[i,j] * D[p[i], p[j]]):
@@ -30,15 +34,15 @@ public:
         std::vector<double> delta; // n x n upper-triangular swap delta cache
         std::vector<int> tabu;     // n x n iteration matrix: facility i forbidden at location loc until iter
         std::vector<int> cur, best_x, inv_b, order;
-        std::vector<double> df_row, df_col, dd_row, dd_col;
+        std::vector<double> df_row, df_col, dd_row, dd_col, diag_scratch;
         int problem_n = 0;
-        std::uint64_t swaps = 0, pr_moves = 0;
+        std::uint64_t swaps = 0, pr_moves = 0, bls_escapes = 0, exact_resyncs = 0;
 
         explicit Workspace(int n) :
             delta(std::size_t(n >= 1 && n <= 1000 ? n : throw std::invalid_argument("Qap::Workspace requires n in 1..1000")) * n, 0.0),
             tabu(std::size_t(n) * n, 0),
             cur(n, 0), best_x(n, 0), inv_b(n, 0), order(n, 0),
-            df_row(n, 0.0), df_col(n, 0.0), dd_row(n, 0.0), dd_col(n, 0.0),
+            df_row(n, 0.0), df_col(n, 0.0), dd_row(n, 0.0), dd_col(n, 0.0), diag_scratch(n, 0.0),
             problem_n(n) {}
     };
 
@@ -48,7 +52,8 @@ private:
     static int validate_n(int n, std::size_t f_sz, std::size_t d_sz, QapConfig const& cfg) {
         if (n < 1 || n > 1000 || f_sz != std::size_t(n) * n || d_sz != std::size_t(n) * n)
             throw std::invalid_argument("invalid QAP dimensions");
-        if (cfg.tabu_steps < 0 || cfg.tabu_tenure < 0 || !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
+        if (cfg.tabu_steps < 0 || cfg.tabu_tenure < 0 || cfg.bls_escapes < 0 ||
+            !std::isfinite(cfg.mutation) || cfg.mutation < 0.0 || cfg.mutation > 1.0)
             throw std::invalid_argument("invalid QAP configuration");
         return n;
     }
@@ -56,7 +61,8 @@ private:
         if (ws.problem_n != n_ ||
             ws.delta.size() != std::size_t(n_) * std::size_t(n_) ||
             ws.tabu.size() != std::size_t(n_) * std::size_t(n_) ||
-            ws.inv_b.size() != std::size_t(n_))
+            ws.inv_b.size() != std::size_t(n_) ||
+            ws.diag_scratch.size() != std::size_t(n_))
             throw std::invalid_argument(ctx);
     }
     void validate_genes(ga::ConstGenes x, const char* ctx) const {
@@ -250,38 +256,96 @@ public:
         const double* d_qu = D_.data() + std::size_t(qu) * n_;
         const double* d_qv = D_.data() + std::size_t(qv) * n_;
 
+        // Branchless Rank-2 outer-product update over j in [i+1, n_):
+        // All (u, k) and (v, k) entries touched at j == u or j == v are overwritten by exact O(n) swap_delta() below.
         if (sym_zero_diag_) {
             for (int k = 0; k < n_; ++k) {
-                ws.df_row[k] = fu[k] - fv[k];
-                ws.dd_row[k] = d_qu[x[k]] - d_qv[x[k]];
+                const double dfk = 2.0 * (fu[k] - fv[k]);
+                const double ddk = d_qu[x[k]] - d_qv[x[k]];
+                ws.df_row[k] = dfk;
+                ws.dd_row[k] = ddk;
+                ws.diag_scratch[k] = dfk * ddk;
             }
             for (int i = 0; i < n_; ++i) {
                 if (i == u || i == v) continue;
                 if (!budget.tick()) return false;
-                const double dfi = ws.df_row[i], ddi = ws.dd_row[i];
+                const double dfi = ws.df_row[i], ddi = ws.dd_row[i], dii = ws.diag_scratch[i];
                 double* row_i = ws.delta.data() + std::size_t(i) * n_;
-                for (int j = i + 1; j < n_; ++j) {
-                    if (j == u || j == v) continue;
-                    row_i[j] += 2.0 * (dfi - ws.df_row[j]) * (ws.dd_row[j] - ddi);
+                int j = i + 1;
+#if defined(__AVX2__)
+                const __m256d v_dfi = _mm256_set1_pd(dfi);
+                const __m256d v_ddi = _mm256_set1_pd(ddi);
+                const __m256d v_dii = _mm256_set1_pd(dii);
+                for (; j + 4 <= n_; j += 4) {
+                    __m256d cur = _mm256_loadu_pd(row_i + j);
+                    const __m256d ddj = _mm256_loadu_pd(ws.dd_row.data() + j);
+                    const __m256d dfj = _mm256_loadu_pd(ws.df_row.data() + j);
+                    const __m256d dgj = _mm256_loadu_pd(ws.diag_scratch.data() + j);
+#if defined(__FMA__)
+                    cur = _mm256_fmadd_pd(v_dfi, ddj, cur);
+                    cur = _mm256_fmadd_pd(v_ddi, dfj, cur);
+#else
+                    cur = _mm256_add_pd(cur, _mm256_mul_pd(v_dfi, ddj));
+                    cur = _mm256_add_pd(cur, _mm256_mul_pd(v_ddi, dfj));
+#endif
+                    cur = _mm256_sub_pd(cur, _mm256_add_pd(v_dii, dgj));
+                    _mm256_storeu_pd(row_i + j, cur);
+                }
+#endif
+                for (; j < n_; ++j) {
+                    row_i[j] += dfi * ws.dd_row[j] + ddi * ws.df_row[j] - dii - ws.diag_scratch[j];
                 }
             }
         } else {
             for (int k = 0; k < n_; ++k) {
-                ws.df_row[k] = fu[k] - fv[k];
-                ws.df_col[k] = f_at(k, u) - f_at(k, v);
-                ws.dd_row[k] = d_qu[x[k]] - d_qv[x[k]];
-                ws.dd_col[k] = d_at(x[k], qu) - d_at(x[k], qv);
+                const double dfr = fu[k] - fv[k];
+                const double dfc = f_at(k, u) - f_at(k, v);
+                const double ddr = d_qu[x[k]] - d_qv[x[k]];
+                const double ddc = d_at(x[k], qu) - d_at(x[k], qv);
+                ws.df_row[k] = dfr;
+                ws.df_col[k] = dfc;
+                ws.dd_row[k] = ddr;
+                ws.dd_col[k] = ddc;
+                ws.diag_scratch[k] = dfr * ddr + dfc * ddc;
             }
             for (int i = 0; i < n_; ++i) {
                 if (i == u || i == v) continue;
                 if (!budget.tick()) return false;
                 const double dfri = ws.df_row[i], dfci = ws.df_col[i];
                 const double ddri = ws.dd_row[i], ddci = ws.dd_col[i];
+                const double dii = ws.diag_scratch[i];
                 double* row_i = ws.delta.data() + std::size_t(i) * n_;
-                for (int j = i + 1; j < n_; ++j) {
-                    if (j == u || j == v) continue;
-                    row_i[j] += (dfri - ws.df_row[j]) * (ws.dd_row[j] - ddri)
-                              + (dfci - ws.df_col[j]) * (ws.dd_col[j] - ddci);
+                int j = i + 1;
+#if defined(__AVX2__)
+                const __m256d v_dfri = _mm256_set1_pd(dfri), v_ddri = _mm256_set1_pd(ddri);
+                const __m256d v_dfci = _mm256_set1_pd(dfci), v_ddci = _mm256_set1_pd(ddci);
+                const __m256d v_dii = _mm256_set1_pd(dii);
+                for (; j + 4 <= n_; j += 4) {
+                    __m256d cur = _mm256_loadu_pd(row_i + j);
+                    const __m256d ddrj = _mm256_loadu_pd(ws.dd_row.data() + j);
+                    const __m256d dfrj = _mm256_loadu_pd(ws.df_row.data() + j);
+                    const __m256d ddcj = _mm256_loadu_pd(ws.dd_col.data() + j);
+                    const __m256d dfcj = _mm256_loadu_pd(ws.df_col.data() + j);
+                    const __m256d dgj = _mm256_loadu_pd(ws.diag_scratch.data() + j);
+#if defined(__FMA__)
+                    cur = _mm256_fmadd_pd(v_dfri, ddrj, cur);
+                    cur = _mm256_fmadd_pd(v_ddri, dfrj, cur);
+                    cur = _mm256_fmadd_pd(v_dfci, ddcj, cur);
+                    cur = _mm256_fmadd_pd(v_ddci, dfcj, cur);
+#else
+                    cur = _mm256_add_pd(cur, _mm256_mul_pd(v_dfri, ddrj));
+                    cur = _mm256_add_pd(cur, _mm256_mul_pd(v_ddri, dfrj));
+                    cur = _mm256_add_pd(cur, _mm256_mul_pd(v_dfci, ddcj));
+                    cur = _mm256_add_pd(cur, _mm256_mul_pd(v_ddci, dfcj));
+#endif
+                    cur = _mm256_sub_pd(cur, _mm256_add_pd(v_dii, dgj));
+                    _mm256_storeu_pd(row_i + j, cur);
+                }
+#endif
+                for (; j < n_; ++j) {
+                    row_i[j] += dfri * ws.dd_row[j] + ddri * ws.df_row[j]
+                              + dfci * ws.dd_col[j] + ddci * ws.df_col[j]
+                              - dii - ws.diag_scratch[j];
                 }
             }
         }
@@ -299,11 +363,137 @@ public:
         return true;
     }
 
+    // Zero-allocation Breakout Local Search (Benlic & Hao) with drift-safe periodic exact delta resynchronization.
+    void breakout_local_search(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng,
+                               ga::Budget& budget, int max_escapes) const {
+        validate_ws(ws, "Qap::breakout_local_search incompatible Workspace");
+        validate_genes(ga::readonly(x), "Qap::breakout_local_search genome dimension mismatch");
+        if (n_ < 2 || max_escapes < 0) return;
+        std::fill(ws.tabu.begin(), ws.tabu.end(), 0);
+        if (!init_delta_matrix(ga::readonly(x), ws, budget)) return;
+        ++ws.exact_resyncs;
+
+        double cur_cost = evaluate(ga::readonly(x));
+        double best_cost = cur_cost;
+        std::copy(x.begin(), x.end(), ws.best_x.begin());
+
+        const int L_min = std::max(2, n_ / 10);
+        const int L_max = std::max(4, n_ / 3);
+        const int base_tenure = std::max(2, std::min(config_.tabu_tenure, n_ - 1));
+        int L = L_min, omega = 0, step_id = 0;
+
+        auto apply_swap = [&](int u, int v, double d_val, bool& ok_budget) -> bool {
+            const int pu_old = x[u], pv_old = x[v];
+            std::swap(x[u], x[v]);
+            cur_cost += d_val;
+            ++ws.swaps;
+            ++step_id;
+            ws.tabu[std::size_t(u) * n_ + pu_old] = step_id + base_tenure + int(rng.index(4));
+            ws.tabu[std::size_t(v) * n_ + pv_old] = step_id + base_tenure + int(rng.index(4));
+
+            bool hit_best = false;
+            if (cur_cost < best_cost - 1e-9 * (1.0 + std::abs(best_cost))) {
+                const double exact_c = evaluate(ga::readonly(x));
+                cur_cost = exact_c;
+                if (exact_c < best_cost - 1e-10) {
+                    best_cost = exact_c;
+                    std::copy(x.begin(), x.end(), ws.best_x.begin());
+                    omega = 0;
+                    L = L_min;
+                    hit_best = true;
+                }
+            }
+            if ((step_id & 2047) == 0) {
+                cur_cost = evaluate(ga::readonly(x));
+                ++ws.exact_resyncs;
+                ok_budget = init_delta_matrix(ga::readonly(x), ws, budget);
+            } else {
+                ok_budget = update_delta_after_swap(ga::readonly(x), u, v, ws, budget);
+            }
+            return hit_best;
+        };
+
+        for (int esc = 0; esc <= max_escapes && !budget.stopped(); ++esc) {
+            // 1. Steepest descent to a verified 2-exchange local minimum
+            while (!budget.stopped()) {
+                const double eps = -1e-9 * (1.0 + std::abs(cur_cost));
+                double best_d = eps;
+                int br = -1, bs = -1;
+                for (int r = 0; r < n_; ++r) {
+                    if (!budget.tick()) goto finish_bls;
+                    const double* d_row = ws.delta.data() + std::size_t(r) * n_;
+                    for (int s = r + 1; s < n_; ++s) {
+                        if (d_row[s] < best_d) { best_d = d_row[s]; br = r; bs = s; }
+                    }
+                }
+                if (br < 0) break;
+                if (best_d > -1e-6 * (1.0 + std::abs(cur_cost))) {
+                    const double exact_d = swap_delta(ga::readonly(x), br, bs);
+                    if (exact_d >= eps) {
+                        cur_cost = evaluate(ga::readonly(x));
+                        ++ws.exact_resyncs;
+                        if (!init_delta_matrix(ga::readonly(x), ws, budget)) goto finish_bls;
+                        continue;
+                    }
+                    best_d = exact_d;
+                }
+                bool ok = true;
+                (void)apply_swap(br, bs, best_d, ok);
+                if (!ok) goto finish_bls;
+            }
+            if (esc == max_escapes || budget.stopped()) break;
+
+            // 2. Adaptive directed-tabu / random-jump perturbation
+            ++ws.bls_escapes;
+            if (++omega > 4) { L = std::min(L_max, L + 1); omega = 0; }
+            const bool random_jump = (rng.unit() < 0.15) || (n_ == 2);
+            for (int p = 0; p < L && !budget.stopped(); ++p) {
+                int br = -1, bs = -1;
+                if (random_jump) {
+                    if (!budget.tick()) goto finish_bls;
+                    br = int(rng.index(std::size_t(n_)));
+                    bs = int(rng.index(std::size_t(n_ - 1)));
+                    if (bs >= br) ++bs;
+                    if (br > bs) std::swap(br, bs);
+                } else {
+                    double best_d = std::numeric_limits<double>::infinity();
+                    for (int r = 0; r < n_; ++r) {
+                        if (!budget.tick()) goto finish_bls;
+                        const double* d_row = ws.delta.data() + std::size_t(r) * n_;
+                        for (int s = r + 1; s < n_; ++s) {
+                            const double d = d_row[s];
+                            const bool is_tabu = (ws.tabu[std::size_t(r) * n_ + x[s]] > step_id) &&
+                                                 (ws.tabu[std::size_t(s) * n_ + x[r]] > step_id);
+                            const bool aspires = (cur_cost + d < best_cost - 1e-10);
+                            if ((!is_tabu || aspires) && d < best_d) { best_d = d; br = r; bs = s; }
+                        }
+                    }
+                }
+                if (br < 0) break;
+                bool ok = true;
+                const bool hit_best = apply_swap(br, bs, ws.delta[std::size_t(br) * n_ + bs], ok);
+                if (!ok) goto finish_bls;
+                if (hit_best) break;
+            }
+        }
+finish_bls:
+        std::copy(ws.best_x.begin(), ws.best_x.end(), x.begin());
+        cost = best_cost;
+    }
+    void breakout_local_search(ga::Genes x, double& cost, ga::Random& rng, ga::Budget& budget, int max_escapes) {
+        breakout_local_search(x, cost, default_ws_, rng, budget, max_escapes);
+    }
+
     // Taillard Robust Tabu Search polish with exact O(n^2) incremental delta matrix update for all QAP instances.
     void improve(ga::Genes x, double& cost, Workspace& ws, ga::Random& rng, ga::Budget& budget) const {
         validate_ws(ws, "Qap::improve incompatible Workspace");
         validate_genes(ga::readonly(x), "Qap::improve genome dimension mismatch");
-        if (n_ < 2 || config_.tabu_steps == 0) return;
+        if (n_ < 2) return;
+        if (config_.bls_escapes > 0) {
+            breakout_local_search(x, cost, ws, rng, budget, config_.bls_escapes);
+            return;
+        }
+        if (config_.tabu_steps == 0) return;
         std::fill(ws.tabu.begin(), ws.tabu.end(), 0);
         if (!init_delta_matrix(ga::readonly(x), ws, budget)) return;
 

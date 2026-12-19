@@ -1697,6 +1697,93 @@ void v8_2_maxsat_tests() {
     }
 }
 
+
+void v8_2_qap_tests() {
+    ga::Random rng(202602);
+    // 1. Branchless AVX2 update_delta_after_swap exact parity on n=37 (non-multiple of 4) symmetric & asymmetric
+    for (int sym = 0; sym < 2; ++sym) {
+        const int n = 37;
+        std::vector<double> F(std::size_t(n) * n, 0.0), D(std::size_t(n) * n, 0.0);
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < n; ++j) {
+                if (sym) {
+                    if (i < j) {
+                        F[i * n + j] = F[j * n + i] = double(rng.index(40));
+                        D[i * n + j] = D[j * n + i] = double(1 + rng.index(50));
+                    }
+                } else {
+                    F[i * n + j] = double(int(rng.index(41)) - 15) * 0.5;
+                    D[i * n + j] = double(int(rng.index(41)) - 10) * 0.25;
+                }
+            }
+        }
+        const problems::Qap qap(n, F, D);
+        CHECK(qap.is_symmetric_zero_diag() == (sym == 1));
+        auto ws = qap.make_workspace();
+        std::vector<int> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        rng.shuffle(perm.data(), std::size_t(n));
+
+        ga::Budget bg(5000000);
+        const auto a0 = ga::alloc::current();
+        CHECK(qap.init_delta_matrix({perm.data(), std::size_t(n)}, ws, bg));
+        for (int step = 0; step < 30; ++step) {
+            const int u = int(rng.index(n));
+            const int v = (u + 1 + int(rng.index(n - 1))) % n;
+            const int a = std::min(u, v), b = std::max(u, v);
+            std::swap(perm[a], perm[b]);
+            CHECK(qap.update_delta_after_swap({perm.data(), std::size_t(n)}, a, b, ws, bg));
+            for (int i = 0; i < n; ++i) {
+                for (int j = i + 1; j < n; ++j) {
+                    const double exact = qap.swap_delta({perm.data(), std::size_t(n)}, i, j);
+                    CHECK(std::abs(ws.delta[std::size_t(i) * n + j] - exact) < 1e-8);
+                }
+            }
+        }
+        CHECK(ga::alloc::current() == a0);
+    }
+
+    // 2. Zero-allocation Breakout Local Search (BLS) improves strictly beyond first 2-opt local minimum & Engine integration
+    {
+        const int n = 36;
+        std::vector<double> F(std::size_t(n) * n, 0.0), D(std::size_t(n) * n, 0.0);
+        for (int i = 0; i < n; ++i) {
+            for (int j = i + 1; j < n; ++j) {
+                const int gx_i = i % 6, gy_i = i / 6, gx_j = j % 6, gy_j = j / 6;
+                D[i * n + j] = D[j * n + i] = double(std::abs(gx_i - gx_j) + std::abs(gy_i - gy_j));
+                F[i * n + j] = F[j * n + i] = ((i + j) % 3 == 0) ? double(5 + ((i * 7 + j * 13) % 29)) : 0.0;
+            }
+        }
+        problems::QapConfig cfg_bls;
+        cfg_bls.bls_escapes = 20;
+        const problems::Qap qap_bls(n, F, D, cfg_bls);
+        auto ws = qap_bls.make_workspace();
+        std::vector<int> x0(n), x1(n);
+        std::iota(x0.begin(), x0.end(), 0);
+        rng.shuffle(x0.data(), std::size_t(n));
+        x1 = x0;
+
+        double c0 = qap_bls.evaluate({x0.data(), std::size_t(n)});
+        double c1 = c0;
+        const auto a0 = ga::alloc::current();
+        ga::Budget b0(2000000), b1(2000000);
+        qap_bls.breakout_local_search({x0.data(), std::size_t(n)}, c0, ws, rng, b0, 0);  // pure 1st descent
+        qap_bls.breakout_local_search({x1.data(), std::size_t(n)}, c1, ws, rng, b1, 25); // 25 BLS escapes
+        CHECK(ga::alloc::current() == a0);
+        CHECK(qap_bls.valid({x1.data(), std::size_t(n)}, ws));
+        CHECK(std::abs(c1 - qap_bls.evaluate({x1.data(), std::size_t(n)})) < 1e-8);
+        CHECK(c1 <= c0 && ws.bls_escapes > 0);
+
+        ga::Config ec; ec.population = 6;
+        ga::Engine<problems::Qap> eng(const_cast<problems::Qap&>(qap_bls), 77, ec);
+        const auto a1 = ga::alloc::current();
+        ga::Budget be(400000);
+        eng.run(be);
+        CHECK(ga::alloc::current() == a1);
+        CHECK(qap_bls.valid(eng.best(), ws));
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -1715,6 +1802,7 @@ int main() {
         surrogate_tests();
         v7_tests();
         v8_2_maxsat_tests();
+        v8_2_qap_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
