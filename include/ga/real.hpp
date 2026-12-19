@@ -932,4 +932,541 @@ public:
     double best_score() const noexcept { return best_score_; }
 };
 
+
+// Smooth mirror reflection into [0, 1] (preserves gradient continuity across box boundaries without boundary pile-up).
+inline double reflect_unit(double u) noexcept {
+    if (!std::isfinite(u)) return 0.5;
+    if (u >= 0.0 && u <= 1.0) return u;
+    double t = std::fmod(u, 2.0);
+    if (t < 0.0) t += 2.0;
+    return (t <= 1.0) ? t : (2.0 - t);
+}
+
+struct CovCmaConfig {
+    std::size_t lambda = 0;      // 0 => auto max(6, 4 + floor(3 * ln(n)))
+    double initial_sigma = 0.25; // fraction of (upper - lower) per coordinate; admissible in [1e-12, 1e6]
+};
+
+// Full-Covariance Rank-(1 + mu) CMA-ES with Lazy Cyclic-Jacobi Eigendecomposition (Hansen 2016).
+// Refreshing C = B * D^2 * B^T every max(lambda, floor(n / (10 * (c1 + cmu)))) evaluations reduces
+// eigendecomposition overhead to O(n^2) amortized per evaluation while learning arbitrary rotated valleys.
+// Internal state operates in unit-normalized [0, 1]^n coordinates with smooth mirror reflection.
+// Zero heap allocations inside run(); resumable across Budgets; deterministic under fixed work Budget.
+template<class ContinuousProblem, Objective Direction = Objective::minimize> class CovCmaEs {
+    static constexpr std::size_t MAX_DIM = 1024;
+    static constexpr double MIN_INITIAL_SIGMA = 1e-12;
+    static constexpr double MAX_INITIAL_SIGMA = 1e6;
+    static constexpr double MIN_ACTIVE_SIGMA = 1e-15;
+
+    ContinuousProblem& problem_;
+    CovCmaConfig cfg_;
+    Random rng_;
+    std::size_t n_ = 0, lambda_ = 0, mu_ = 0, eigen_period_ = 1, gen_cursor_ = 0;
+    double sigma_ = 0.25, mueff_ = 1.0, cs_ = 0.0, damps_ = 1.0, cc_ = 0.0, c1_ = 0.0, cmu_ = 0.0, chi_n_ = 1.0;
+    std::vector<double> lo_, hi_, mean_u_, old_mean_u_, mean_, best_u_, ps_, pc_, diag_d_;
+    std::vector<double> C_, B_, jacobi_a_, weights_;
+    std::vector<double> samples_u_, cur_x_, y_mean_, cinv_y_, tmp_d_, fitness_, best_;
+    std::vector<std::size_t> order_;
+    double best_score_;
+    std::uint64_t gen_ = 0, last_eigen_eval_ = 0, eigen_updates_ = 0;
+    bool initialized_ = false, has_best_ = false, cand_ready_ = false;
+
+    bool better(double a, double b) const noexcept {
+        if constexpr (Direction == Objective::minimize) return a < b;
+        else return a > b;
+    }
+
+    void sync_mean_world() noexcept {
+        for (std::size_t d = 0; d < n_; ++d) mean_[d] = safe_lerp(lo_[d], hi_[d], mean_u_[d]);
+    }
+
+    void reset_isotropic() noexcept {
+        sigma_ = std::max(MIN_INITIAL_SIGMA, std::min(1.0, cfg_.initial_sigma * 0.5));
+        std::fill(ps_.begin(), ps_.end(), 0.0);
+        std::fill(pc_.begin(), pc_.end(), 0.0);
+        std::fill(diag_d_.begin(), diag_d_.end(), 1.0);
+        std::fill(C_.begin(), C_.end(), 0.0);
+        std::fill(B_.begin(), B_.end(), 0.0);
+        for (std::size_t i = 0; i < n_; ++i) C_[i * n_ + i] = B_[i * n_ + i] = 1.0;
+        std::copy(best_u_.begin(), best_u_.end(), mean_u_.begin());
+        sync_mean_world();
+    }
+
+    void jacobi_eigen() noexcept {
+        std::copy(C_.begin(), C_.end(), jacobi_a_.begin());
+        std::fill(B_.begin(), B_.end(), 0.0);
+        for (std::size_t i = 0; i < n_; ++i) B_[i * n_ + i] = 1.0;
+
+        for (int sweep = 0; sweep < 18; ++sweep) {
+            double max_off = 0.0;
+            for (std::size_t p = 0; p < n_; ++p) {
+                const double* row_p = jacobi_a_.data() + p * n_;
+                for (std::size_t q = p + 1; q < n_; ++q) max_off = std::max(max_off, std::abs(row_p[q]));
+            }
+            if (max_off < 1e-13) break;
+
+            for (std::size_t p = 0; p < n_; ++p) {
+                for (std::size_t q = p + 1; q < n_; ++q) {
+                    const double apq = jacobi_a_[p * n_ + q];
+                    if (std::abs(apq) < 1e-15) continue;
+                    const double app = jacobi_a_[p * n_ + p], aqq = jacobi_a_[q * n_ + q];
+                    const double tau = (aqq - app) / (2.0 * apq);
+                    const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                                  : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                    const double c = 1.0 / std::sqrt(1.0 + t * t), s = t * c;
+                    jacobi_a_[p * n_ + p] = app - t * apq;
+                    jacobi_a_[q * n_ + q] = aqq + t * apq;
+                    jacobi_a_[p * n_ + q] = jacobi_a_[q * n_ + p] = 0.0;
+
+                    for (std::size_t r = 0; r < n_; ++r) {
+                        if (r != p && r != q) {
+                            const double arp = jacobi_a_[r * n_ + p], arq = jacobi_a_[r * n_ + q];
+                            jacobi_a_[r * n_ + p] = jacobi_a_[p * n_ + r] = c * arp - s * arq;
+                            jacobi_a_[r * n_ + q] = jacobi_a_[q * n_ + r] = s * arp + c * arq;
+                        }
+                        const double brp = B_[r * n_ + p], brq = B_[r * n_ + q];
+                        B_[r * n_ + p] = c * brp - s * brq;
+                        B_[r * n_ + q] = s * brp + c * brq;
+                    }
+                }
+            }
+        }
+        for (std::size_t i = 0; i < n_; ++i) {
+            const double ev = jacobi_a_[i * n_ + i];
+            diag_d_[i] = std::isfinite(ev) ? std::sqrt(clamp_box(ev, 1e-24, 1e12)) : 1.0;
+        }
+        ++eigen_updates_;
+    }
+
+    void sample_point(double* u_out, double* x_out) noexcept {
+        for (std::size_t j = 0; j < n_; ++j) tmp_d_[j] = diag_d_[j] * rng_.normal();
+        for (std::size_t r = 0; r < n_; ++r) {
+            const double* Br = B_.data() + r * n_;
+            double s = 0.0;
+            for (std::size_t c = 0; c < n_; ++c) s += Br[c] * tmp_d_[c];
+            const double u = reflect_unit(mean_u_[r] + sigma_ * s);
+            u_out[r] = u;
+            x_out[r] = safe_lerp(lo_[r], hi_[r], u);
+        }
+    }
+
+public:
+    std::uint64_t evaluations = 0;
+
+    CovCmaEs(ContinuousProblem& problem, std::uint64_t seed, CovCmaConfig cfg = {}) :
+        problem_(problem), cfg_(cfg), rng_(seed), n_(problem.size()) {
+        lambda_ = cfg_.lambda ? cfg_.lambda : std::max<std::size_t>(6, 4 + static_cast<std::size_t>(
+            3.0 * std::log(double(std::max<std::size_t>(2, n_)))));
+        mu_ = lambda_ / 2;
+        if (!n_ || n_ > MAX_DIM || lambda_ < 4 || !std::isfinite(cfg_.initial_sigma) ||
+            cfg_.initial_sigma < MIN_INITIAL_SIGMA || cfg_.initial_sigma > MAX_INITIAL_SIGMA)
+            throw std::invalid_argument("CovCmaEs requires dim in 1..1024, lambda >= 4 and initial_sigma in [1e-12, 1e6]");
+        lo_.resize(n_);
+        hi_.resize(n_);
+        for (std::size_t d = 0; d < n_; ++d) {
+            const double lo = problem_.lower(d), hi = problem_.upper(d);
+            const double half_span = 0.5 * hi - 0.5 * lo;
+            if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi) ||
+                !std::isfinite(half_span) || !(half_span > 0.0))
+                throw std::invalid_argument("CovCmaEs requires finite bounds lo < hi");
+            lo_[d] = lo;
+            hi_[d] = hi;
+        }
+        const std::size_t n2 = detail::SepCmaCore::checked_mul(n_, n_);
+        mean_u_.assign(n_, 0.5);
+        old_mean_u_.assign(n_, 0.5);
+        mean_.assign(n_, 0.0);
+        best_u_.assign(n_, 0.5);
+        ps_.assign(n_, 0.0);
+        pc_.assign(n_, 0.0);
+        diag_d_.assign(n_, 1.0);
+        C_.assign(n2, 0.0);
+        B_.assign(n2, 0.0);
+        jacobi_a_.assign(n2, 0.0);
+        for (std::size_t i = 0; i < n_; ++i) C_[i * n_ + i] = B_[i * n_ + i] = 1.0;
+
+        weights_.resize(mu_);
+        double w_sum = 0.0, w_sq = 0.0;
+        for (std::size_t i = 0; i < mu_; ++i) {
+            weights_[i] = std::log(double(mu_) + 0.5) - std::log(double(i + 1));
+            w_sum += weights_[i];
+        }
+        for (std::size_t i = 0; i < mu_; ++i) {
+            weights_[i] /= w_sum;
+            w_sq += weights_[i] * weights_[i];
+        }
+        mueff_ = 1.0 / w_sq;
+        const double dn = double(n_);
+        cc_ = (4.0 + mueff_ / dn) / (dn + 4.0 + 2.0 * mueff_ / dn);
+        cs_ = (mueff_ + 2.0) / (dn + mueff_ + 5.0);
+        c1_ = 2.0 / ((dn + 1.3) * (dn + 1.3) + mueff_);
+        cmu_ = std::min(1.0 - c1_, 2.0 * (mueff_ - 2.0 + 1.0 / mueff_) / ((dn + 2.0) * (dn + 2.0) + mueff_));
+        damps_ = 1.0 + 2.0 * std::max(0.0, std::sqrt((mueff_ - 1.0) / (dn + 1.0)) - 1.0) + cs_;
+        chi_n_ = std::sqrt(dn) * (1.0 - 1.0 / (4.0 * dn) + 1.0 / (21.0 * dn * dn));
+        eigen_period_ = std::max<std::size_t>(lambda_,
+            static_cast<std::size_t>(dn / (10.0 * (c1_ + cmu_) + 1e-9)));
+
+        samples_u_.resize(detail::SepCmaCore::checked_mul(lambda_, n_));
+        cur_x_.resize(n_);
+        y_mean_.resize(n_);
+        cinv_y_.resize(n_);
+        tmp_d_.resize(n_);
+        fitness_.resize(lambda_);
+        order_.resize(lambda_);
+        best_.assign(n_, 0.0);
+        best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
+                                                         : -std::numeric_limits<double>::infinity();
+    }
+
+    void run(Budget& budget) {
+        budget.reset_poll();
+        if (!initialized_) {
+            sigma_ = cfg_.initial_sigma;
+            for (std::size_t d = 0; d < n_; ++d) mean_u_[d] = 0.25 + 0.5 * rng_.unit();
+            sync_mean_world();
+            initialized_ = true;
+        }
+
+        while (!budget.stopped() || evaluations == 0) {
+            for (; gen_cursor_ < lambda_; ++gen_cursor_) {
+                if (!(evaluations == 0 && gen_cursor_ == 0) && budget.stopped()) break;
+                double* uk = samples_u_.data() + gen_cursor_ * n_;
+                if (!cand_ready_) {
+                    sample_point(uk, cur_x_.data());
+                    cand_ready_ = true;
+                }
+                if (evaluations == 0 && gen_cursor_ == 0) (void)budget.evaluation_tick();
+                else if (!budget.evaluation_tick()) break;
+                cand_ready_ = false;
+                const double sc = problem_.evaluate(View<const double>{cur_x_.data(), n_});
+                if (!std::isfinite(sc)) throw std::domain_error("nonfinite CovCmaEs fitness");
+                fitness_[gen_cursor_] = sc;
+                ++evaluations;
+                if (!has_best_ || better(sc, best_score_)) {
+                    best_score_ = sc;
+                    copy(View<const double>{cur_x_.data(), n_}, View<double>{best_.data(), n_});
+                    copy(View<const double>{uk, n_}, View<double>{best_u_.data(), n_});
+                    has_best_ = true;
+                }
+            }
+            if (gen_cursor_ < lambda_) break;
+            gen_cursor_ = 0;
+            ++gen_;
+
+            std::iota(order_.begin(), order_.end(), 0);
+            std::sort(order_.begin(), order_.end(), [&](std::size_t a, std::size_t b) {
+                return fitness_[a] == fitness_[b] ? a < b : better(fitness_[a], fitness_[b]);
+            });
+
+            std::copy(mean_u_.begin(), mean_u_.end(), old_mean_u_.begin());
+            std::fill(mean_u_.begin(), mean_u_.end(), 0.0);
+            for (std::size_t r = 0; r < mu_; ++r) {
+                const double w = weights_[r];
+                const double* ur = samples_u_.data() + order_[r] * n_;
+                for (std::size_t j = 0; j < n_; ++j) mean_u_[j] += w * ur[j];
+            }
+            for (std::size_t j = 0; j < n_; ++j) mean_u_[j] = clamp_box(mean_u_[j], 0.0, 1.0);
+
+            const double inv_sig = 1.0 / std::max(MIN_ACTIVE_SIGMA, sigma_);
+            for (std::size_t j = 0; j < n_; ++j) y_mean_[j] = (mean_u_[j] - old_mean_u_[j]) * inv_sig;
+
+            for (std::size_t c = 0; c < n_; ++c) {
+                double s = 0.0;
+                for (std::size_t r = 0; r < n_; ++r) s += B_[r * n_ + c] * y_mean_[r];
+                tmp_d_[c] = s / std::max(1e-18, diag_d_[c]);
+            }
+            for (std::size_t r = 0; r < n_; ++r) {
+                const double* Br = B_.data() + r * n_;
+                double s = 0.0;
+                for (std::size_t c = 0; c < n_; ++c) s += Br[c] * tmp_d_[c];
+                cinv_y_[r] = s;
+            }
+
+            const double cs_fac = std::sqrt(cs_ * (2.0 - cs_) * mueff_);
+            double ps_norm2 = 0.0;
+            bool state_ok = std::isfinite(sigma_) && sigma_ >= MIN_ACTIVE_SIGMA;
+            for (std::size_t j = 0; j < n_ && state_ok; ++j) {
+                ps_[j] = (1.0 - cs_) * ps_[j] + cs_fac * cinv_y_[j];
+                if (!std::isfinite(ps_[j])) { state_ok = false; break; }
+                ps_norm2 += ps_[j] * ps_[j];
+            }
+            if (!state_ok || !std::isfinite(ps_norm2)) {
+                reset_isotropic();
+                continue;
+            }
+
+            const double ps_norm = std::sqrt(ps_norm2);
+            const double hsig = (ps_norm < (1.4 + 2.0 / (double(n_) + 1.0)) * chi_n_ *
+                                           std::sqrt(1.0 - std::pow(1.0 - cs_, 2.0 * double(gen_))))
+                ? 1.0 : 0.0;
+            const double cc_fac = hsig * std::sqrt(cc_ * (2.0 - cc_) * mueff_);
+            for (std::size_t j = 0; j < n_; ++j) pc_[j] = (1.0 - cc_) * pc_[j] + cc_fac * y_mean_[j];
+
+            const double old_cov_w = 1.0 - c1_ - cmu_ + (1.0 - hsig) * c1_ * cc_ * (2.0 - cc_);
+            for (std::size_t i = 0; i < n_; ++i) {
+                double* Ci = C_.data() + i * n_;
+                for (std::size_t j = 0; j <= i; ++j) Ci[j] = old_cov_w * Ci[j] + c1_ * pc_[i] * pc_[j];
+            }
+            for (std::size_t r = 0; r < mu_; ++r) {
+                const double* ur = samples_u_.data() + order_[r] * n_;
+                const double wr = cmu_ * weights_[r];
+                for (std::size_t i = 0; i < n_; ++i) tmp_d_[i] = (ur[i] - old_mean_u_[i]) * inv_sig;
+                for (std::size_t i = 0; i < n_; ++i) {
+                    double* Ci = C_.data() + i * n_;
+                    for (std::size_t j = 0; j <= i; ++j) Ci[j] += wr * tmp_d_[i] * tmp_d_[j];
+                }
+            }
+            for (std::size_t i = 0; i < n_; ++i) {
+                for (std::size_t j = 0; j < i; ++j) {
+                    if (!std::isfinite(C_[i * n_ + j])) state_ok = false;
+                    C_[j * n_ + i] = C_[i * n_ + j];
+                }
+                if (!std::isfinite(C_[i * n_ + i])) state_ok = false;
+            }
+
+            const double exponent = clamp_box((cs_ / damps_) * (ps_norm / chi_n_ - 1.0), -2.0, 2.0);
+            sigma_ *= std::exp(exponent);
+            const double max_sigma = std::max(1.0, 4.0 * cfg_.initial_sigma);
+            if (!state_ok || !std::isfinite(sigma_) || sigma_ < MIN_ACTIVE_SIGMA || sigma_ > max_sigma) {
+                reset_isotropic();
+                continue;
+            }
+            if (evaluations - last_eigen_eval_ >= eigen_period_) {
+                jacobi_eigen();
+                last_eigen_eval_ = evaluations;
+            }
+            sync_mean_world();
+        }
+    }
+
+    bool has_best() const noexcept { return has_best_; }
+    std::uint64_t generations() const noexcept { return gen_; }
+    std::uint64_t eigen_updates() const noexcept { return eigen_updates_; }
+    std::size_t lambda() const noexcept { return lambda_; }
+    double sigma() const noexcept { return sigma_; }
+    View<const double> mean() const noexcept { return {mean_.data(), n_}; }
+    View<const double> best() const noexcept { return {best_.data(), n_}; }
+    double best_score() const noexcept { return best_score_; }
+};
+
+struct PowellConfig {
+    double initial_step = 0.02; // Initial line-search step in unit-normalized [0, 1]^n coordinates
+    double tol = 1e-13;         // Relative per-cycle improvement threshold before step contraction
+    std::size_t max_cycles = 45;
+};
+
+// Scale-invariant derivative-free Powell conjugate-direction local polisher in unit-normalized [0, 1]^n coordinates.
+// Supports arbitrary finite box bounds lo <= hi (including fixed coordinates lo == hi and huge spans near DBL_MAX).
+// Can run standalone or warm-started from LShade/SepCmaEs/CovCmaEs via seed_from(). Zero heap allocations inside run().
+template<class ContinuousProblem, Objective Direction = Objective::minimize> class PowellPolisher {
+    static constexpr std::size_t MAX_DIM = 2048;
+
+    ContinuousProblem& problem_;
+    PowellConfig cfg_;
+    std::size_t n_ = 0;
+    std::vector<double> lo_, hi_, u_, u0_, cand_x_, new_dir_, dirs_, best_;
+    double cur_obj_ = std::numeric_limits<double>::infinity();
+    double best_score_;
+    bool has_best_ = false, need_init_eval_ = true;
+
+    static double to_min_obj(double raw) noexcept {
+        if constexpr (Direction == Objective::minimize) return raw;
+        else return -raw;
+    }
+    static bool better(double a, double b) noexcept {
+        if constexpr (Direction == Objective::minimize) return a < b;
+        else return a > b;
+    }
+    static double world_to_unit(double x, double lo, double hi) noexcept {
+        if (!(lo < hi)) return 0.0;
+        const double xc = clamp_box(x, lo, hi);
+        const double span = hi - lo;
+        if (std::isfinite(span)) return clamp_box((xc - lo) / span, 0.0, 1.0);
+        return clamp_box((0.5 * xc - 0.5 * lo) / (0.5 * hi - 0.5 * lo), 0.0, 1.0);
+    }
+    static bool try_parabola(double x1, double y1, double x2, double y2, double x3, double y3, double& xp) noexcept {
+        const double num = (x2 - x1) * (x2 - x1) * (y2 - y3) - (x2 - x3) * (x2 - x3) * (y2 - y1);
+        const double den = 2.0 * ((x2 - x1) * (y2 - y3) - (x2 - x3) * (y2 - y1));
+        if (!std::isfinite(num) || !std::isfinite(den) || std::abs(den) <= 1e-18) return false;
+        xp = x2 - num / den;
+        return std::isfinite(xp) && xp >= std::min(x1, x3) && xp <= std::max(x1, x3);
+    }
+
+    void reset_directions() noexcept {
+        std::fill(dirs_.begin(), dirs_.end(), 0.0);
+        for (std::size_t j = 0; j < n_; ++j) {
+            if (lo_[j] < hi_[j]) dirs_[j * n_ + j] = 1.0;
+        }
+    }
+
+    bool eval_alpha(const double* dir, double alpha, Budget& budget, double& f_min_out) {
+        if (evaluations > 0 && !budget.evaluation_tick()) return false;
+        if (evaluations == 0) (void)budget.evaluation_tick();
+        for (std::size_t j = 0; j < n_; ++j) {
+            const double uj = clamp_box(u_[j] + alpha * dir[j], 0.0, 1.0);
+            cand_x_[j] = safe_lerp(lo_[j], hi_[j], uj);
+        }
+        const double raw = problem_.evaluate(View<const double>{cand_x_.data(), n_});
+        if (!std::isfinite(raw)) throw std::domain_error("nonfinite PowellPolisher fitness");
+        ++evaluations;
+        if (!has_best_ || better(raw, best_score_)) {
+            best_score_ = raw;
+            copy(View<const double>{cand_x_.data(), n_}, View<double>{best_.data(), n_});
+            has_best_ = true;
+        }
+        f_min_out = to_min_obj(raw);
+        return true;
+    }
+
+    bool line_search(const double* dir, double step_init, Budget& budget) {
+        double fa = cur_obj_, b = step_init, fb = 0.0;
+        if (!eval_alpha(dir, b, budget, fb)) return false;
+        if (fb >= fa) {
+            double fb2 = 0.0;
+            if (!eval_alpha(dir, -step_init, budget, fb2)) return false;
+            if (fb2 < fa) {
+                b = -step_init;
+                fb = fb2;
+            } else {
+                double ap = 0.0, fp = 0.0;
+                if (try_parabola(-step_init, fb2, 0.0, fa, step_init, fb, ap)) {
+                    if (!eval_alpha(dir, ap, budget, fp)) return false;
+                    if (fp < fa) {
+                        for (std::size_t j = 0; j < n_; ++j) u_[j] = clamp_box(u_[j] + ap * dir[j], 0.0, 1.0);
+                        cur_obj_ = fp;
+                    }
+                }
+                return true;
+            }
+        }
+        double prev_a = 0.0, prev_fa = fa, cur_b = b, cur_fb = fb, step = b;
+        for (int k = 0; k < 6 && !budget.stopped(); ++k) {
+            step *= 1.8;
+            const double nxt = cur_b + step;
+            double fnxt = 0.0;
+            if (!eval_alpha(dir, nxt, budget, fnxt)) break;
+            if (fnxt < cur_fb) {
+                prev_a = cur_b; prev_fa = cur_fb;
+                cur_b = nxt; cur_fb = fnxt;
+            } else {
+                double xp = 0.0, fp = 0.0;
+                if (try_parabola(prev_a, prev_fa, cur_b, cur_fb, nxt, fnxt, xp)) {
+                    if (eval_alpha(dir, xp, budget, fp) && fp < cur_fb) {
+                        cur_b = xp; cur_fb = fp;
+                    }
+                }
+                break;
+            }
+        }
+        for (std::size_t j = 0; j < n_; ++j) u_[j] = clamp_box(u_[j] + cur_b * dir[j], 0.0, 1.0);
+        cur_obj_ = cur_fb;
+        return !budget.stopped();
+    }
+
+public:
+    std::uint64_t evaluations = 0;
+
+    PowellPolisher(ContinuousProblem& problem, PowellConfig cfg = {}) :
+        problem_(problem), cfg_(cfg), n_(problem.size()) {
+        if (!n_ || n_ > MAX_DIM || !std::isfinite(cfg_.initial_step) || cfg_.initial_step <= 0.0 ||
+            cfg_.initial_step > 1.0 || !std::isfinite(cfg_.tol) || cfg_.tol < 0.0 || cfg_.max_cycles < 1)
+            throw std::invalid_argument("invalid PowellPolisher configuration");
+        lo_.resize(n_);
+        hi_.resize(n_);
+        for (std::size_t d = 0; d < n_; ++d) {
+            const double lo = problem_.lower(d), hi = problem_.upper(d);
+            if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi)
+                throw std::invalid_argument("invalid PowellPolisher variable bounds");
+            lo_[d] = lo;
+            hi_[d] = hi;
+        }
+        u_.assign(n_, 0.5);
+        u0_.assign(n_, 0.5);
+        cand_x_.assign(n_, 0.0);
+        new_dir_.assign(n_, 0.0);
+        dirs_.assign(detail::SepCmaCore::checked_mul(n_, n_), 0.0);
+        best_.assign(n_, 0.0);
+        best_score_ = (Direction == Objective::minimize) ? std::numeric_limits<double>::infinity()
+                                                         : -std::numeric_limits<double>::infinity();
+        reset_directions();
+    }
+
+    // Warm-start from an existing point (and optional already-verified objective score). Zero allocation.
+    void seed_from(View<const double> x) {
+        if (x.size != n_) throw std::invalid_argument("PowellPolisher::seed_from dimension mismatch");
+        for (std::size_t d = 0; d < n_; ++d) u_[d] = world_to_unit(x[d], lo_[d], hi_[d]);
+        reset_directions();
+        need_init_eval_ = true;
+    }
+    void seed_from(View<const double> x, double known_score) {
+        if (x.size != n_ || !std::isfinite(known_score))
+            throw std::invalid_argument("PowellPolisher::seed_from invalid point or nonfinite score");
+        for (std::size_t d = 0; d < n_; ++d) {
+            u_[d] = world_to_unit(x[d], lo_[d], hi_[d]);
+            cand_x_[d] = clamp_box(x[d], lo_[d], hi_[d]);
+        }
+        reset_directions();
+        cur_obj_ = to_min_obj(known_score);
+        if (!has_best_ || better(known_score, best_score_)) {
+            best_score_ = known_score;
+            copy(View<const double>{cand_x_.data(), n_}, View<double>{best_.data(), n_});
+            has_best_ = true;
+        }
+        need_init_eval_ = false;
+    }
+
+    void run(Budget& budget) {
+        budget.reset_poll();
+        if (need_init_eval_) {
+            double f0 = 0.0;
+            if (!eval_alpha(dirs_.data(), 0.0, budget, f0)) return;
+            cur_obj_ = f0;
+            need_init_eval_ = false;
+        }
+        if (budget.stopped()) return;
+
+        double step = cfg_.initial_step;
+        for (std::size_t cycle = 0; cycle < cfg_.max_cycles && !budget.stopped(); ++cycle) {
+            std::copy(u_.begin(), u_.end(), u0_.begin());
+            const double f0 = cur_obj_;
+            double biggest_drop = 0.0;
+            std::size_t biggest_idx = n_;
+
+            for (std::size_t i = 0; i < n_ && !budget.stopped(); ++i) {
+                const double* dir_i = dirs_.data() + i * n_;
+                double norm2 = 0.0;
+                for (std::size_t j = 0; j < n_; ++j) norm2 += dir_i[j] * dir_i[j];
+                if (norm2 < 1e-24) continue;
+                const double f_before = cur_obj_;
+                if (!line_search(dir_i, step, budget)) break;
+                if (f_before - cur_obj_ > biggest_drop) {
+                    biggest_drop = f_before - cur_obj_;
+                    biggest_idx = i;
+                }
+            }
+            if (budget.stopped()) break;
+
+            double norm2 = 0.0;
+            for (std::size_t j = 0; j < n_; ++j) {
+                new_dir_[j] = u_[j] - u0_[j];
+                norm2 += new_dir_[j] * new_dir_[j];
+            }
+            const double norm = std::sqrt(norm2);
+            if (norm > 1e-13 && biggest_idx < n_) {
+                for (std::size_t j = 0; j < n_; ++j) new_dir_[j] /= norm;
+                if (!line_search(new_dir_.data(), norm, budget)) break;
+                std::copy(new_dir_.begin(), new_dir_.end(), dirs_.data() + biggest_idx * n_);
+            }
+            if (f0 - cur_obj_ < cfg_.tol * (1.0 + std::abs(f0))) {
+                step *= 0.25;
+                if (step < 1e-12) break;
+            }
+        }
+    }
+
+    bool has_best() const noexcept { return has_best_; }
+    View<const double> best() const noexcept { return {best_.data(), n_}; }
+    double best_score() const noexcept { return best_score_; }
+};
+
 } // namespace ga::real

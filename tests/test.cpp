@@ -1784,6 +1784,90 @@ void v8_2_qap_tests() {
     }
 }
 
+
+void v8_2_continuous_tests() {
+    // 1. CovCmaEs crushes SepCmaEs on rotated ill-conditioned Cigar (condition 10^6) with 0 heap allocations in run()
+    struct RotatedCigar12 {
+        std::size_t size() const noexcept { return 12; }
+        double lower(std::size_t) const noexcept { return -5.0; }
+        double upper(std::size_t) const noexcept { return 5.0; }
+        double evaluate(ga::View<const double> x) const noexcept {
+            // Non-separable 45-degree pairwise rotation + 10^6 conditioning around shifted optimum 0.5
+            double f = 0.0;
+            constexpr double inv_sqrt2 = 0.7071067811865475244;
+            for (std::size_t i = 0; i < x.size; i += 2) {
+                const double a = x[i] - 0.5, b = x[i + 1] - 0.5;
+                const double u = inv_sqrt2 * (a + b);
+                const double v = inv_sqrt2 * (a - b);
+                f += (i == 0 ? u * u : 1e6 * u * u) + 1e6 * v * v;
+            }
+            return f;
+        }
+    } rcig;
+    {
+        ga::real::CovCmaEs<RotatedCigar12> c0(rcig, 7);
+        ga::Budget b0(0);
+        c0.run(b0);
+        CHECK(c0.evaluations == 1 && c0.has_best());
+
+        ga::real::CovCmaEs<RotatedCigar12> cov1(rcig, 42), cov2(rcig, 42);
+        ga::real::SepCmaEs<RotatedCigar12> sep(rcig, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bc(4800), bs(4800);
+        cov1.run(bc);
+        sep.run(bs);
+        for (int chunk = 0; chunk < 6; ++chunk) {
+            ga::Budget sub(800);
+            cov2.run(sub);
+        }
+        CHECK(ga::alloc::current() == a0);
+        CHECK(cov1.evaluations == 4800 && cov1.eigen_updates() > 0);
+        CHECK(cov1.best_score() == cov2.best_score()); // exact chunk-resume determinism!
+        CHECK(cov1.best_score() < 1e-4 && cov1.best_score() * 10000.0 < sep.best_score());
+    }
+
+    // 2. PowellPolisher scale invariance across [1e-4, 1e4] anisotropic bounds + degenerate lo == hi + LShade polish
+    struct AnisoRosen6 {
+        std::size_t size() const noexcept { return 6; }
+        double lower(std::size_t i) const noexcept {
+            if (i == 5) return 2.5; // degenerate fixed coordinate lo == hi
+            const double s = std::pow(10.0, double(int(i) - 2));
+            return -2.0 * s;
+        }
+        double upper(std::size_t i) const noexcept {
+            if (i == 5) return 2.5;
+            const double s = std::pow(10.0, double(int(i) - 2));
+            return 3.0 * s;
+        }
+        double evaluate(ga::View<const double> x) const noexcept {
+            double u[5];
+            for (std::size_t i = 0; i < 5; ++i) u[i] = x[i] / std::pow(10.0, double(int(i) - 2));
+            double s = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                const double d1 = u[i + 1] - u[i] * u[i];
+                const double d2 = 1.0 - u[i];
+                s += 100.0 * d1 * d1 + d2 * d2;
+            }
+            return s + std::abs(x[5] - 2.5);
+        }
+    } aros;
+    {
+        ga::real::LShade<AnisoRosen6> lsh(aros, 42), lsh_only(aros, 42);
+        ga::real::PowellPolisher<AnisoRosen6> pol(aros);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b_global(2400), b_local(1200), b_equal(3600);
+        lsh.run(b_global);
+        lsh_only.run(b_equal);
+        const double before_polish = lsh.best_score();
+        pol.seed_from(lsh.best(), before_polish);
+        pol.run(b_local);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(pol.has_best() && pol.best()[5] == 2.5);
+        CHECK(pol.best_score() < before_polish && pol.best_score() < 1e-12);
+        CHECK(pol.best_score() * 1e4 < lsh_only.best_score());
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -1803,6 +1887,7 @@ int main() {
         v7_tests();
         v8_2_maxsat_tests();
         v8_2_qap_tests();
+        v8_2_continuous_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
