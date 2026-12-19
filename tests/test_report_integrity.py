@@ -1,13 +1,40 @@
 #!/usr/bin/env python3
-"""Unified mutation test suite verifying frozen historical reports (V4, V5/V6, V6.1, V6.2, V7, V8.0a)
-and live V8.0b + V8.1 reports catch tampering/staleness even under `python3 -O`."""
+"""Unified mutation test suite verifying frozen historical reports (V4, V5/V6, V6.1, V6.2, V7, V8.0a against
+4c87f960ab14; V8.0b + V8.1 against 7a5e7dd1c37f) catch tampering/staleness even under `python3 -O`."""
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 FROZEN_V8_0A_COMMIT = '4c87f960ab144474514b8cbcf6631ab2d254bc85'
+FROZEN_V8_1_COMMIT = '7a5e7dd1c37f56b2225042b95c0bf8509267ffaf'
 
 _FROZEN_SRC_CACHE = None
+_FROZEN_V8_1_SRC_CACHE = None
+
+
+def _git_tree_bytes(sha: str, paths: list) -> dict:
+    out = subprocess.check_output(
+        ['git', '-C', str(REPO), 'ls-tree', '-r', '--name-only', sha, '--'] + paths,
+        text=True,
+    )
+    return {rel: subprocess.check_output(['git', '-C', str(REPO), 'show', f'{sha}:{rel}'])
+            for rel in sorted(line for line in out.splitlines() if line)}
+
+
+def _load_frozen_v8_1_sources() -> dict:
+    """`include/`, `python/` and `pyproject.toml` exactly as frozen with the V8.0b/V8.1 reports (7a5e7dd)."""
+    global _FROZEN_V8_1_SRC_CACHE
+    if _FROZEN_V8_1_SRC_CACHE is None:
+        _FROZEN_V8_1_SRC_CACHE = _git_tree_bytes(FROZEN_V8_1_COMMIT, ['include', 'python', 'pyproject.toml'])
+    return _FROZEN_V8_1_SRC_CACHE
+
+
+def _write_frozen_v8_1_sources(sb: Path, prefixes: tuple) -> None:
+    for rel, raw in _load_frozen_v8_1_sources().items():
+        if rel.startswith(prefixes):
+            dst = sb / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(raw)
 
 
 def _load_frozen_sources() -> dict:
@@ -40,19 +67,22 @@ def make_sandbox(td: Path) -> Path:
 
 
 def make_live_sandbox(td: Path) -> Path:
-    """Live working-tree sandbox for V8.0b integrity mutations."""
+    """V8.0b integrity sandbox: frozen artifacts from the working tree (authenticated by
+    tools/verify_frozen_reports.py) + `include/` pinned at FROZEN_V8_1_COMMIT."""
     sb = td / 'repo'
-    for rel in ('include', 'benchmarks/v8_0b', 'docs'):
+    for rel in ('benchmarks/v8_0b', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
+    _write_frozen_v8_1_sources(sb, ('include/',))
     return sb
 
 
 def make_v8_1_sandbox(td: Path) -> Path:
-    """Live working-tree sandbox for V8.1 Python bindings integrity mutations."""
+    """V8.1 integrity sandbox: frozen artifacts from the working tree (authenticated by
+    tools/verify_frozen_reports.py) + `include/`, `python/`, `pyproject.toml` pinned at FROZEN_V8_1_COMMIT."""
     sb = td / 'repo'
-    for rel in ('include', 'python', 'benchmarks/v8_1', 'benchmarks/data', 'docs'):
+    for rel in ('benchmarks/v8_1', 'benchmarks/data', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
-    shutil.copy2(REPO / 'pyproject.toml', sb / 'pyproject.toml')
+    _write_frozen_v8_1_sources(sb, ('include/', 'python/', 'pyproject.toml'))
     return sb
 
 
@@ -132,7 +162,7 @@ def main() -> None:
         for opt in (False, True):
             r8b = run_v8_0b_check(sb_live, optimize=opt, check_md=True, strict_qual=True)
             if r8b.returncode != 0:
-                raise SystemExit(f'Clean V8.0b live baseline failed (optimize={opt}):\n{r8b.stderr}')
+                raise SystemExit(f'Clean V8.0b frozen baseline failed (optimize={opt}):\n{r8b.stderr}')
 
     def expect_rejected(runner, name: str, mutate_fn) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
@@ -2306,6 +2336,27 @@ def main() -> None:
             raise SystemExit(f'MUTATION SURVIVED (frozen_extra_file_in_dir):\n{r.stderr}')
         print(f'[KILLED] frozen_extra_file_in_dir: {r.stderr.strip().splitlines()[-1]}')
 
+    # 42-43. Frozen-tree guards for the V8.0b/V8.1 era (frozen against 7a5e7dd when V8.2 advanced include/)
+    def _frozen_guard(name: str, mutate) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            sb = Path(td_raw) / 'repo'
+            for rel in ('tools', 'codingame', 'benchmarks', 'docs'):
+                shutil.copytree(REPO / rel, sb / rel)
+            (sb / '.git').symlink_to(REPO / '.git')
+            mutate(sb)
+            r = subprocess.run([sys.executable, '-O', str(sb / 'tools/verify_frozen_reports.py'), '--repo', str(sb)],
+                               capture_output=True, text=True)
+            if r.returncode == 0 or 'ValueError' not in r.stderr or '7a5e7dd1c37f' not in r.stderr:
+                raise SystemExit(f'MUTATION SURVIVED ({name}):\n{r.stderr}')
+            print(f'[KILLED] {name}: {r.stderr.strip().splitlines()[-1]}')
+
+    def _tamper_v81_doc(sb: Path) -> None:
+        p = sb / 'docs/REPORT-V8-1.md'
+        p.write_text(p.read_text() + '\n# tampered frozen doc\n')
+    _frozen_guard('frozen_v8_1_doc_tamper', _tamper_v81_doc)
+    _frozen_guard('frozen_v8_0b_extra_file_in_dir',
+                  lambda sb: (sb / 'benchmarks/v8_0b/extra.json').write_text('{}\n'))
+
     # Positive integrity check 9 (V8.0b): physically valid missing-admissible sync row (events all finishing after T) MUST BE ACCEPTED!
     with tempfile.TemporaryDirectory() as td_raw:
         sb = make_live_sandbox(Path(td_raw))
@@ -2916,7 +2967,7 @@ def main() -> None:
             raise SystemExit(f'Authentic suboptimal V8.1 TSP row wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v81_authentic_suboptimal_libga_tsp: PASS (integrity != forced wins)')
 
-    print('All 246 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b live + 2 frozen-tree guards + 37 V8.1 live) killed + 17 positive acceptance tests passed under python3 -O.')
+    print('All 248 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b frozen + 4 frozen-tree guards + 37 V8.1 frozen) killed + 17 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':

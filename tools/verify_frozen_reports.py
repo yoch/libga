@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Cryptographically authenticates frozen historical qualification reports (V5/V6, V6.1, V6.2, V7, V8.0a)
-against their exact merged Git commit `4c87f960ab144474514b8cbcf6631ab2d254bc85` without modifying any
-historical verifier, JSON artifact, or Markdown report.
+"""Cryptographically authenticates frozen historical qualification reports without modifying any
+historical verifier, JSON artifact, or Markdown report:
+- V5/V6, V6.1, V6.2, V7, V8.0a against their exact merged Git commit `4c87f960ab144474514b8cbcf6631ab2d254bc85`;
+- V8.0b, V8.1 against the final V8.1 commit `7a5e7dd1c37f56b2225042b95c0bf8509267ffaf` (frozen when V8.2
+  advanced `include/`).
 
 All checks raise ValueError explicitly (safe under `python3 -O`).
 """
@@ -17,6 +19,7 @@ from typing import List
 
 REPO = Path(__file__).resolve().parents[1]
 FROZEN_V8_0A_COMMIT = '4c87f960ab144474514b8cbcf6631ab2d254bc85'
+FROZEN_V8_1_COMMIT = '7a5e7dd1c37f56b2225042b95c0bf8509267ffaf'
 
 FROZEN_DIRS = (
     'benchmarks/v6',
@@ -45,6 +48,20 @@ COMMIT_EXTRACTED_PATHS = (
     'benchmarks/v2',
 )
 
+# V8.0b / V8.1 era (live until V8.2 changed `include/`), authenticated against FROZEN_V8_1_COMMIT.
+FROZEN_V8_1_DIRS = (
+    'benchmarks/v8_0b',
+    'benchmarks/v8_1',
+)
+FROZEN_V8_1_DOCS = (
+    'docs/REPORT-V8-0b.md',
+    'docs/REPORT-V8-1.md',
+)
+COMMIT_EXTRACTED_PATHS_V8_1 = COMMIT_EXTRACTED_PATHS + (
+    'python',
+    'pyproject.toml',
+)
+
 
 def require(cond: bool, msg: str) -> None:
     if not cond:
@@ -64,19 +81,22 @@ def git_show_bytes(repo: Path, sha: str, rel: str) -> bytes:
 
 
 def materialize_frozen_snapshot(repo: Path, dst: Path, sha: str = FROZEN_V8_0A_COMMIT,
-                                verify_disk_match: bool = True) -> Path:
+                                verify_disk_match: bool = True,
+                                frozen_dirs: tuple = FROZEN_DIRS,
+                                frozen_docs: tuple = FROZEN_DOCS,
+                                extracted_paths: tuple = COMMIT_EXTRACTED_PATHS) -> Path:
     """Materializes a 100% autonomous historical verification sandbox extracted ENTIRELY from Git commit `sha`
     (zero files copied from the current working tree, H02).
     When `verify_disk_match` is True, first authenticates that every frozen artifact present on disk
-    (`benchmarks/{v6..v8_0a}` and `docs/REPORT-{V5-V6..V8-0a}.md`) has exact inventory, no symlinks,
-    and byte-identical SHA-256 against `sha`.
+    (`frozen_dirs` and `frozen_docs`, by default `benchmarks/{v6..v8_0a}` and `docs/REPORT-{V5-V6..V8-0a}.md`)
+    has exact inventory, no symlinks, and byte-identical SHA-256 against `sha`.
     """
     if verify_disk_match:
-        expected_frozen = git_ls_files(repo, sha, list(FROZEN_DIRS) + list(FROZEN_DOCS))
+        expected_frozen = git_ls_files(repo, sha, list(frozen_dirs) + list(frozen_docs))
         require(len(expected_frozen) > 0, f'failed to list frozen artifacts at {sha}')
         # Collect exact live inventory inside every frozen directory & doc (reject extra files and symlinks!)
         live_frozen: List[str] = []
-        for drel in FROZEN_DIRS:
+        for drel in frozen_dirs:
             dpath = repo / drel
             require(dpath.is_dir() and not dpath.is_symlink(), f'missing or symlink frozen dir: {drel}')
             for p in sorted(dpath.rglob('*')):
@@ -85,7 +105,7 @@ def materialize_frozen_snapshot(repo: Path, dst: Path, sha: str = FROZEN_V8_0A_C
                     if p.parent.name == '__pycache__' and p.suffix == '.pyc':
                         continue
                     live_frozen.append(p.relative_to(repo).as_posix())
-        for frel in FROZEN_DOCS:
+        for frel in frozen_docs:
             fpath = repo / frel
             require(fpath.is_file() and not fpath.is_symlink(), f'missing or symlink frozen doc: {frel}')
             live_frozen.append(frel)
@@ -102,7 +122,7 @@ def materialize_frozen_snapshot(repo: Path, dst: Path, sha: str = FROZEN_V8_0A_C
 
     # Materialize 100% of historical artifacts, tools, data, codingame exports, and sources directly from `sha`
     # via `git archive` (zero reliance on the current working tree, H02).
-    extract_paths = list(FROZEN_DIRS) + list(FROZEN_DOCS) + list(COMMIT_EXTRACTED_PATHS)
+    extract_paths = list(frozen_dirs) + list(frozen_docs) + list(extracted_paths)
     dst.mkdir(parents=True, exist_ok=True)
     archive_bytes = subprocess.check_output(
         ['git', '-C', str(repo), 'archive', '--format=tar', sha, '--'] + extract_paths
@@ -147,12 +167,33 @@ def verify_all_frozen(repo: Path, sha: str = FROZEN_V8_0A_COMMIT) -> None:
         print(f'OK: frozen historical reports V5/V6, V6.1, V6.2, V7, V8.0a authenticated against {sha[:12]} (normal & -O).')
 
 
+def verify_v8_1_era_frozen(repo: Path, sha: str = FROZEN_V8_1_COMMIT) -> None:
+    with tempfile.TemporaryDirectory(prefix='libga-frozen-v81-check-') as td_raw:
+        sb = materialize_frozen_snapshot(repo, Path(td_raw) / 'repo', sha=sha, verify_disk_match=True,
+                                         frozen_dirs=FROZEN_V8_1_DIRS, frozen_docs=FROZEN_V8_1_DOCS,
+                                         extracted_paths=COMMIT_EXTRACTED_PATHS_V8_1)
+        checks = [
+            ('v8_0b', [str(sb / 'benchmarks/v8_0b/report.py'), '--repo', str(sb), '--verify-git-ref', '--check',
+                       '--strict-qual', '--check-md']),
+            ('v8_1', [str(sb / 'benchmarks/v8_1/report.py'), '--repo', str(sb), '--check', '--check-md']),
+        ]
+        for name, cmd_args in checks:
+            for opt in (False, True):
+                cmd = [sys.executable] + (['-O'] if opt else []) + cmd_args
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise ValueError(f'frozen {name} verifier failed (optimize={opt}):\n{r.stderr}')
+        print(f'OK: frozen historical reports V8.0b, V8.1 authenticated against {sha[:12]} (normal & -O).')
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description='Authenticate frozen V5/V6..V8.0a reports against merged commit 4c87f96')
+    ap = argparse.ArgumentParser(description='Authenticate frozen V5/V6..V8.0a (4c87f96) and V8.0b/V8.1 (7a5e7dd) reports')
     ap.add_argument('--repo', type=Path, default=REPO)
     ap.add_argument('--commit', default=FROZEN_V8_0A_COMMIT)
+    ap.add_argument('--v8-1-commit', default=FROZEN_V8_1_COMMIT)
     args = ap.parse_args()
     verify_all_frozen(args.repo.resolve(), sha=args.commit)
+    verify_v8_1_era_frozen(args.repo.resolve(), sha=args.v8_1_commit)
 
 
 if __name__ == '__main__':

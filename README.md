@@ -273,13 +273,13 @@ Full reproducible benchmark campaigns and integrity reports live in `docs/`:
 - **Surrogate-Assisted Multi-Objective (`SurrogateMoeaD`)**: beats unassisted `MoeaD`, no-screening `sa-moead-rand`, `sa-moead-p1`, and `random` across **8/8** 2D benchmark×budget combinations (`zdt1`, `zdt2`, `zdt3`, `dtlz2` 10D at 150 & 250 real evaluations on comparable all-evaluated fronts), cuts `IGD+` by **2.1×–4.5×**, wins direct search-only equal-wall-clock break-even on strictly deadline-admissible fronts at **100 µs/eval**, and cuts 3-objective `dtlz2_3obj` `IGD+` nearly in half.
 - **Multi-Objective & Quality-Diversity (large budgets)**: `MoeaD` reaches **98.1%–99.3%** of analytical continuous Pareto Hypervolume on 10D ZDT1–ZDT3 & DTLZ2 (IGD+ `0.0038–0.0055`), and `MapElites` achieves **3.25×** higher QD-score than equal-budget random search on the 6-DOF planar arm.
 
-Detailed campaign reports: [V8.1](docs/REPORT-V8-1.md) · [V8.0b](docs/REPORT-V8-0b.md) · [V8.0a](docs/REPORT-V8-0a.md) · [V7](docs/REPORT-V7.md) · [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md). *(Historical proofs for V4 (`cd89a23`) and V5/V6–V8.0a (`4c87f96`) are cryptographically authenticated as immutable frozen snapshots against their merged Git commits via `tools/verify_frozen_reports.py`; `REPORT-V8-0b.md` and `REPORT-V8-1.md` are verified live against current `include/` and `python/` sources.)*
+Detailed campaign reports: [V8.1](docs/REPORT-V8-1.md) · [V8.0b](docs/REPORT-V8-0b.md) · [V8.0a](docs/REPORT-V8-0a.md) · [V7](docs/REPORT-V7.md) · [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md). *(Historical proofs for V4 (`cd89a23`), V5/V6–V8.0a (`4c87f96`) and V8.0b–V8.1 (`7a5e7dd`) are cryptographically authenticated as immutable frozen snapshots against their Git commits via `tools/verify_frozen_reports.py`.)*
 
 ---
 
 ## Testing, Sanitizers, and Verification
 
-CI runs 9 Linux jobs on every push and pull request under `-Werror`: 5 pure C++17 jobs — Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` multi-consumer smoke test compiling [`examples/async_coordinator.cpp`](examples/async_coordinator.cpp), `--verify-git-ref`, autonomous frozen historical authentication, live V8.0b & V8.1 report verification, and 246 integrity mutations + 17 positive tests), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast) — plus 4 isolated Linux Python jobs (Python 3.10, 3.12 & 3.13 GCC `-Werror` sdist + wheel provenance round-trip + `pytest`, and a dedicated Python 3.12 `UBSan` `-fsanitize=undefined` fail-fast job). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
+CI runs 9 Linux jobs on every push and pull request under `-Werror`: 5 pure C++17 jobs — Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` multi-consumer smoke test compiling [`examples/async_coordinator.cpp`](examples/async_coordinator.cpp), `--verify-git-ref`, autonomous frozen historical authentication of V4..V8.1, and 248 integrity mutations + 17 positive tests), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast) — plus 4 isolated Linux Python jobs (Python 3.10, 3.12 & 3.13 GCC `-Werror` sdist + wheel provenance round-trip + `pytest`, and a dedicated Python 3.12 `UBSan` `-fsanitize=undefined` fail-fast job). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
 
 ```sh
 # 1. Fail-fast AddressSanitizer + UndefinedBehaviorSanitizer build
@@ -288,12 +288,10 @@ cmake --build build-san -j4
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   ctest --test-dir build-san --output-on-failure
 
-# 2. Report & witness integrity checks (live V8.0b + V8.1, autonomous frozen historical V4..V8.0a)
-python3 -O benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md
-python3 -O benchmarks/v8_1/report.py --check --check-md
+# 2. Report & witness integrity checks (autonomous frozen historical V4..V8.1)
 python3 -O tools/verify_frozen_reports.py
 python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check
-python3 -O tests/test_report_integrity.py   # 246 tampering mutations rejected + 17 positive acceptance tests
+python3 -O tests/test_report_integrity.py   # 248 tampering mutations rejected + 17 positive acceptance tests
 ```
 
 ---
