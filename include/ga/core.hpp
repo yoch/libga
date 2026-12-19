@@ -10,6 +10,13 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#ifndef GA_CODINGAME
+#include <atomic>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <thread>
+#endif
 
 namespace ga {
 template<class T> struct View {
@@ -511,6 +518,7 @@ template<class P> using ScoreOf = typename detail::ScoreOf<P>::type;
 
 #ifndef GA_CODINGAME
 template<class Problem, Objective Direction> class IslandEngine;
+template<class Problem, Objective Direction> class ParallelIslandEngine;
 #endif
 
 // Engine owns disjoint parents, child, global elite, optional Workspace and O(1) Zobrist hash table.
@@ -528,6 +536,7 @@ template<class Problem, Objective Direction = Objective::minimize> class Engine 
 
 #ifndef GA_CODINGAME
     friend class IslandEngine<Problem, Direction>;
+    template<class P2, Objective D2> friend class ParallelIslandEngine;
 #endif
 
     Problem& problem_;
@@ -1171,6 +1180,255 @@ public:
     std::size_t island_count() const noexcept { return islands_.size(); }
     Engine<Problem, Direction>& island(std::size_t m) noexcept { return islands_[m]; }
     const Engine<Problem, Direction>& island(std::size_t m) const noexcept { return islands_[m]; }
+    bool has_best() const noexcept { return has_best_; }
+    ConstGenes best() const noexcept { return {best_.data(), n_}; }
+    Score best_score() const noexcept { return best_score_; }
+};
+
+struct ParallelIslandConfig {
+    std::size_t islands = 4;              // Number of concurrent worker islands (>= 1)
+    std::uint64_t migration_work = 400000; // Work slice per island between asynchronous ring mailbox polls
+                                           // (same default as IslandConfig: small slices truncate local search)
+    double migration_seconds = 0.010;     // Wall-clock slice cap (seconds) for timed Budgets
+    Config base = {};
+    bool heterogeneous = true;            // Alternate crowding-exploitation and diversity-exploration islands
+};
+
+// Native C++17 multi-threaded asynchronous ring-mailbox island orchestrator.
+// DETERMINISM: unlike Engine and IslandEngine, results are NOT reproducible for islands > 1, even under a fixed
+// work Budget and a fixed seed: islands claim work slices from a shared atomic counter and read migrants
+// asynchronously, so the work each island receives and the migrants it sees depend on thread scheduling.
+// With islands == 1 the run is deterministic. Use IslandEngine when bit-reproducibility is required.
+// - Instantiates per-island Engine<const BaseProblem, Direction> so const-thread-safety & per-thread Workspace
+//   isolation are enforced statically at compile time.
+// - Cache-line padded per-island Mailboxes eliminate global lock contention; global winner & Stats reduction
+//   run lock-free after worker thread join.
+// - Zero heap allocations inside worker loops (all mailbox & incoming buffers pre-allocated in constructor).
+template<class Problem, Objective Direction = Objective::minimize> class ParallelIslandEngine {
+    using BaseProblem = std::remove_const_t<Problem>;
+    using ConstProblem = const BaseProblem;
+    using Gene = typename GeneOf<ConstProblem>::type;
+    using Score = ScoreOf<ConstProblem>;
+    using ConstGenes = View<const Gene>;
+
+    struct alignas(64) Mailbox {
+        std::mutex mtx;
+        std::uint64_t version = 0;
+        std::vector<Gene> genes;
+        Score score;
+        Mailbox() : score(detail::ScoreTraits<Score>::template worst<Direction>()) {}
+    };
+
+    ConstProblem& problem_;
+    ParallelIslandConfig cfg_;
+    std::size_t n_;
+    std::vector<Engine<ConstProblem, Direction>> islands_;
+    std::unique_ptr<Mailbox[]> mailboxes_;
+    std::vector<Gene> best_, incoming_buf_;
+    std::vector<std::uint64_t> seen_ver_, work_used_;
+    std::vector<Score> published_score_;
+    std::vector<unsigned char> has_published_;
+    Score best_score_;
+    bool has_best_ = false;
+
+    static bool better(Score const& a, Score const& b)
+        noexcept(Direction == Objective::minimize ? noexcept(a < b) : noexcept(a > b)) {
+        if constexpr (Direction == Objective::minimize) return a < b;
+        else return a > b;
+    }
+    void sync_best() {
+        for (auto const& isl : islands_) {
+            if (isl.has_best() && (!has_best_ || better(isl.best_score(), best_score_))) {
+                Score tmp(isl.best_score());
+                copy(isl.best(), {best_.data(), n_});
+                best_score_ = std::move(tmp);
+                has_best_ = true;
+            }
+        }
+    }
+    void sync_stats() noexcept {
+        stats = {};
+        for (auto const& isl : islands_) {
+            stats.children += isl.stats.children;
+            stats.accepted += isl.stats.accepted;
+            stats.duplicates += isl.stats.duplicates;
+            stats.renewals += isl.stats.renewals;
+            stats.improvements += isl.stats.improvements;
+            stats.migrations += isl.stats.migrations;
+        }
+    }
+
+public:
+    Stats stats;
+
+    ParallelIslandEngine(ConstProblem& problem, std::uint64_t seed, ParallelIslandConfig cfg = {}) :
+        problem_(problem), cfg_(cfg), n_(problem.size()),
+        mailboxes_(cfg.islands >= 1 ? std::make_unique<Mailbox[]>(cfg.islands) : nullptr),
+        best_(n_),
+        incoming_buf_(Engine<ConstProblem, Direction>::checked_mul(std::max<std::size_t>(1, cfg.islands), n_)),
+        seen_ver_(cfg.islands, 0),
+        work_used_(cfg.islands, 0),
+        published_score_(cfg.islands, detail::ScoreTraits<Score>::template worst<Direction>()),
+        has_published_(cfg.islands, 0),
+        best_score_(detail::ScoreTraits<Score>::template worst<Direction>()) {
+        if (cfg.islands < 1 || cfg.migration_work < 1 ||
+            !std::isfinite(cfg.migration_seconds) || cfg.migration_seconds <= 0.0)
+            throw std::invalid_argument("islands >= 1, migration_work >= 1 and finite migration_seconds > 0 required");
+        islands_.reserve(cfg.islands);
+        for (std::size_t m = 0; m < cfg.islands; ++m) {
+            mailboxes_[m].genes.resize(n_);
+            Config ic = cfg.base;
+            if (cfg.heterogeneous && cfg.islands > 1) {
+                if (m % 2 == 0) { ic.crowding = true; ic.diversity = false; }
+                else { ic.crowding = false; ic.diversity = true; ic.tournament = std::max<std::size_t>(2, ic.tournament); }
+            }
+            islands_.emplace_back(problem_, mix64(seed ^ (UINT64_C(0x9e3779b97f4a7c15) * (m + 1))), ic);
+        }
+    }
+
+    bool inject(ConstGenes migrant) {
+        const bool ok = islands_[0].inject(migrant);
+        if (ok) {
+            sync_best();
+            sync_stats();
+        }
+        return ok;
+    }
+
+    void run(Budget& budget) {
+        const std::size_t M = islands_.size();
+        struct SyncGuard {
+            ParallelIslandEngine* self;
+            ~SyncGuard() {
+                try { self->sync_best(); } catch (...) {}
+                self->sync_stats();
+            }
+        } guard{this};
+
+        if (budget.stopped()) {
+            if (!has_best_) islands_[0].initialize(budget);
+            return;
+        }
+        if (M == 1) {
+            islands_[0].run(budget);
+            if (!has_best_) islands_[0].initialize(budget);
+            return;
+        }
+
+        const bool timed = budget.is_timed();
+        const std::uint64_t total_rem = budget.remaining();
+        const Budget time_snap = budget.slice(total_rem);
+        std::uint64_t base_slice = cfg_.migration_work;
+        if (!timed && total_rem / M < base_slice) {
+            base_slice = std::max<std::uint64_t>(1, total_rem / (M * 2));
+        }
+
+        std::fill(work_used_.begin(), work_used_.end(), 0);
+        std::atomic<std::uint64_t> claimed_work{0};
+        std::atomic<bool> stop_flag{false};
+        std::mutex err_mtx;
+        std::exception_ptr first_err = nullptr;
+
+        auto worker_fn = [&](std::size_t m) {
+            try {
+                auto& eng = islands_[m];
+                const std::size_t prev = (m == 0) ? (M - 1) : (m - 1);
+                Gene* my_in = incoming_buf_.data() + m * n_;
+                Score in_score = detail::ScoreTraits<Score>::template worst<Direction>();
+
+                while (!stop_flag.load(std::memory_order_relaxed)) {
+                    double rem_sec = std::numeric_limits<double>::infinity();
+                    if (timed) {
+                        rem_sec = time_snap.seconds_left();
+                        if (rem_sec <= 0.0) break;
+                    }
+                    std::uint64_t claim = 0;
+                    std::uint64_t cur = claimed_work.load(std::memory_order_relaxed);
+                    while (cur < total_rem) {
+                        const std::uint64_t take = std::min(base_slice, total_rem - cur);
+                        if (claimed_work.compare_exchange_weak(cur, cur + take, std::memory_order_relaxed)) {
+                            claim = take;
+                            break;
+                        }
+                    }
+                    if (claim == 0) break;
+
+                    Budget sub = timed
+                        ? Budget(Budget::Clock::now(), std::min(rem_sec, cfg_.migration_seconds)).slice(claim)
+                        : Budget(claim);
+                    eng.run(sub);
+                    work_used_[m] += sub.work;
+                    if (sub.work < claim) {
+                        claimed_work.fetch_sub(claim - sub.work, std::memory_order_relaxed);
+                    }
+
+                    if (eng.has_best() && (!has_published_[m] || better(eng.best_score(), published_score_[m]))) {
+                        published_score_[m] = eng.best_score();
+                        has_published_[m] = 1;
+                        std::lock_guard<std::mutex> lk(mailboxes_[m].mtx);
+                        copy(eng.best(), {mailboxes_[m].genes.data(), n_});
+                        mailboxes_[m].score = published_score_[m];
+                        ++mailboxes_[m].version;
+                    }
+
+                    bool got_migrant = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mailboxes_[prev].mtx);
+                        if (mailboxes_[prev].version != seen_ver_[m]) {
+                            seen_ver_[m] = mailboxes_[prev].version;
+                            copy(ConstGenes{mailboxes_[prev].genes.data(), n_}, View<Gene>{my_in, n_});
+                            in_score = mailboxes_[prev].score;
+                            got_migrant = true;
+                        }
+                    }
+                    if (got_migrant) {
+                        eng.inject_trusted({my_in, n_}, in_score);
+                    }
+                }
+            } catch (...) {
+                stop_flag.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (!first_err) first_err = std::current_exception();
+            }
+        };
+
+        std::vector<std::thread> workers;
+        workers.reserve(M - 1);
+        struct JoinGuard {
+            std::vector<std::thread>& ths;
+            std::atomic<bool>& stop;
+            ~JoinGuard() {
+                // On an exceptional exit (e.g. std::thread creation failure) ask running islands to stop at their
+                // next slice boundary instead of letting them consume the whole remaining budget.
+                stop.store(true, std::memory_order_relaxed);
+                for (auto& t : ths) if (t.joinable()) t.join();
+            }
+        } jg{workers, stop_flag};
+
+        for (std::size_t m = 1; m < M; ++m) workers.emplace_back(worker_fn, m);
+        worker_fn(0);
+        for (auto& t : workers) if (t.joinable()) t.join();
+
+        std::uint64_t tot_work = 0;
+        for (std::uint64_t w : work_used_) {
+            tot_work = (w > std::numeric_limits<std::uint64_t>::max() - tot_work)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (tot_work + w);
+        }
+        Budget absorbed(tot_work);
+        absorbed.work = tot_work;
+        budget.absorb(absorbed);
+
+        if (first_err) std::rethrow_exception(first_err);
+        sync_best();
+        if (!has_best_) {
+            islands_[0].initialize(budget);
+        }
+    }
+
+    std::size_t island_count() const noexcept { return islands_.size(); }
+    Engine<ConstProblem, Direction>& island(std::size_t m) noexcept { return islands_[m]; }
+    const Engine<ConstProblem, Direction>& island(std::size_t m) const noexcept { return islands_[m]; }
     bool has_best() const noexcept { return has_best_; }
     ConstGenes best() const noexcept { return {best_.data(), n_}; }
     Score best_score() const noexcept { return best_score_; }
