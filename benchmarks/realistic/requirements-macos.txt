@@ -1,0 +1,17 @@
+botorch==0.18.1
+build==1.6.1
+cma==4.6.0
+elkai==2.0.1
+gpytorch==1.15.2
+greenlet==3.5.6
+nanobind==3.1.0
+nevergrad==1.0.12
+numpy==2.5.5
+optuna==5.1.0
+ortools==9.15.6755
+pymoo==0.6.2
+pyvrp==0.14.1
+scikit-learn==1.10.0
+scikit_build_core==1.2.1
+scipy==1.18.1
+torch==2.16.0

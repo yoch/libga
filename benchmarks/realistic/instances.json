@@ -1,0 +1,154 @@
+{
+  "tsplib": [
+    {
+      "name": "pcb442",
+      "file": "tsplib/pcb442.tsp.gz",
+      "sha256": "419f17c72e1ed65fea564864d7e46cd7dcd7748d3634b7ce8ffc97cb9c6b7ee2",
+      "optimum": 50778,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/pcb442.tsp.gz"
+    },
+    {
+      "name": "rat783",
+      "file": "tsplib/rat783.tsp.gz",
+      "sha256": "865be2efaced1679ecc1d6b1ac7e2762c7a0abf48dbdefbd5f436bd16d0b55a7",
+      "optimum": 8806,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/rat783.tsp.gz"
+    },
+    {
+      "name": "pr1002",
+      "file": "tsplib/pr1002.tsp.gz",
+      "sha256": "8fbbbaea25681f45c3963bfd76136ca21370b346a9c69296dac5259a6839f128",
+      "optimum": 259045,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/pr1002.tsp.gz"
+    },
+    {
+      "name": "pcb1173",
+      "file": "tsplib/pcb1173.tsp.gz",
+      "sha256": "632b4ca6ee076dc34096e0b9579e679f6760bc082549626555e20dc2ee1c7403",
+      "optimum": 56892,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/pcb1173.tsp.gz"
+    },
+    {
+      "name": "d1291",
+      "file": "tsplib/d1291.tsp.gz",
+      "sha256": "f0523e4b9d36ab292f000c2a7568a0f62473ef577e412a8ce274099206589998",
+      "optimum": 50801,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/d1291.tsp.gz"
+    },
+    {
+      "name": "fl1577",
+      "file": "tsplib/fl1577.tsp.gz",
+      "sha256": "44ae6b22afc7fef6075bcdba55ace7242e8becbaa667e87b09a9d4d961e470b6",
+      "optimum": 22249,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/fl1577.tsp.gz"
+    },
+    {
+      "name": "pr2392",
+      "file": "tsplib/pr2392.tsp.gz",
+      "sha256": "632e8e80a279f3c9c95a6e1b7ed2f19a6a21028da6ef29c0f36144ae51c28114",
+      "optimum": 378032,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/pr2392.tsp.gz"
+    },
+    {
+      "name": "rl5915",
+      "file": "tsplib/rl5915.tsp.gz",
+      "sha256": "1fa53f8f81192442f3671fb912b50d4762387b5e5666a438181d3a61d310b460",
+      "optimum": 565530,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/rl5915.tsp.gz"
+    },
+    {
+      "name": "usa13509",
+      "file": "tsplib/usa13509.tsp.gz",
+      "sha256": "69f4e56182cafa52fd5d4957c2d6998e063d68294f7299dc48e54d46fa544473",
+      "optimum": 19982859,
+      "url": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/usa13509.tsp.gz"
+    }
+  ],
+  "cvrplib": [
+    {
+      "name": "X-n148-k46",
+      "file": "cvrplib/X-n148-k46.vrp",
+      "sha256": "024dff24b80c0df41eb82c31e7732a5dfb9d72c130d3ad76a123ed404945673f",
+      "bks": 43448,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/168",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/168"
+    },
+    {
+      "name": "X-n195-k51",
+      "file": "cvrplib/X-n195-k51.vrp",
+      "sha256": "0878da713e726f2bd2e2b1e6f6a8af705e90617043d3019d4f82c4dac1f1c131",
+      "bks": 44225,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/178",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/178"
+    },
+    {
+      "name": "X-n242-k48",
+      "file": "cvrplib/X-n242-k48.vrp",
+      "sha256": "905c49fc4d14d4aa93a1a76e304c426d5e73fc7f29c35b583827e4c95b1fc3bc",
+      "bks": 82751,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/188",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/188"
+    },
+    {
+      "name": "X-n289-k60",
+      "file": "cvrplib/X-n289-k60.vrp",
+      "sha256": "d8f4465978cca02c6bc50df8cc2de4d7ce2e49b62a6c717b4d86163367d10957",
+      "bks": 95151,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/198",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/198"
+    },
+    {
+      "name": "X-n336-k84",
+      "file": "cvrplib/X-n336-k84.vrp",
+      "sha256": "8e957a8e540162b7491f116f8fe0023c73d2d121ce4777f4e930464cf1a8d970",
+      "bks": 139111,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/208",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/208"
+    },
+    {
+      "name": "X-n420-k130",
+      "file": "cvrplib/X-n420-k130.vrp",
+      "sha256": "a015956fd982706c909004a8ee9a7b78ec75d53c2681f6e22a77d9ac12772cfa",
+      "bks": 107798,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/218",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/218"
+    },
+    {
+      "name": "X-n524-k153",
+      "file": "cvrplib/X-n524-k153.vrp",
+      "sha256": "c7ac96fa3b801f9751ac5a8ffd2cbd6e098d82142d5d7005aaa2b01a8cf001b5",
+      "bks": 154593,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/228",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/228"
+    },
+    {
+      "name": "X-n655-k131",
+      "file": "cvrplib/X-n655-k131.vrp",
+      "sha256": "25a6970b0f43fccb94ce2735c78e4951d0b9b0b6924d8fb8f31b5d2e62721fb4",
+      "bks": 106780,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/238",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/238"
+    },
+    {
+      "name": "X-n819-k171",
+      "file": "cvrplib/X-n819-k171.vrp",
+      "sha256": "2b1f92252f985d6f707684ddd138cc21d23d808d55fa781c133e1172c0942924",
+      "bks": 158118,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/248",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/248"
+    },
+    {
+      "name": "X-n1001-k43",
+      "file": "cvrplib/X-n1001-k43.vrp",
+      "sha256": "97c950e592d8a63d4f81669f1fda9762de2a79e4a213f9e7401c699a754dc492",
+      "bks": 72332,
+      "url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/instance/257",
+      "bks_url": "https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/257"
+    }
+  ],
+  "notes": {
+    "tsplib_optimum_source": "https://comopt.ifi.uni-heidelberg.de/software/TSPLIB95/tsp/TSP-BEST.html (proven optima)",
+    "cvrplib": "Uchoa et al. (2017) set X, EUC_2D rounded to the nearest integer, unlimited fleet; BKS as published by CVRPLIB on 2026-12-20",
+    "california_housing": "downloaded by scikit-learn (fetch_california_housing) into <data>/sklearn on first use"
+  }
+}
