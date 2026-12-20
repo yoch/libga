@@ -107,6 +107,7 @@ jobs:
           python3 tests/validate.py --build build --standalone build/standalone_tsp --output build/validation.json
           python3 tools/verify_frozen_reports.py
           python3 -O tools/verify_frozen_reports.py
+          python3 -O benchmarks/v9_0/test_comparisons.py
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v6_1/qual.cpp -o build/v6_1_qual
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV62_OPT benchmarks/v6_2/qual.cpp -o build/v6_2_qual -pthread
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v7/qual.cpp -o build/v7_qual -pthread

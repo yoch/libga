@@ -21,6 +21,30 @@ class Comparisons(unittest.TestCase):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         return path
 
+    def test_published_runs(self):
+        root = Path(__file__).parent / "linux"
+        with redirect_stdout(StringIO()):
+            for name in ("serial", "recheck"):
+                report(root / f"{name}.jsonl")
+            compare(["main,final", root / "base-cons.jsonl", root / "new-cons.jsonl"], True)
+            compare(["main,final", root / "hardold.jsonl", root / "hardnew.jsonl"])
+
+        def fixed(name):
+            rows = list(map(json.loads, (root / name).read_text().splitlines()))
+            self.assertEqual(len(rows), 569)
+            trials = {(r["track"], r["problem"], r["solver"], r["seed"]): r for r in rows
+                      if "budget_evals" in r}
+            self.assertEqual(len(trials), 443)
+            return trials
+
+        main, final = fixed("hardold.jsonl"), fixed("hardnew.jsonl")
+        self.assertEqual(main.keys(), final.keys())
+        for key, row in main.items():
+            self.assertEqual(row["budget_evals"], final[key]["evals"])
+            if row["solver"] != "ConstrainedBayesOpt":
+                for field in ("score", "feasible", "hypervolume", "anytime"):
+                    self.assertEqual(row.get(field), final[key].get(field), (key, field))
+
     def test_routing(self):
         a = dict(kind="tsp", variant="main", inst="x", sec=1, seed=1, gap_pct=0.2)
         b = dict(a, variant="v9", gap_pct=0.1)
