@@ -2071,6 +2071,25 @@ void v8_2_parallel_island_tests() {
         for (std::size_t i = 0; i < a.best().size; ++i) CHECK(a.best()[i] == b.best()[i]);
     }
 
+    // 2b. Mixed timed + work-capped budget smaller than M * migration_work still distributes work across islands.
+    {
+        ga::ParallelIslandConfig cmix;
+        cmix.islands = 4;
+        cmix.migration_work = 400000;
+        cmix.migration_seconds = 0.050;
+        cmix.base.population = 10;
+        ga::ParallelIslandEngine<problems::MaxSat> pmix(ms, 777, cmix);
+        ga::Budget base_t(ga::Budget::Clock::now(), 5.0);
+        ga::Budget capped = base_t.slice(120000);
+        pmix.run(capped);
+        CHECK(pmix.has_best());
+        int active_islands = 0;
+        for (std::size_t m = 0; m < pmix.island_count(); ++m) {
+            if (pmix.island(m).has_best()) ++active_islands;
+        }
+        CHECK(active_islands >= 2);
+    }
+
     // 3. An exception thrown inside a worker island propagates to the caller after every thread has joined.
     {
         struct ThrowingProblem {

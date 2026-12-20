@@ -1311,7 +1311,7 @@ public:
         }
         if (M == 1) {
             islands_[0].run(budget);
-            if (!has_best_) islands_[0].initialize(budget);
+            if (!islands_[0].has_best()) islands_[0].initialize(budget);
             return;
         }
 
@@ -1319,7 +1319,7 @@ public:
         const std::uint64_t total_rem = budget.remaining();
         const Budget time_snap = budget.slice(total_rem);
         std::uint64_t base_slice = cfg_.migration_work;
-        if (!timed && total_rem / M < base_slice) {
+        if (total_rem / M < base_slice) {
             base_slice = std::max<std::uint64_t>(1, total_rem / (M * 2));
         }
 

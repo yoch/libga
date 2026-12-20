@@ -989,6 +989,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         std::fill(B_.begin(), B_.end(), 0.0);
         for (std::size_t i = 0; i < n_; ++i) C_[i * n_ + i] = B_[i * n_ + i] = 1.0;
         std::copy(best_u_.begin(), best_u_.end(), mean_u_.begin());
+        last_eigen_eval_ = evaluations;
         sync_mean_world();
     }
 
