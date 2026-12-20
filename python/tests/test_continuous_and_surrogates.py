@@ -230,7 +230,7 @@ def test_map_elites_qd_archive():
 
 def test_sbx_only_disables_de_and_preserves_initial_design():
     cfg = libga.SurrogateMoeadConfig()
-    assert not cfg.sbx_only
+    assert not cfg.sbx_only and not cfg.sbx_single_mutation
     cfg.pre_candidates = 1
     cfg.max_replacements = 1
 

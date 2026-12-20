@@ -19,6 +19,17 @@ the coordinate range. No problem name or known optimum enters the solver.
 - `sbx_single_mutation` replaces the SBX polynomial mutation with one Gaussian
   step using `mut_sigma`. The SBX branch then ignores `mut_prob`. DE is unaffected.
 
+### Choosing a profile
+
+Start with mixed DE/SBX. Try compact SBX when evaluations are scarce and your
+problem has many local optima. Compare the two on representative instances
+and check front coverage as well as distance. Avoid choosing by dimension or
+budget alone. Compact SBX beat the pymoo reference in 25 of 32 DTLZ1/3 settings
+by median IGD+, yet fell behind on both problems at eight variables and
+1,000 evaluations. The libga default beat compact SBX in 19 of 20 settings on
+six other problems. See the [dimension, budget and transfer study](generalization/README.md)
+for the complete grid, uncertainty estimates and reproduction instructions.
+
 ### Independent seed validation
 
 [Raw JSONL, gzip](validation.jsonl.gz) contains the build and runner digests,
@@ -80,7 +91,16 @@ SBX. Switching to the single Gaussian step further reduced both medians.
 
 ## CVRP route-pair SWAP*
 
-Enable `CvrpConfig.route_pair_swap_star` to try the alternative. The existing
+Route-pair search is **off by default**. Try it when the granular candidate
+lists miss profitable exchanges across overlapping routes. It can consider
+customers outside each other's nearest-neighbor lists. The sector filter
+skips disjoint sectors and the search can inspect many route pairs, so it
+can miss useful exchanges or leave less time for other moves. Keep the
+granular default until a paired test at your actual time limit shows a gain.
+
+Set `cfg.route_pair_swap_star = True` on a Python `libga.CvrpConfig()` and pass
+`config=cfg` to `CvrpSolver`. In C++, set `cfg.route_pair_swap_star = true`
+on a `problems::CvrpConfig` passed to `problems::Cvrp`. The existing
 `swap_star` switch must also be enabled. Both settings are available in C++
 and Python. Default granular SWAP* stays unchanged. Pair mode uses in-place
 swaps during granular search and searches overlapping angular sectors once
@@ -92,7 +112,8 @@ cost below. Both modes use the same build. The timer includes solver constructio
 Each instance ran on one worker with the four instances in parallel, under
 shared machine load. Seeds 31–40 alternate which mode goes first. The runner
 checks instance hashes, route coverage, capacity and rounded distances.
-W/T/L compares pair mode with the default. These short timings are exploratory.
+Pair mode won **61 of 80** paired runs. W/T/L compares it with the granular
+default. These short timings cover only four instances and are exploratory.
 Earlier trials showed losses at two seconds on several instances.
 
 | CVRPLIB | Seconds | Default gap % | Pair gap % | W/T/L |

@@ -96,7 +96,7 @@ def test_cvrp_solver_and_independent_verification(pair):
     ])
     cap = 45
     cfg = libga.CvrpConfig()
-    assert not cfg.route_pair_swap_star
+    assert cfg.swap_star and not cfg.route_pair_swap_star
     cfg.route_pair_swap_star = pair
     solver = libga.CvrpSolver(50.0, 50.0, customers, capacity=cap, seed=11, config=cfg)
     solver.run(libga.Budget(3000))

@@ -2427,6 +2427,11 @@ static void v9_0_algorithmic_tests() {
     }
 }
 
+static_assert(!ga::surrogate::SurrogateMoeadConfig{}.sbx_only);
+static_assert(!ga::surrogate::SurrogateMoeadConfig{}.sbx_single_mutation);
+static_assert(problems::CvrpConfig{}.swap_star);
+static_assert(!problems::CvrpConfig{}.route_pair_swap_star);
+
 static void surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig cfg) {
     struct Dtlz1Scaled {
         double scale = 1.0;
