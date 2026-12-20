@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'agent/**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -11,6 +11,10 @@ on:
         required: false
         default: true
         type: boolean
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-test:
@@ -108,16 +112,17 @@ jobs:
           python3 tools/verify_frozen_reports.py
           python3 -O tools/verify_frozen_reports.py
           python3 -O benchmarks/v9_0/test_comparisons.py
-          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v6_1/qual.cpp -o build/v6_1_qual
-          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV62_OPT benchmarks/v6_2/qual.cpp -o build/v6_2_qual -pthread
-          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v7/qual.cpp -o build/v7_qual -pthread
-          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV80A_OPT benchmarks/v8_0a/qual.cpp -o build/v8_0a_qual -pthread
-          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV80B_OPT benchmarks/v8_0b/qual.cpp -o build/v8_0b_qual -pthread
-          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v8_2_hard_quality/hard_bench.cpp -o build/hard_bench -pthread
+          # The benchmark programs only need to compile; build them concurrently (4 vCPU).
+          printf '%s\n' \
+            "benchmarks/v6_1/qual.cpp build/v6_1_qual" \
+            "benchmarks/v6_2/qual.cpp build/v6_2_qual -DV62_OPT" \
+            "benchmarks/v7/qual.cpp build/v7_qual" \
+            "benchmarks/v8_0a/qual.cpp build/v8_0a_qual -DV80A_OPT" \
+            "benchmarks/v8_0b/qual.cpp build/v8_0b_qual -DV80B_OPT" \
+            "benchmarks/v8_2_hard_quality/hard_bench.cpp build/hard_bench" |
+            xargs -P 4 -L 1 sh -c 'out=$1; shift; ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -pthread "$0" -o "$out" "$@"'
           python3 benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
-          python3 tests/test_report_integrity.py
-          python3 -O tests/test_report_integrity.py
 
       - name: CMake install & find_package(libga) consumer smoke test
         if: matrix.run_validate
@@ -180,6 +185,23 @@ jobs:
           ./build/consumer-build/legacy_app
           ./build/consumer-build/async_example
 
+  report-integrity:
+    # Needs no build: it mutates sandbox copies of the frozen reports and checks that every verifier rejects them.
+    # The normal and -O passes run as separate jobs so their times do not add up.
+    name: Report integrity (python3 ${{ matrix.flags }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flags: ["-u", "-u -O"]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Mutation tests of the frozen and live reports
+        run: python3 ${{ matrix.flags }} tests/test_report_integrity.py
+
   python-bindings:
     name: Linux Python ${{ matrix.python-version }} Bindings (GCC -Werror, sdist + wheel round-trip)
     runs-on: ubuntu-latest
@@ -241,6 +263,7 @@ jobs:
           python -m pip install --no-deps --force-reinstall /tmp/libga-wheel/libga-*.whl
           python -c "import libga; from benchmarks.v8_1.report import compute_headers_digest, compute_python_bindings_digest; from pathlib import Path; r = Path('.').resolve(); assert libga.__version__ == '8.1.0'; assert libga.__headers_digest__ == compute_headers_digest(r); assert libga.__python_bindings_digest__ == compute_python_bindings_digest(r); print('libga', libga.__version__, 'provenance OK:', libga.__source_tree_digest__[:16])"
           pytest -v /tmp/libga-sdist/libga-*/python/tests
+          python -O benchmarks/realistic/test_realistic.py
 
   python-bindings-minimum:
     name: Linux Python 3.12 minimum nanobind
