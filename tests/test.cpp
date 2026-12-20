@@ -2123,6 +2123,142 @@ void v8_2_parallel_island_tests() {
     }
 }
 
+static void v8_3_quality_tests() {
+    // 1. RankGpModel::best_posterior_mean() / best_posterior_point() algebraic identity & cancellation invariance
+    {
+        struct Box3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+        } box;
+        ga::surrogate::SurrogateConfig scfg{};
+        scfg.max_archive = 32;
+        scfg.nugget = 0.15;
+        ga::surrogate::RankGpModel gp(3, scfg);
+        gp.reset(box);
+        std::vector<double> dummy(3, 0.0);
+        CHECK(!gp.best_posterior_point({dummy.data(), 3}));
+        CHECK(gp.best_posterior_mean() == 0.0);
+
+        ga::Random rng(202601);
+        std::vector<std::vector<double>> xs;
+        for (int i = 0; i < 18; ++i) {
+            std::vector<double> x = {(-2.0 + 4.0 * rng.unit()), (-2.0 + 4.0 * rng.unit()), (-2.0 + 4.0 * rng.unit())};
+            double y = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+            xs.push_back(x);
+            gp.add_sample({x.data(), 3}, y);
+        }
+        CHECK(gp.fit());
+        CHECK(gp.best_posterior_point({dummy.data(), 3}));
+        double mu_pred = 0.0, sd_pred = 0.0;
+        gp.predict({dummy.data(), 3}, mu_pred, sd_pred);
+        CHECK(std::abs(mu_pred - gp.best_posterior_mean()) < 1e-9);
+        // Verify best_posterior_mean() is <= predict(x_i) for every fitted point
+        for (auto const& x : xs) {
+            double mi = 0.0, si = 0.0;
+            gp.predict({x.data(), 3}, mi, si);
+            CHECK(gp.best_posterior_mean() <= mi + 1e-9);
+        }
+        // Incremental append commit also preserves exact algebraic identity
+        std::vector<double> x_new = {0.01, -0.02, 0.01};
+        gp.add_sample({x_new.data(), 3}, 0.0006);
+        CHECK(gp.fit());
+        CHECK(gp.best_posterior_point({dummy.data(), 3}));
+        gp.predict({dummy.data(), 3}, mu_pred, sd_pred);
+        CHECK(std::abs(mu_pred - gp.best_posterior_mean()) < 1e-9);
+    }
+
+    // 2. BayesOptConfig::noisy_observations: chunk-split determinism, maximize support, and noise robustness
+    {
+        struct NoisySphere4 {
+            double sigma;
+            ga::Random nrng;
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return -3.0; }
+            double upper(std::size_t) const noexcept { return 3.0; }
+            double true_eval(ga::View<const double> x) const noexcept {
+                double s = 0.0;
+                for (std::size_t i = 0; i < 4; ++i) { const double d = x[i] - 0.5; s += d * d; }
+                return s;
+            }
+            double evaluate(ga::View<const double> x) noexcept {
+                return true_eval(x) + sigma * nrng.normal();
+            }
+        };
+        ga::surrogate::BayesOptConfig cfg{};
+        cfg.noisy_observations = true;
+        cfg.refit_interval = 2;
+        NoisySphere4 p1{0.35, ga::Random(777)}, p2{0.35, ga::Random(777)};
+        ga::surrogate::BayesOpt<NoisySphere4> o1(p1, 42, cfg), o2(p2, 42, cfg);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bfull(48);
+        o1.run(bfull);
+        CHECK(ga::alloc::current() == a0);
+        ga::Budget b1(24), b2(24);
+        o2.run(b1);
+        o2.run(b2);
+        CHECK(o1.evaluations == 48 && o2.evaluations == 48);
+        CHECK(o1.best_score() == o2.best_score());
+        for (std::size_t d = 0; d < 4; ++d) CHECK(o1.best()[d] == o2.best()[d]);
+        CHECK(p1.true_eval(o1.best()) < 1.5);
+
+        // Maximize objective direction
+        struct NoisyNegSphere {
+            ga::Random nrng{888};
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+            double evaluate(ga::View<const double> x) noexcept {
+                double s = 0.0;
+                for (std::size_t i = 0; i < 3; ++i) s += x[i] * x[i];
+                return -s + 0.1 * nrng.normal();
+            }
+        } pmax;
+        ga::surrogate::BayesOpt<NoisyNegSphere, ga::Objective::maximize> omax(pmax, 11, cfg);
+        ga::Budget bmax(40);
+        omax.run(bmax);
+        CHECK(omax.has_best() && std::isfinite(omax.best_score()));
+    }
+
+    // 3. Tsp::build_sparse_alpha_candidates inter-cluster portal bridging & extreme coordinate safety
+    {
+        ga::Random rng(99123);
+        std::vector<problems::Point> pts;
+        const int n_clusters = 8, per_cluster = 25;
+        for (int c = 0; c < n_clusters; ++c) {
+            const double cx = (c % 4) * 5000.0;
+            const double cy = (c / 4) * 5000.0;
+            for (int k = 0; k < per_cluster; ++k) {
+                pts.push_back({cx + rng.normal() * 40.0, cy + rng.normal() * 40.0});
+            }
+        }
+        problems::TspConfig tcfg{};
+        tcfg.alpha_candidates = true;
+        tcfg.sparse_alpha_candidates = true;
+        tcfg.neighbours = 16;
+        problems::Tsp tsp(pts, false, tcfg);
+        CHECK(tsp.sparse_build_stats().hk_edges >= int(pts.size()));
+        // Verify inter-cluster edges exist in candidate lists and all candidates are valid/unique
+        int inter_edges = 0;
+        const int n = static_cast<int>(pts.size());
+        for (int i = 0; i < n; ++i) {
+            for (int a = 0; a < tcfg.neighbours; ++a) {
+                const int ca = tsp.neighbour_city(i, a);
+                CHECK(ca >= 0 && ca < n && ca != i);
+                if (ca / per_cluster != i / per_cluster) ++inter_edges;
+                for (int b = a + 1; b < tcfg.neighbours; ++b) CHECK(ca != tsp.neighbour_city(i, b));
+            }
+        }
+        CHECK(inter_edges >= n_clusters * 4);
+
+        // Extreme coordinates (collinear + large scale) must not produce NaN/UB
+        std::vector<problems::Point> extreme;
+        for (int i = 0; i < 40; ++i) extreme.push_back({double(i) * 1e140, 0.0});
+        problems::Tsp tsp_ext(extreme, false, tcfg);
+        CHECK(tsp_ext.size() == 40);
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -2145,6 +2281,7 @@ int main() {
         v8_2_continuous_tests();
         v8_2_sparse_alpha_tsp_tests();
         v8_2_parallel_island_tests();
+        v8_3_quality_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';

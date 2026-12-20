@@ -154,6 +154,8 @@ private:
     FitStatus last_fit_status_ = FitStatus::numerical_failure;
     double y_min_warped_ = 0.0;
     double active_nugget_ = 0.0;
+    double best_post_mu_ = 0.0;
+    double best_post_oriented_y_ = 0.0;
     // Committed standardization stats (used by prob_leq / log_prob_leq / warped_target_of when standardized/bilog)
     double std_y_lo_ = 0.0, std_span_ = 1.0, std_half_lo_ = 0.0, std_half_span_ = 1.0;
     double std_mean_u_ = 0.0, std_sd_u_ = 1.0, std_bilog_scale_ = 1.0;
@@ -170,6 +172,7 @@ private:
     std::vector<double> L_;            // [cap_ * cap_] lower-triangular Cholesky factor
     std::vector<double> inv_L_diag_;   // [cap_] precomputed 1 / L[i, i]
     std::vector<double> alpha_, alpha_tmp_; // [cap_] L^{-T} L^{-1} y_warped_ and pre-commit incremental scratch
+    std::vector<double> best_post_u_;       // [d_] normalized coordinates of fitted point with minimum GP posterior mean
     std::vector<std::size_t> order_;   // [cap_] rank sorting scratch
     QueryScratch default_q_;
 
@@ -379,6 +382,9 @@ private:
             m_fit_ = 0;
             y_min_warped_ = 0.0;
             active_nugget_ = 0.0;
+            best_post_mu_ = 0.0;
+            best_post_oriented_y_ = 0.0;
+            std::fill(best_post_u_.begin(), best_post_u_.end(), 0.0);
             std::fill(alpha_.begin(), alpha_.end(), 0.0);
             // Reset lengthscales back to deterministic isotropic prior so kernel_corr() never exposes
             // partially-updated lengthscales when !ready() (C05).
@@ -641,6 +647,17 @@ private:
                         std_bilog_scale_ = new_bilog_scale;
                         std_is_const_ = new_std_is_const;
                         y_min_warped_ = new_y_min;
+                        {
+                            double best_pm = std::numeric_limits<double>::infinity();
+                            std::size_t best_pi = 0;
+                            for (std::size_t i = 0; i < m_; ++i) {
+                                const double pm = y_warped_[i] - nug_inc * alpha_[i];
+                                if (pm < best_pm) { best_pm = pm; best_pi = i; }
+                            }
+                            best_post_mu_ = best_pm;
+                            best_post_oriented_y_ = y_oriented_[best_pi];
+                            std::copy_n(u_arch_.data() + best_pi * d_, d_, best_post_u_.data());
+                        }
                         m_fit_ = m_;
                         samples_since_fit_ = 0;
                         if (need_ard_recompute) {
@@ -739,6 +756,17 @@ private:
         evicted_since_fit_ = false;
         y_min_warped_ = new_y_min;
         active_nugget_ = nug;
+        {
+            double best_pm = std::numeric_limits<double>::infinity();
+            std::size_t best_pi = 0;
+            for (std::size_t i = 0; i < m_; ++i) {
+                const double pm = y_warped_[i] - nug * alpha_[i];
+                if (pm < best_pm) { best_pm = pm; best_pi = i; }
+            }
+            best_post_mu_ = best_pm;
+            best_post_oriented_y_ = y_oriented_[best_pi];
+            std::copy_n(u_arch_.data() + best_pi * d_, d_, best_post_u_.data());
+        }
         m_fit_ = m_;
         samples_since_fit_ = 0;
         if (need_ard_recompute) {
@@ -775,6 +803,7 @@ public:
         inv_L_diag_.assign(cap_, 1.0);
         alpha_.assign(cap_, 0.0);
         alpha_tmp_.assign(cap_, 0.0);
+        best_post_u_.assign(d_, 0.0);
         order_.assign(cap_, 0);
         default_q_ = QueryScratch(d_, cap_);
     }
@@ -803,6 +832,9 @@ public:
         last_fit_status_ = FitStatus::numerical_failure;
         y_min_warped_ = 0.0;
         active_nugget_ = 0.0;
+        best_post_mu_ = 0.0;
+        best_post_oriented_y_ = 0.0;
+        std::fill(best_post_u_.begin(), best_post_u_.end(), 0.0);
         std_y_lo_ = 0.0; std_span_ = 1.0; std_half_lo_ = 0.0; std_half_span_ = 1.0;
         std_mean_u_ = 0.0; std_sd_u_ = 1.0; std_bilog_scale_ = 1.0; std_finite_span_ = true; std_is_const_ = true;
         std::fill(alpha_.begin(), alpha_.end(), 0.0);
@@ -843,6 +875,18 @@ public:
     // Exact committed nugget of the active fitted snapshot when ready(), or 0.0 when !ready().
     double active_nugget() const noexcept { return ready() ? active_nugget_ : 0.0; }
     double y_min_warped() const noexcept { return ready() ? y_min_warped_ : 0.0; }
+    // Exact latent GP posterior mean min_i (K * alpha)_i = min_i (y_warped[i] - active_nugget * alpha[i]) on the committed snapshot.
+    double best_posterior_mean() const noexcept { return ready() ? best_post_mu_ : 0.0; }
+    double best_posterior_oriented_y() const noexcept { return ready() ? best_post_oriented_y_ : 0.0; }
+    // Writes unnormalized coordinates of the fitted archive point achieving best_posterior_mean() into dst[0..dim()-1]. Zero allocations.
+    bool best_posterior_point(View<double> dst) const {
+        if (dst.size != d_) throw std::invalid_argument("RankGpModel::best_posterior_point dimension mismatch");
+        if (!ready()) return false;
+        for (std::size_t j = 0; j < d_; ++j) {
+            dst[j] = real::clamp_box(lo_[j] + best_post_u_[j] * span_[j], lo_[j], hi_[j]);
+        }
+        return true;
+    }
     // True when ready() and the active snapshot has degenerate/constant targets (exact target equality on rank_normal,
     // or identical / numerically degenerate transformed span or variance on standardized/bilog_standardized; R2-C02).
     bool is_constant_snapshot() const noexcept { return ready() && std_is_const_; }
@@ -1362,6 +1406,7 @@ struct BayesOptConfig {
     std::size_t refit_interval = 1;     // Refit GP every K new samples (1 = exact every step)
     bool refit_on_improvement = true;   // When refit_interval > 1, also refit immediately after a new incumbent
     std::size_t ard_refit_interval = 8; // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
+    bool noisy_observations = false;    // Opt-in: GP-denoised incumbent, trust-region center & plug-in noisy EI
 };
 
 // Lightweight Trust-Region Bayesian Optimizer (TuRBO / DYCORS + Rank-Warped Matérn-5/2 GP).
@@ -1413,7 +1458,8 @@ public:
         init_n_(cfg.init_samples ? cfg.init_samples
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
         gp_(std::max<std::size_t>(1, problem.size()),
-            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval}),
+            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0,
+                            cfg.noisy_observations ? 0.15 : 1e-5, true, cfg.ard_refit_interval}),
         block_q_(gp_.make_block_scratch()),
         tr_radius_(cfg.init_trust_radius) {
         if (!n_ || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 || cfg.refit_interval < 1 ||
@@ -1481,6 +1527,11 @@ public:
                 if (fst == FitStatus::success) {
                     ++gp_fits;
                     improved_since_fit_ = false;
+                    if (cfg_.noisy_observations && gp_.best_posterior_point({best_.data(), n_})) {
+                        const double oy = gp_.best_posterior_oriented_y();
+                        best_score_ = (Direction == Objective::minimize) ? oy : -oy;
+                        has_best_ = true;
+                    }
                 } else if (fst == FitStatus::cancelled) {
                     fallback_next_step_ = true;
                     ++gp_fit_aborts;
@@ -1503,7 +1554,7 @@ public:
 
             const std::size_t n_cand = bypass_surr ? 1 : cfg_.candidates_per_step;
             const std::size_t tile_cap = RankGpModel::adaptive_tile_cap(gp_.fitted_size(), budget.is_timed());
-            const double y_min_w = gp_.y_min_warped();
+            const double y_min_w = cfg_.noisy_observations ? gp_.best_posterior_mean() : gp_.y_min_warped();
             auto gen_cand = [&](std::size_t c, double* dst) {
                 const bool local_tr = (c < (cfg_.candidates_per_step * 3) / 4);
                 if (local_tr) {
@@ -1580,9 +1631,11 @@ public:
             gp_.add_sample({win_cand_.data(), n_}, orient(sc));
 
             if (!has_best_ || better(sc, best_score_)) {
-                best_score_ = sc;
-                copy(View<const double>{win_cand_.data(), n_}, View<double>{best_.data(), n_});
-                has_best_ = true;
+                if (!cfg_.noisy_observations || !gp_.ready()) {
+                    best_score_ = sc;
+                    copy(View<const double>{win_cand_.data(), n_}, View<double>{best_.data(), n_});
+                    has_best_ = true;
+                }
                 improved_since_fit_ = true;
                 ++succ_streak_;
                 fail_streak_ = 0;
