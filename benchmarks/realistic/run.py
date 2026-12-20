@@ -83,7 +83,7 @@ TSP_OPT = {  # TSPLIB optimal tour lengths (TSP-BEST.html)
 }
 TSP_BUDGETS = {"pcb442": (0.5, 2.0), "rat783": (0.5, 2.0), "pr1002": (2.0, 10.0), "pcb1173": (2.0, 10.0),
                "d1291": (2.0, 10.0), "fl1577": (2.0, 10.0), "pr2392": (5.0, 20.0),
-               "rl5915": (30.0, 120.0), "usa13509": (120.0, 300.0)}
+               "rl5915": (30.0, 120.0), "usa13509": (120.0,)}
 # LKH-3 needs its candidate-set preprocessing (subgradient ascent) before the first tour: measured
 # 2.3 s on pr2392, 15 s on rl5915 and 90 s on usa13509. The budgets above leave it time for that.
 TSP_MAX_SEEDS = {"rl5915": 3, "usa13509": 3}
