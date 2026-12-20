@@ -1665,6 +1665,16 @@ void v8_2_maxsat_tests() {
         CHECK(r.completed && r.distinct_from_parents && r.components == 1 && ws.px_block_solves == 1);
         CHECK(out[0] == 1 && out[1] == 0 && out[2] == 1);
         CHECK(ms_dp.evaluate({out, 3}).soft_unsat_int == 0);
+
+        auto plain = problems::MaxSat(3, cls).make_workspace();
+        CHECK(plain.px_lidx.empty() && plain.px_packed.empty());
+        bool rejected = false;
+        try {
+            ms_dp.partition_crossover_exact({a, 3}, {b, 3}, {out, 3}, plain);
+        } catch (std::invalid_argument const&) {
+            rejected = true;
+        }
+        CHECK(rejected);
     }
 
     // 3. Bit-parallel SoA evaluate_batch64 & AVX2 evaluate_batch256 exact parity (hard + soft int + float + empty clauses, 0 allocs)
@@ -2088,6 +2098,14 @@ void v8_2_parallel_island_tests() {
             if (pmix.island(m).has_best()) ++active_islands;
         }
         CHECK(active_islands >= 2);
+        for (unsigned cap : {2u, 4u}) {
+            ga::ParallelIslandEngine<problems::MaxSat> tiny(ms, 777, cmix);
+            ga::Budget b(cap);
+            tiny.run(b);
+            CHECK(b.work == cap);
+            for (std::size_t m = 0; m < tiny.island_count(); ++m)
+                CHECK(tiny.island(m).has_best() == (m < cap));
+        }
     }
 
     // 2c. Invalid configurations are rejected before any allocation (0 islands, > max_islands, zero slice).
@@ -2110,11 +2128,12 @@ void v8_2_parallel_island_tests() {
     // 3. An exception thrown inside a worker island propagates to the caller after every thread has joined.
     {
         struct ThrowingProblem {
+            long fail_at = 5000;
             mutable std::atomic<long> calls{0};
             std::size_t size() const noexcept { return 16; }
             void initialize(ga::View<int> x, ga::Random& r, std::size_t) const { for (auto& g : x) g = int(r.next() & 1); }
             double evaluate(ga::View<const int> x) const {
-                if (++calls == 5000) throw std::runtime_error("v8.2 island failure");
+                if (++calls == fail_at) throw std::runtime_error("v8.2 island failure");
                 double s = 0.0;
                 for (int g : x) s += g;
                 return s;
@@ -2137,6 +2156,19 @@ void v8_2_parallel_island_tests() {
             caught = std::string(e.what()) == "v8.2 island failure";
         }
         CHECK(caught);
+
+        // Each worker can start exactly one evaluation, including the one that throws.
+        thrower.calls = 0;
+        thrower.fail_at = 1;
+        ga::ParallelIslandEngine<ThrowingProblem> first(thrower, 3, ce);
+        ga::Budget tiny(4);
+        caught = false;
+        try {
+            first.run(tiny);
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        CHECK(caught && tiny.work == static_cast<std::uint64_t>(thrower.calls.load()));
     }
 }
 
@@ -2179,6 +2211,11 @@ static void v8_3_quality_tests() {
         // Incremental append commit also preserves exact algebraic identity
         std::vector<double> x_new = {0.01, -0.02, 0.01};
         gp.add_sample({x_new.data(), 3}, 0.0006);
+        const auto previous = dummy;
+        const double mean = gp.best_posterior_mean();
+        CHECK(gp.fit_with_cancel([]() noexcept { return true; }) == ga::surrogate::FitStatus::cancelled);
+        CHECK(gp.best_posterior_point({dummy.data(), 3}));
+        CHECK(dummy == previous && gp.best_posterior_mean() == mean);
         CHECK(gp.fit());
         CHECK(gp.best_posterior_point({dummy.data(), 3}));
         gp.predict({dummy.data(), 3}, mu_pred, sd_pred);
@@ -2218,6 +2255,20 @@ static void v8_3_quality_tests() {
         CHECK(o1.best_score() == o2.best_score());
         for (std::size_t d = 0; d < 4; ++d) CHECK(o1.best()[d] == o2.best()[d]);
         CHECK(p1.true_eval(o1.best()) < 1.5);
+
+        // The last scheduled fit must be visible even without another evaluation.
+        auto every = cfg;
+        every.init_samples = 8;
+        every.refit_interval = 1;
+        NoisySphere4 p3{0.35, ga::Random(777)};
+        ga::surrogate::BayesOpt<NoisySphere4> split(p3, 42, every);
+        ga::Budget init(8), last(1), empty(0);
+        split.run(init);
+        CHECK(split.gp_fitted_size() == 8);
+        split.run(last);
+        split.run(empty);
+        CHECK(split.evaluations == 9 && split.gp_fits == 2);
+        CHECK(split.gp_fitted_size() == 9 && split.samples_since_fit() == 0);
 
         // Maximize objective direction
         struct NoisyNegSphere {

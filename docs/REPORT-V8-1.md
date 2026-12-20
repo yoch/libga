@@ -2,17 +2,17 @@
 
 ## 1. Provenance & Methodology
 
-- **Schema**: `v8_1_v3`
+- **Schema**: `v8_1_v4`
 - **1. Source Snapshot**:
   - C++ Core Headers SHA-256 (`include/`): `5940bbc2c26cb802...` (zero changes to the C++17 header-only core vs V8.0b `afae11b`)
-  - Python Bindings & Packaging SHA-256 (`pyproject.toml` + `python/`): `4e0eaeb348c3c774...`
-  - Combined Source-Tree SHA-256: `ea2bd2b17fb91b74...`
+  - Python Bindings & Packaging SHA-256 (`pyproject.toml` + `python/`): `c6598683a0c9dd39...`
+  - Combined Source-Tree SHA-256: `b41b0178946c1185...`
 - **2. Hermetic Build & Artifacts (`scikit_build_core.build`)**:
-  - Isolated sdist (`libga-8.1.0.tar.gz`): `7f24d0cc6150edc5...`
-  - Produced wheel (`libga-8.1.0-cp312-cp312-macosx_27_0_arm64.whl`): `61483bd41e6d2ac3...` (member `libga/_libga.cpython-312-darwin.so` SHA-256 `e3330a95037403d0...`)
+  - Isolated sdist (`libga-8.1.0.tar.gz`): `d8d4e5d4414a1556...`
+  - Produced wheel (`libga-8.1.0-cp312-cp312-macosx_27_0_arm64.whl`): `62e49774029888f7...` (member `libga/_libga.cpython-312-darwin.so` SHA-256 `4dfaedca109c8042...`)
 - **3. Loaded Extension & Embedded Compile-Time Stamp**:
-  - Loaded Binary (`_libga.cpython-312-darwin.so`): `e3330a95037403d0...` (matches wheel member `100%`)
-  - Embedded `.rodata` & `__build_info__` Digests: headers `5940bbc2c26cb802...`, bindings `4e0eaeb348c3c774...`, tree `ea2bd2b17fb91b74...` (`AppleClang 21.0.0.21000503`, `Release`)
+  - Loaded Binary (`_libga.cpython-312-darwin.so`): `4dfaedca109c8042...` (matches wheel member `100%`)
+  - Embedded `.rodata` & `__build_info__` Digests: headers `5940bbc2c26cb802...`, bindings `c6598683a0c9dd39...`, tree `b41b0178946c1185...` (`AppleClang 21.0.0.21000503`, `Release`)
 - **Toolchain / Platform**: `Apple clang version 21.0.0 (clang-2100.5.3.3)` on `Darwin arm64` (`15` logical CPUs)
 - **Exact Package Versions**: `libga 8.1.0`, `Python 3.12.16`, `nanobind 3.1.0`, `numpy 2.5.5`, `scipy 1.18.1`, `optuna 5.1.0`, `ortools 9.15.6755`, `torch 2.15.0`
 - **Fairness & Verification Contract**:
@@ -32,20 +32,20 @@ Compares `libga` surrogate engines against Optuna `GPSampler` (PyTorch GP), Optu
 | `hartmann6` | `libga_bo` | -3.3099 | 0.0276 | 7.4 | 100 |
 | `hartmann6` | `libga_sa_sepcma` | -3.2414 | 0.1399 | 0.5 | 100 |
 | `hartmann6` | `libga_sa_lshade` | -3.2050 | 0.1446 | 0.6 | 100 |
-| `hartmann6` | `optuna_gp` | -3.3197 | 0.1187 | 1464.2 | 100 |
-| `hartmann6` | `optuna_tpe` | -3.1971 | 0.1402 | 58.9 | 100 |
-| `hartmann6` | `scipy_de` | -2.4517 | 0.3651 | 1.1 | 100 |
+| `hartmann6` | `optuna_gp` | -3.3206 | 0.1187 | 921.6 | 100 |
+| `hartmann6` | `optuna_tpe` | -3.1971 | 0.1402 | 61.1 | 100 |
+| `hartmann6` | `scipy_de` | -2.4517 | 0.3651 | 1.2 | 100 |
 | `ackley10` | `libga_bo` | 2.4812 | 1.4520 | 8.8 | 100 |
 | `ackley10` | `libga_sa_sepcma` | 3.5822 | 0.6508 | 0.5 | 100 |
 | `ackley10` | `libga_sa_lshade` | 4.0207 | 1.1814 | 0.5 | 100 |
-| `ackley10` | `optuna_gp` | 2.8858 | 0.1674 | 1630.5 | 100 |
-| `ackley10` | `optuna_tpe` | 3.8569 | 1.4027 | 84.6 | 100 |
+| `ackley10` | `optuna_gp` | 2.7765 | 0.3649 | 915.8 | 100 |
+| `ackley10` | `optuna_tpe` | 3.8569 | 1.4027 | 86.0 | 100 |
 | `ackley10` | `scipy_de` | 6.5472 | 0.8092 | 1.0 | 100 |
 | `rosenbrock10` | `libga_bo` | 17.0716 | 26.2463 | 8.8 | 100 |
 | `rosenbrock10` | `libga_sa_sepcma` | 69.7774 | 54.3476 | 0.5 | 100 |
 | `rosenbrock10` | `libga_sa_lshade` | 88.4082 | 26.1449 | 0.5 | 100 |
-| `rosenbrock10` | `optuna_gp` | 50.1091 | 35.3493 | 3012.8 | 100 |
-| `rosenbrock10` | `optuna_tpe` | 94.9122 | 113.2922 | 84.5 | 100 |
+| `rosenbrock10` | `optuna_gp` | 41.3411 | 19.8607 | 1268.5 | 100 |
+| `rosenbrock10` | `optuna_tpe` | 94.9122 | 113.2922 | 86.1 | 100 |
 | `rosenbrock10` | `scipy_de` | 454.8861 | 208.9035 | 1.0 | 100 |
 
 ---
@@ -58,19 +58,19 @@ Compares `libga.LShade` and `libga.SepCmaEs` (via Python callback) against SciPy
 |---|---|---:|---:|---:|---:|
 | `ackley10` | `libga_lshade` | 0.0333 | 0.0219 | 2000 | 2.5 |
 | `ackley10` | `libga_sepcma` | 0.0000 | 0.0000 | 2000 | 2.7 |
-| `ackley10` | `scipy_de` | 0.3100 | 0.5908 | 2000 | 18.5 |
-| `ackley10` | `scipy_da` | 0.5832 | 1.1551 | 2000 | 13.4 |
-| `ackley10` | `optuna_cmaes` | 0.0000 | 0.0000 | 2000 | 569.1 |
+| `ackley10` | `scipy_de` | 0.3100 | 0.5908 | 2000 | 18.8 |
+| `ackley10` | `scipy_da` | 0.5832 | 1.1551 | 2000 | 13.6 |
+| `ackley10` | `optuna_cmaes` | 0.0000 | 0.0000 | 2000 | 583.8 |
 | `rosenbrock10` | `libga_lshade` | 7.7474 | 1.3743 | 2000 | 2.5 |
 | `rosenbrock10` | `libga_sepcma` | 6.3006 | 0.6350 | 2000 | 2.6 |
-| `rosenbrock10` | `scipy_de` | 8.3429 | 3.8356 | 2000 | 18.4 |
-| `rosenbrock10` | `scipy_da` | 0.0000 | 3.9866 | 2000 | 13.1 |
-| `rosenbrock10` | `optuna_cmaes` | 4.3487 | 2.3707 | 2000 | 565.4 |
+| `rosenbrock10` | `scipy_de` | 8.3429 | 3.8356 | 2000 | 18.7 |
+| `rosenbrock10` | `scipy_da` | 0.0000 | 3.9866 | 2000 | 13.3 |
+| `rosenbrock10` | `optuna_cmaes` | 4.3487 | 2.3707 | 2000 | 593.5 |
 | `rastrigin10` | `libga_lshade` | 23.1921 | 12.4993 | 2000 | 2.4 |
 | `rastrigin10` | `libga_sepcma` | 13.9294 | 9.9497 | 2000 | 2.6 |
-| `rastrigin10` | `scipy_de` | 44.8470 | 14.2935 | 2000 | 17.8 |
-| `rastrigin10` | `scipy_da` | 3.9798 | 1.9899 | 2000 | 13.7 |
-| `rastrigin10` | `optuna_cmaes` | 12.4370 | 5.9361 | 2000 | 565.2 |
+| `rastrigin10` | `scipy_de` | 44.8470 | 14.2935 | 2000 | 18.4 |
+| `rastrigin10` | `scipy_da` | 3.9798 | 1.9899 | 2000 | 14.1 |
+| `rastrigin10` | `optuna_cmaes` | 12.4370 | 5.9361 | 2000 | 591.8 |
 
 ---
 
@@ -80,22 +80,22 @@ Compares `libga.ConstrainedBayesOpt` and `libga.ConstrainedLShade` against Optun
 
 | Benchmark | Solver | Feasible Seeds | Med Feasible Score | Med Phys / Uniq Evals | Med Wall Time (ms) |
 |---|---|---:|---:|---:|---:|
-| `spring` | `libga_cbo` | 10/10 | 0.0127 | 150 / 150 | 85.5 |
+| `spring` | `libga_cbo` | 10/10 | 0.0127 | 150 / 150 | 85.2 |
 | `spring` | `libga_clshade` | 10/10 | 0.0191 | 150 / 150 | 0.3 |
-| `spring` | `optuna_tpe_cons` | 10/10 | 0.0397 | 150 / 150 | 77.7 |
+| `spring` | `optuna_tpe_cons` | 10/10 | 0.0397 | 150 / 150 | 79.4 |
 | `spring` | `scipy_de_cons` | 10/10 | 0.0216 | 150 / 150 | 2.4 |
-| `vessel` | `libga_cbo` | 10/10 | 6240.4782 | 150 / 150 | 89.3 |
+| `vessel` | `libga_cbo` | 10/10 | 6240.4782 | 150 / 150 | 88.1 |
 | `vessel` | `libga_clshade` | 10/10 | 11796.1518 | 150 / 150 | 0.3 |
-| `vessel` | `optuna_tpe_cons` | 10/10 | 12954.1764 | 150 / 150 | 85.4 |
-| `vessel` | `scipy_de_cons` | 10/10 | 13619.4491 | 150 / 150 | 2.1 |
-| `beam` | `libga_cbo` | 10/10 | 1.8337 | 150 / 150 | 141.0 |
+| `vessel` | `optuna_tpe_cons` | 10/10 | 12954.1764 | 150 / 150 | 87.6 |
+| `vessel` | `scipy_de_cons` | 10/10 | 13619.4491 | 150 / 150 | 2.2 |
+| `beam` | `libga_cbo` | 10/10 | 1.8337 | 150 / 150 | 140.1 |
 | `beam` | `libga_clshade` | 10/10 | 2.9728 | 150 / 150 | 0.4 |
-| `beam` | `optuna_tpe_cons` | 10/10 | 2.3486 | 150 / 150 | 90.3 |
-| `beam` | `scipy_de_cons` | 10/10 | 3.1610 | 150 / 150 | 2.2 |
-| `g08` | `libga_cbo` | 10/10 | -0.0280 | 150 / 150 | 50.5 |
+| `beam` | `optuna_tpe_cons` | 10/10 | 2.3486 | 150 / 150 | 92.1 |
+| `beam` | `scipy_de_cons` | 10/10 | 3.1610 | 150 / 150 | 2.3 |
+| `g08` | `libga_cbo` | 10/10 | -0.0280 | 150 / 150 | 50.0 |
 | `g08` | `libga_clshade` | 10/10 | -0.0907 | 150 / 149 | 0.3 |
-| `g08` | `optuna_tpe_cons` | 10/10 | -0.0875 | 150 / 150 | 64.5 |
-| `g08` | `scipy_de_cons` | 10/10 | -0.0956 | 150 / 150 | 2.4 |
+| `g08` | `optuna_tpe_cons` | 10/10 | -0.0875 | 150 / 150 | 66.2 |
+| `g08` | `scipy_de_cons` | 10/10 | -0.0956 | 150 / 150 | 2.5 |
 
 ---
 
@@ -107,10 +107,10 @@ Compares all-evaluated 2D Hypervolume (`ref = [1.1, 1.1]` for `zdt1_6d`, `[2.5, 
 |---|---|---:|---:|---:|
 | `zdt1_6d` | `libga_sa_moead` | 0.3355 | 25.5 | 6.6 |
 | `zdt1_6d` | `libga_moead` | 0.0894 | 12.0 | 0.3 |
-| `zdt1_6d` | `optuna_nsgaii` | 0.0414 | 6.0 | 14.9 |
-| `dtlz2_6d` | `libga_sa_moead` | 5.4264 | 32.5 | 6.4 |
-| `dtlz2_6d` | `libga_moead` | 5.1708 | 14.0 | 0.3 |
-| `dtlz2_6d` | `optuna_nsgaii` | 5.1613 | 10.0 | 14.9 |
+| `zdt1_6d` | `optuna_nsgaii` | 0.0414 | 6.0 | 15.2 |
+| `dtlz2_6d` | `libga_sa_moead` | 5.4264 | 32.5 | 6.6 |
+| `dtlz2_6d` | `libga_moead` | 5.1708 | 14.0 | 0.4 |
+| `dtlz2_6d` | `optuna_nsgaii` | 5.1613 | 10.0 | 15.3 |
 
 ---
 
@@ -130,8 +130,8 @@ Pure-C++ GIL-released `libga.TspSolver` (5 seeds, 1-island and 3-island reported
 | `pr226` | 0.50 | 80369.00 | 80369.00 | 83101.00 | -3.29% | -3.29% |
 | `a280` | 0.15 | 2579.00 | 2579.00 | 2666.00 | -3.26% | -3.26% |
 | `a280` | 0.50 | 2579.00 | 2579.00 | 2629.00 | -1.90% | -1.90% |
-| `final-uniform-300` | 0.15 | 13110.18 | 13110.18 | 13910.85 | -5.76% | -5.76% |
-| `final-uniform-300` | 0.50 | 13110.18 | 13107.05 | 13779.97 | -4.86% | -4.88% |
+| `final-uniform-300` | 0.15 | 13110.18 | 13107.05 | 13910.85 | -5.76% | -5.78% |
+| `final-uniform-300` | 0.50 | 13107.05 | 13107.05 | 13779.97 | -4.88% | -4.88% |
 
 ### 6b. Solomon VRPTW (Exact Float64 Capacity & Time-Window Validation, 5 Runs Each)
 
@@ -142,17 +142,17 @@ Note: OR-Tools scales distances/times by `10,000` with `ceil` on travel+service 
 | `vrptw-solomon50` | 0.25 | 5/5 | 857.63 (7) | 5/5 | 887.39 (8) | -3.35% |
 | `vrptw-solomon50` | 0.50 | 5/5 | 857.63 (7) | 5/5 | 864.77 (8) | -0.83% |
 | `vrptw-solomon100` | 0.25 | 5/5 | 1522.61 (12) | 5/5 | 1568.44 (12) | -2.92% |
-| `vrptw-solomon100` | 0.50 | 5/5 | 1520.58 (12) | 5/5 | 1568.44 (12) | -3.05% |
+| `vrptw-solomon100` | 0.50 | 5/5 | 1518.92 (12) | 5/5 | 1568.44 (12) | -3.16% |
 
 ### 6c. Cooperative Time-Budget Reactivity (`max(0, solve_ms - budget_ms)` Overshoot)
 
 | Suite | Solver | Runs | Median Overshoot (ms) | Max Overshoot (ms) |
 |---|---|---:|---:|---:|
-| `TSP` | `libga_tsp` | 50 | 0.004 | 0.017 |
-| `TSP` | `libga_tsp_3isl` | 50 | 0.004 | 0.015 |
-| `TSP` | `ortools_gls` | 50 | 0.373 | 0.612 |
-| `VRPTW` | `libga_vrptw` | 20 | 0.012 | 0.028 |
-| `VRPTW` | `ortools_vrptw` | 20 | 9.060 | 38.234 |
+| `TSP` | `libga_tsp` | 50 | 0.006 | 0.016 |
+| `TSP` | `libga_tsp_3isl` | 50 | 0.005 | 0.014 |
+| `TSP` | `ortools_gls` | 50 | 0.407 | 0.990 |
+| `VRPTW` | `libga_vrptw` | 20 | 0.014 | 0.026 |
+| `VRPTW` | `ortools_vrptw` | 20 | 2.295 | 40.103 |
 
 ---
 
@@ -162,16 +162,16 @@ Note: OR-Tools scales distances/times by `10,000` with `ceil` on travel+service 
 
 Every evaluated point `x^{(k)}` and objective value `f(x^{(k)})` (`k = 0..N-1`) is recorded in an untimed pass and compared step-by-step between C++ and Python (`matched_trajectory_steps`, `max_coord_abs_diff`, `max_eval_score_abs_diff`, and full-sequence SHA-256). Timing medians and IQRs are measured separately in an uninstrumented pass with warm-up in both C++ and Python.
 
-| Workload | Matched Steps | Max `|dx|` | Max `|dy|` | C++ Score | Python Score | C++ Med (IQR) ms | Py Med (IQR) ms | Delta (µs/eval) |
+| Workload | Matched Steps | Max abs(dx) | Max abs(dy) | C++ Score | Python Score | C++ Med (IQR) ms | Py Med (IQR) ms | Delta (µs/eval) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `LShade` (`ackley10`, s8601) | 2000/2000 | 0.00e+00 | 0.00e+00 | 0.042998440668 | 0.042998440668 | 0.34 (0.01) | 1.92 (0.03) | +0.79 |
-| `BayesOpt` (`hartmann6`, s8601) | 100/100 | 0.00e+00 | 0.00e+00 | -3.311718669436 | -3.311718669436 | 7.12 (0.14) | 7.34 (0.20) | +2.18 |
+| `LShade` (`ackley10`, s8601) | 2000/2000 | 0.00e+00 | 0.00e+00 | 0.042998440668 | 0.042998440668 | 0.27 (0.01) | 1.91 (0.02) | +0.82 |
+| `BayesOpt` (`hartmann6`, s8601) | 100/100 | 0.00e+00 | 0.00e+00 | -3.311718669436 | -3.311718669436 | 7.14 (0.31) | 7.29 (0.09) | +1.58 |
 
 ### 7b. Witness-Verified Equal-Work GIL Release Scaling (4 × `TspSolver(a280, Budget(10,000,000))`)
 
 - **Hardware Concurrency Context**: `4` Python solver threads on `15` logical CPUs (hardware ceiling `4x`)
-- **4 Sequential Fixed-Work Solvers**: `321.6 ms` (independently verified `a280` `EUC_2D` tour scores `[2579.0, 2579.0, 2579.0, 2579.0]`, `Budget.work` `[10000000, 10000000, 10000000, 10000000]`, children `[1078, 1283, 1172, 1112]`)
-- **4 Parallel Python Threads (GIL released, bit-identical `Budget.work`, `Stats`, 280-city tours & trajectory SHA-256 across all 4 pairs)**: `88.8 ms` -> **`3.62x` equal-work speedup** (`90.6%` of `4`-CPU ceiling)
+- **4 Sequential Fixed-Work Solvers**: `327.0 ms` (independently verified `a280` `EUC_2D` tour scores `[2579.0, 2579.0, 2579.0, 2579.0]`, `Budget.work` `[10000000, 10000000, 10000000, 10000000]`, children `[1078, 1283, 1172, 1112]`)
+- **4 Parallel Python Threads (GIL released, bit-identical `Budget.work`, `Stats`, 280-city tours & final-state SHA-256 across all 4 pairs)**: `88.9 ms` -> **`3.68x` equal-work speedup** (`92.0%` of `4`-CPU ceiling)
 
 ### 7c. Sweep-Line Verified Python `ThreadPoolExecutor` Sync vs Async Token `BatchBayesOpt` (PRNG 25% Slow 1 ms / 20 ms, `q=4`, 120 ms, 5 Seeds)
 
@@ -179,8 +179,8 @@ Verified via pure-Python temporal sweep-line (`max_active_workers <= 4`, `max_in
 
 | Mode | Med Completed <= T | Med Integrated in GP | Peak Workers | Med Admissible Score | Med [0,T] Util | Throughput vs Sync |
 |---|---:|---:|---:|---:|---:|---:|
-| `sync_pool` (`ask` + `tell_batch`) | 29.0 | 28.0 | 4/4 | -2.8185 | 41.5% | - |
-| `async_tokens` (`ask_async` + `try_tell`) | 65.0 | 65.0 | 4/4 | -3.1812 | 93.6% | **2.24x** |
+| `sync_pool` (`ask` + `tell_batch`) | 29.0 | 28.0 | 4/4 | -2.8185 | 43.2% | - |
+| `async_tokens` (`ask_async` + `try_tell`) | 66.0 | 66.0 | 4/4 | -3.1720 | 94.7% | **2.28x** |
 
 ---
 

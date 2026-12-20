@@ -320,22 +320,12 @@ struct PyGcpSolver : CombEngineHolder<problems::Gcp> {
             const bool is_empty_seq = (PyList_Check(edges_obj.ptr()) || PyTuple_Check(edges_obj.ptr())) &&
                                       PySequence_Fast_GET_SIZE(edges_obj.ptr()) == 0;
             if (!is_empty_seq) {
-                nb::module_ np = nb::module_::import_("numpy");
-                nb::object raw = np.attr("asarray")(edges_obj);
-                const std::size_t total_sz = nb::cast<std::size_t>(raw.attr("size"));
-                if (total_sz == 0) {
-                    const std::string kind = nb::cast<std::string>(raw.attr("dtype").attr("kind"));
-                    if (kind != "i" && kind != "u" && kind != "f") {
-                        throw std::invalid_argument("GCP edges must contain integer values");
-                    }
-                } else {
-                    std::size_t rows = 0, cols = 0;
-                    std::vector<int> flat = read_2d_i32(edges_obj, "edges", rows, cols);
-                    if (cols != 2) throw std::invalid_argument("GCP edges must have shape (m, 2)");
-                    edges.reserve(rows);
-                    for (std::size_t i = 0; i < rows; ++i) {
-                        edges.emplace_back(flat[2 * i], flat[2 * i + 1]);
-                    }
+                std::size_t rows = 0, cols = 0;
+                std::vector<int> flat = read_2d_i32(edges_obj, "edges", rows, cols);
+                if (cols != 2) throw std::invalid_argument("GCP edges must have shape (m, 2)");
+                edges.reserve(rows);
+                for (std::size_t i = 0; i < rows; ++i) {
+                    edges.emplace_back(flat[2 * i], flat[2 * i + 1]);
                 }
             }
         }
@@ -425,7 +415,26 @@ struct PyMaxSatSolver : CombEngineHolder<problems::MaxSat> {
             }
             const int u = read_exact_int32(seq[0], "MaxCut vertex u");
             const int v = read_exact_int32(seq[1], "MaxCut vertex v");
-            const double w = (nb::len(seq) == 3) ? read_scalar_f64(seq[2], "edge weight") : 1.0;
+            if (u < 0 || u >= num_vertices || v < 0 || v >= num_vertices || u == v) {
+                throw std::invalid_argument("MaxCut requires distinct vertices in [0, num_vertices)");
+            }
+            double w = 1.0;
+            if (nb::len(seq) == 3) {
+                nb::object weight = seq[2];
+                std::int64_t iw = 0;
+                if (try_read_exact_int64(weight, iw, "edge weight")) {
+                    w = static_cast<double>(iw);
+                    // INT64_MAX rounds to 2^63. Compare in uint64_t to avoid signed overflow.
+                    if (iw > 0 && static_cast<std::uint64_t>(w) != static_cast<std::uint64_t>(iw)) {
+                        throw std::invalid_argument("MaxCut integer weight cannot be represented exactly as float64");
+                    }
+                } else {
+                    w = read_scalar_f64(weight, "edge weight");
+                }
+                if (!std::isfinite(w) || w <= 0.0 || (w * 0.5) * 2.0 != w) {
+                    throw std::invalid_argument("MaxCut weight must be finite, positive and exactly divisible by two in float64");
+                }
+            }
             edges.push_back(problems::MaxCutEdge{u, v, w});
         }
         std::unique_ptr<problems::MaxSat> prob;

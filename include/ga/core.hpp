@@ -1063,13 +1063,41 @@ struct IslandConfig {
     bool heterogeneous = true; // Alternate crowding-exploitation and diversity-exploration islands
 };
 
+namespace detail {
+template<class Engines, class Problem, class Settings>
+void build_islands(Engines& islands, Problem& problem, std::uint64_t seed, const Settings& cfg) {
+    islands.reserve(cfg.islands);
+    for (std::size_t m = 0; m < cfg.islands; ++m) {
+        Config ic = cfg.base;
+        if (cfg.heterogeneous && cfg.islands > 1) {
+            if (m % 2 == 0) { ic.crowding = true; ic.diversity = false; }
+            else { ic.crowding = false; ic.diversity = true; ic.tournament = std::max<std::size_t>(2, ic.tournament); }
+        }
+        islands.emplace_back(problem, mix64(seed ^ (UINT64_C(0x9e3779b97f4a7c15) * (m + 1))), ic);
+    }
+}
+
+template<class Engines>
+Stats island_stats(const Engines& islands) noexcept {
+    Stats total{};
+    for (const auto& island : islands) {
+        total.children += island.stats.children;
+        total.accepted += island.stats.accepted;
+        total.duplicates += island.stats.duplicates;
+        total.renewals += island.stats.renewals;
+        total.improvements += island.stats.improvements;
+        total.migrations += island.stats.migrations;
+    }
+    return total;
+}
+} // namespace detail
+
 // Deterministic sequential ring-topology multi-island evolutionary orchestrator.
 // Zero allocations inside run(); fixed-work runs remain bit-for-bit reproducible.
 template<class Problem, Objective Direction = Objective::minimize> class IslandEngine {
     using Gene = typename GeneOf<Problem>::type;
     using Score = ScoreOf<Problem>;
     using ConstGenes = View<const Gene>;
-    Problem& problem_;
     IslandConfig cfg_;
     std::size_t n_;
     std::vector<Engine<Problem, Direction>> islands_;
@@ -1092,33 +1120,15 @@ template<class Problem, Objective Direction = Objective::minimize> class IslandE
             }
         }
     }
-    void sync_stats() noexcept {
-        stats = {};
-        for (auto const& isl : islands_) {
-            stats.children += isl.stats.children;
-            stats.accepted += isl.stats.accepted;
-            stats.duplicates += isl.stats.duplicates;
-            stats.renewals += isl.stats.renewals;
-            stats.improvements += isl.stats.improvements;
-            stats.migrations += isl.stats.migrations;
-        }
-    }
+    void sync_stats() noexcept { stats = detail::island_stats(islands_); }
 public:
     Stats stats;
     IslandEngine(Problem& problem, std::uint64_t seed, IslandConfig cfg = {}) :
-        problem_(problem), cfg_(cfg), n_(problem.size()), best_(n_), migrant_buf_(n_),
+        cfg_(cfg), n_(problem.size()), best_(n_), migrant_buf_(n_),
         best_score_(detail::ScoreTraits<Score>::template worst<Direction>()) {
         if (cfg.islands < 1 || cfg.migration_work < 1)
             throw std::invalid_argument("islands >= 1 and migration_work >= 1 required");
-        islands_.reserve(cfg.islands);
-        for (std::size_t m = 0; m < cfg.islands; ++m) {
-            Config ic = cfg.base;
-            if (cfg.heterogeneous && cfg.islands > 1) {
-                if (m % 2 == 0) { ic.crowding = true; ic.diversity = false; }
-                else { ic.crowding = false; ic.diversity = true; ic.tournament = std::max<std::size_t>(2, ic.tournament); }
-            }
-            islands_.emplace_back(problem_, mix64(seed ^ (UINT64_C(0x9e3779b97f4a7c15) * (m + 1))), ic);
-        }
+        detail::build_islands(islands_, problem, seed, cfg_);
     }
 
     void run(Budget& budget) {
@@ -1232,15 +1242,12 @@ private:
         return cfg;
     }
 
-    ConstProblem& problem_;
     ParallelIslandConfig cfg_;
     std::size_t n_;
     std::vector<Engine<ConstProblem, Direction>> islands_;
     std::unique_ptr<Mailbox[]> mailboxes_;
     std::vector<Gene> best_, incoming_buf_;
     std::vector<std::uint64_t> seen_ver_, work_used_;
-    std::vector<Score> published_score_;
-    std::vector<unsigned char> has_published_;
     Score best_score_;
     bool has_best_ = false;
 
@@ -1259,41 +1266,21 @@ private:
             }
         }
     }
-    void sync_stats() noexcept {
-        stats = {};
-        for (auto const& isl : islands_) {
-            stats.children += isl.stats.children;
-            stats.accepted += isl.stats.accepted;
-            stats.duplicates += isl.stats.duplicates;
-            stats.renewals += isl.stats.renewals;
-            stats.improvements += isl.stats.improvements;
-            stats.migrations += isl.stats.migrations;
-        }
-    }
+    void sync_stats() noexcept { stats = detail::island_stats(islands_); }
 
 public:
     Stats stats;
 
     ParallelIslandEngine(ConstProblem& problem, std::uint64_t seed, ParallelIslandConfig cfg = {}) :
-        problem_(problem), cfg_(validated(cfg)), n_(problem.size()),
+        cfg_(validated(cfg)), n_(problem.size()),
         mailboxes_(std::make_unique<Mailbox[]>(std::min(cfg_.islands, max_islands))),
         best_(n_),
-        incoming_buf_(Engine<ConstProblem, Direction>::checked_mul(std::max<std::size_t>(1, cfg.islands), n_)),
+        incoming_buf_(Engine<ConstProblem, Direction>::checked_mul(cfg_.islands, n_)),
         seen_ver_(cfg.islands, 0),
         work_used_(cfg.islands, 0),
-        published_score_(cfg.islands, detail::ScoreTraits<Score>::template worst<Direction>()),
-        has_published_(cfg.islands, 0),
         best_score_(detail::ScoreTraits<Score>::template worst<Direction>()) {
-        islands_.reserve(cfg.islands);
-        for (std::size_t m = 0; m < cfg.islands; ++m) {
-            mailboxes_[m].genes.resize(n_);
-            Config ic = cfg.base;
-            if (cfg.heterogeneous && cfg.islands > 1) {
-                if (m % 2 == 0) { ic.crowding = true; ic.diversity = false; }
-                else { ic.crowding = false; ic.diversity = true; ic.tournament = std::max<std::size_t>(2, ic.tournament); }
-            }
-            islands_.emplace_back(problem_, mix64(seed ^ (UINT64_C(0x9e3779b97f4a7c15) * (m + 1))), ic);
-        }
+        for (std::size_t m = 0; m < cfg_.islands; ++m) mailboxes_[m].genes.resize(n_);
+        detail::build_islands(islands_, problem, seed, cfg_);
     }
 
     bool inject(ConstGenes migrant) {
@@ -1321,11 +1308,9 @@ public:
         }
         if (M == 1) {
             islands_[0].run(budget);
-            if (!islands_[0].has_best()) islands_[0].initialize(budget);
             return;
         }
 
-        const bool timed = budget.is_timed();
         const std::uint64_t total_rem = budget.remaining();
         const Budget time_snap = budget.slice(total_rem);
         std::uint64_t base_slice = cfg_.migration_work;
@@ -1334,7 +1319,10 @@ public:
         }
 
         std::fill(work_used_.begin(), work_used_.end(), 0);
-        std::atomic<std::uint64_t> claimed_work{0};
+        // Reserve the first slice before starting any threads. Scheduling cannot let a
+        // single fast worker consume another island's share of a small fixed budget.
+        const std::size_t starters = total_rem < M ? static_cast<std::size_t>(total_rem) : M;
+        std::atomic<std::uint64_t> claimed_work{starters * base_slice};
         std::atomic<bool> stop_flag{false};
         std::mutex err_mtx;
         std::exception_ptr first_err = nullptr;
@@ -1346,39 +1334,43 @@ public:
                 Gene* my_in = incoming_buf_.data() + m * n_;
                 Score in_score = detail::ScoreTraits<Score>::template worst<Direction>();
 
-                while (!stop_flag.load(std::memory_order_relaxed)) {
-                    double rem_sec = std::numeric_limits<double>::infinity();
-                    if (timed) {
-                        rem_sec = time_snap.seconds_left();
-                        if (rem_sec <= 0.0) break;
-                    }
-                    std::uint64_t claim = 0;
-                    std::uint64_t cur = claimed_work.load(std::memory_order_relaxed);
-                    while (cur < total_rem) {
-                        const std::uint64_t take = std::min(base_slice, total_rem - cur);
-                        if (claimed_work.compare_exchange_weak(cur, cur + take, std::memory_order_relaxed)) {
-                            claim = take;
-                            break;
+                Budget clock = time_snap;
+                bool first = true;
+                while (!stop_flag.load(std::memory_order_relaxed) && !clock.stopped()) {
+                    std::uint64_t claim = first ? base_slice : 0;
+                    first = false;
+                    if (!claim) {
+                        auto cur = claimed_work.load(std::memory_order_relaxed);
+                        while (cur < total_rem) {
+                            const auto take = std::min(base_slice, total_rem - cur);
+                            if (claimed_work.compare_exchange_weak(cur, cur + take, std::memory_order_relaxed)) {
+                                claim = take;
+                                break;
+                            }
                         }
+                        if (!claim) break;
                     }
-                    if (claim == 0) break;
-
-                    Budget sub = timed
-                        ? Budget(Budget::Clock::now(), std::min(rem_sec, cfg_.migration_seconds)).slice(claim)
-                        : Budget(claim);
-                    eng.run(sub);
+                    // slice() preserves the absolute parent deadline even after a scheduling delay.
+                    Budget sub = clock.slice(claim, cfg_.migration_seconds);
+                    if (sub.stopped()) break;
+                    try {
+                        eng.run(sub);
+                    } catch (...) {
+                        work_used_[m] += sub.work;
+                        throw;
+                    }
                     work_used_[m] += sub.work;
                     if (sub.work < claim) {
                         claimed_work.fetch_sub(claim - sub.work, std::memory_order_relaxed);
                     }
 
-                    if (eng.has_best() && (!has_published_[m] || better(eng.best_score(), published_score_[m]))) {
-                        published_score_[m] = eng.best_score();
-                        has_published_[m] = 1;
-                        std::lock_guard<std::mutex> lk(mailboxes_[m].mtx);
-                        copy(eng.best(), {mailboxes_[m].genes.data(), n_});
-                        mailboxes_[m].score = published_score_[m];
-                        ++mailboxes_[m].version;
+                    // Only island m writes this mailbox. Its neighbour reads under the lock.
+                    auto& box = mailboxes_[m];
+                    if (eng.has_best() && (!box.version || better(eng.best_score(), box.score))) {
+                        std::lock_guard<std::mutex> lk(box.mtx);
+                        copy(eng.best(), {box.genes.data(), n_});
+                        box.score = eng.best_score();
+                        ++box.version;
                     }
 
                     bool got_migrant = false;
@@ -1403,31 +1395,22 @@ public:
         };
 
         std::vector<std::thread> workers;
-        workers.reserve(M - 1);
-        struct JoinGuard {
-            std::vector<std::thread>& ths;
-            std::atomic<bool>& stop;
-            ~JoinGuard() {
-                // On an exceptional exit (e.g. std::thread creation failure) ask running islands to stop at their
-                // next slice boundary instead of letting them consume the whole remaining budget.
-                stop.store(true, std::memory_order_relaxed);
-                for (auto& t : ths) if (t.joinable()) t.join();
-            }
-        } jg{workers, stop_flag};
-
-        for (std::size_t m = 1; m < M; ++m) workers.emplace_back(worker_fn, m);
-        worker_fn(0);
-        for (auto& t : workers) if (t.joinable()) t.join();
-
-        std::uint64_t tot_work = 0;
-        for (std::uint64_t w : work_used_) {
-            tot_work = (w > std::numeric_limits<std::uint64_t>::max() - tot_work)
-                ? std::numeric_limits<std::uint64_t>::max()
-                : (tot_work + w);
+        workers.reserve(starters - 1);
+        try {
+            for (std::size_t m = 1; m < starters; ++m) workers.emplace_back(worker_fn, m);
+            worker_fn(0);
+        } catch (...) {
+            // Thread creation failed. Still join and account for workers already running.
+            stop_flag.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(err_mtx);
+            if (!first_err) first_err = std::current_exception();
         }
-        Budget absorbed(tot_work);
-        absorbed.work = tot_work;
-        budget.absorb(absorbed);
+        for (auto& t : workers) t.join();
+        for (auto work : work_used_) {
+            Budget used(work);
+            used.work = work;
+            budget.absorb(used);
+        }
 
         if (first_err) std::rethrow_exception(first_err);
         sync_best();

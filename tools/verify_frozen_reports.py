@@ -2,7 +2,7 @@
 """Cryptographically authenticates frozen historical qualification reports without modifying any
 historical verifier, JSON artifact, or Markdown report:
 - V5/V6, V6.1, V6.2, V7, V8.0a against their exact merged Git commit `4c87f960ab144474514b8cbcf6631ab2d254bc85`;
-- V8.0b, V8.1 against the final V8.1 commit `7a5e7dd1c37f56b2225042b95c0bf8509267ffaf` (frozen when V8.2
+- V8.0b, V8.1 against the final V8.1 commit `71f11d565656c2409475a9785ea405f042629c3f` (frozen when V8.2
   advanced `include/`).
 
 All checks raise ValueError explicitly (safe under `python3 -O`).
@@ -19,7 +19,7 @@ from typing import List
 
 REPO = Path(__file__).resolve().parents[1]
 FROZEN_V8_0A_COMMIT = '4c87f960ab144474514b8cbcf6631ab2d254bc85'
-FROZEN_V8_1_COMMIT = '7a5e7dd1c37f56b2225042b95c0bf8509267ffaf'
+FROZEN_V8_1_COMMIT = '71f11d565656c2409475a9785ea405f042629c3f'
 
 FROZEN_DIRS = (
     'benchmarks/v6',
@@ -187,7 +187,7 @@ def verify_v8_1_era_frozen(repo: Path, sha: str = FROZEN_V8_1_COMMIT) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description='Authenticate frozen V5/V6..V8.0a (4c87f96) and V8.0b/V8.1 (7a5e7dd) reports')
+    ap = argparse.ArgumentParser(description='Authenticate frozen V5/V6..V8.0a (4c87f96) and V8.0b/V8.1 (71f11d5) reports')
     ap.add_argument('--repo', type=Path, default=REPO)
     ap.add_argument('--commit', default=FROZEN_V8_0A_COMMIT)
     ap.add_argument('--v8-1-commit', default=FROZEN_V8_1_COMMIT)

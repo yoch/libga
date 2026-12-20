@@ -1163,7 +1163,7 @@ private:
         push_edge(0, ord_x[static_cast<std::size_t>(n_ / 2)], edge_dist(0, ord_x[static_cast<std::size_t>(n_ / 2)]));
 
         // 2b. Inter-cluster portal bridging (k-NN connected components + coarse spatial grid cells)
-        // Discovers exact shortest inter-cluster bridges in O(N) even when clusters exceed the local k-NN/sweep window.
+        // Search small group pairs exhaustively and sample portals for larger pairs.
         {
             std::vector<int> cp(static_cast<std::size_t>(n_));
             std::iota(cp.begin(), cp.end(), 0);

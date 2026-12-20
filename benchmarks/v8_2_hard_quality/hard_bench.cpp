@@ -211,7 +211,6 @@ struct RotEllipsoid {
 
 // 5. Noisy Hartmann-6 (sigma = 0.05; true minimum = -3.32236801141551)
 struct NoisyHartmann6 {
-    static constexpr double OPT = -3.32236801141551;
     double noise_std;
     mutable ga::Random noise_rng;
     explicit NoisyHartmann6(std::uint64_t seed, double sigma = 0.05) : noise_std(sigma), noise_rng(seed) {}
@@ -514,7 +513,7 @@ void run_continuous_record(std::ostream& out, const std::string& track, const st
     };
     double ck_scores[4] = {0, 0, 0, 0};
     auto t0 = Clock::now();
-    auto solver = factory(seed);
+    auto solver = factory();
     std::size_t done = 0;
     for (int k = 0; k < 4; ++k) {
         std::size_t step = cks[k] - done;
@@ -537,24 +536,21 @@ void run_continuous_record(std::ostream& out, const std::string& track, const st
 
 template<class Prob, class TrueEvalFn>
 void run_track1a_problem(std::ostream& out, const std::string& name, Prob& prob_template,
-                         std::size_t budget_evals, int n_seeds, TrueEvalFn&& true_eval, bool reseed_prob = false) {
+                         std::size_t budget_evals, int n_seeds, TrueEvalFn&& true_eval) {
     for (int s = 0; s < n_seeds; ++s) {
         const std::uint64_t seed = 1001ULL + std::uint64_t(s) * 97ULL;
-        auto make_prob = [&](std::uint64_t sd) -> Prob {
-            if constexpr (std::is_same_v<Prob, NoisyHartmann6>) {
-                (void)reseed_prob;
-                return NoisyHartmann6(sd ^ 0x999ULL, prob_template.noise_std);
-            } else {
-                (void)sd; (void)reseed_prob;
+        auto make_prob = [&]() -> Prob {
+            if constexpr (std::is_same_v<Prob, NoisyHartmann6>)
+                return NoisyHartmann6(seed ^ 0x999ULL, prob_template.noise_std);
+            else
                 return prob_template;
-            }
         };
 
         // 1. LShade
         {
-            Prob p = make_prob(seed);
+            Prob p = make_prob();
             run_continuous_record(out, "track1a_expensive", name, "LShade", s, budget_evals,
-                [&](int) {
+                [&]() {
                     ga::real::LShadeConfig cfg;
                     cfg.lpsr_evaluations = budget_evals;
                     return ga::real::LShade<Prob>(p, seed, cfg);
@@ -562,27 +558,27 @@ void run_track1a_problem(std::ostream& out, const std::string& name, Prob& prob_
         }
         // 2. SepCmaEs
         {
-            Prob p = make_prob(seed);
+            Prob p = make_prob();
             run_continuous_record(out, "track1a_expensive", name, "SepCmaEs", s, budget_evals,
-                [&](int) { return ga::real::SepCmaEs<Prob>(p, seed); }, true_eval);
+                [&]() { return ga::real::SepCmaEs<Prob>(p, seed); }, true_eval);
         }
         // 3. CovCmaEs (V8.2)
         {
-            Prob p = make_prob(seed);
+            Prob p = make_prob();
             run_continuous_record(out, "track1a_expensive", name, "CovCmaEs", s, budget_evals,
-                [&](int) { return ga::real::CovCmaEs<Prob>(p, seed); }, true_eval);
+                [&]() { return ga::real::CovCmaEs<Prob>(p, seed); }, true_eval);
         }
         // 4. BayesOpt (TuRBO + Rank-GP)
         {
-            Prob p = make_prob(seed);
+            Prob p = make_prob();
             run_continuous_record(out, "track1a_expensive", name, "BayesOpt", s, budget_evals,
-                [&](int) { return ga::surrogate::BayesOpt<Prob>(p, seed); }, true_eval);
+                [&]() { return ga::surrogate::BayesOpt<Prob>(p, seed); }, true_eval);
         }
         // 4b. BayesOpt(noisy) (V8.3 GP-denoised incumbent + plug-in noisy EI)
         if constexpr (std::is_same_v<Prob, NoisyHartmann6>) {
-            Prob p = make_prob(seed);
+            Prob p = make_prob();
             run_continuous_record(out, "track1a_expensive", name, "BayesOpt(noisy)", s, budget_evals,
-                [&](int) {
+                [&]() {
                     ga::surrogate::BayesOptConfig bcfg;
                     bcfg.noisy_observations = true;
                     return ga::surrogate::BayesOpt<Prob>(p, seed, bcfg);
@@ -590,9 +586,9 @@ void run_track1a_problem(std::ostream& out, const std::string& name, Prob& prob_
         }
         // 5. SurrogateLShade
         {
-            Prob p = make_prob(seed);
+            Prob p = make_prob();
             run_continuous_record(out, "track1a_expensive", name, "SurrogateLShade", s, budget_evals,
-                [&](int) {
+                [&]() {
                     ga::surrogate::SurrogateLShadeConfig cfg;
                     cfg.base.lpsr_evaluations = budget_evals;
                     return ga::surrogate::SurrogateLShade<Prob>(p, seed, cfg);
@@ -600,13 +596,13 @@ void run_track1a_problem(std::ostream& out, const std::string& name, Prob& prob_
         }
         // 6. SurrogateSepCmaEs
         {
-            Prob p = make_prob(seed);
+            Prob p = make_prob();
             run_continuous_record(out, "track1a_expensive", name, "SurrogateSepCmaEs", s, budget_evals,
-                [&](int) { return ga::surrogate::SurrogateSepCmaEs<Prob>(p, seed); }, true_eval);
+                [&]() { return ga::surrogate::SurrogateSepCmaEs<Prob>(p, seed); }, true_eval);
         }
         // 7. Hybrid BayesOpt (80%) + PowellPolisher (20%)
         {
-            Prob p = make_prob(seed);
+            Prob p = make_prob();
             const std::size_t bo_evals = (budget_evals * 4) / 5;
             const std::size_t pw_evals = budget_evals - bo_evals;
             const std::size_t cks[4] = {
@@ -628,10 +624,8 @@ void run_track1a_problem(std::ostream& out, const std::string& name, Prob& prob_
             ga::real::PowellPolisher<Prob> pw(p);
             pw.seed_from(bo.best(), bo.best_score());
             if (pw_evals > 0) { ga::Budget bp(pw_evals); pw.run(bp); }
-            // Keep overall best between BO and Powell (especially important on noisy problems)
-            const double s_bo = true_eval(bo.best());
-            const double s_pw = pw.has_best() ? true_eval(pw.best()) : s_bo;
-            ck_scores[3] = (pw.has_best() && pw.best_score() < bo.best_score()) ? s_pw : s_bo;
+            // seed_from retains the BO incumbent until Powell improves it.
+            ck_scores[3] = true_eval(pw.best());
             const double elapsed_ms = ms_since(t0);
             out << "{\"track\":\"track1a_expensive\",\"problem\":\"" << name
                 << "\",\"solver\":\"BayesOpt+Powell\",\"seed\":" << s
@@ -669,12 +663,12 @@ int main(int argc, char** argv) {
     {
         NoisyHartmann6 nh(1, 0.05);
         run_track1a_problem(out, "NoisyHartmann6", nh, 100, 9,
-            [&](ga::View<const double> x) { return NoisyHartmann6::evaluate_true(x); }, true);
+            [&](ga::View<const double> x) { return NoisyHartmann6::evaluate_true(x); });
     }
     {
         NoisyHartmann6 nh_hi(1, 0.10);
         run_track1a_problem(out, "NoisyHartmann6-HighNoise", nh_hi, 100, 9,
-            [&](ga::View<const double> x) { return NoisyHartmann6::evaluate_true(x); }, true);
+            [&](ga::View<const double> x) { return NoisyHartmann6::evaluate_true(x); });
     }
 
     // ------------------------------------------------------------------------
@@ -690,13 +684,13 @@ int main(int argc, char** argv) {
             for (int s = 0; s < 7; ++s) {
                 const std::uint64_t seed = 2001ULL + std::uint64_t(s) * 131ULL;
                 run_continuous_record(out, "track1b_nonsep30d", name, "LShade", s, B,
-                    [&](int) { ga::real::LShadeConfig c; c.lpsr_evaluations = B; return ga::real::LShade<P>(prob, seed, c); },
+                    [&]() { ga::real::LShadeConfig c; c.lpsr_evaluations = B; return ga::real::LShade<P>(prob, seed, c); },
                     [&](ga::View<const double> x) { return prob.evaluate(x); });
                 run_continuous_record(out, "track1b_nonsep30d", name, "SepCmaEs", s, B,
-                    [&](int) { return ga::real::SepCmaEs<P>(prob, seed); },
+                    [&]() { return ga::real::SepCmaEs<P>(prob, seed); },
                     [&](ga::View<const double> x) { return prob.evaluate(x); });
                 run_continuous_record(out, "track1b_nonsep30d", name, "CovCmaEs", s, B,
-                    [&](int) { return ga::real::CovCmaEs<P>(prob, seed); },
+                    [&]() { return ga::real::CovCmaEs<P>(prob, seed); },
                     [&](ga::View<const double> x) { return prob.evaluate(x); });
                 // CovCmaEs (4000) + PowellPolisher (1000)
                 auto t0 = Clock::now();

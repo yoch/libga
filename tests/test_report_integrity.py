@@ -1,57 +1,31 @@
 #!/usr/bin/env python3
 """Unified mutation test suite verifying frozen historical reports (V4, V5/V6, V6.1, V6.2, V7, V8.0a against
-4c87f960ab14; V8.0b + V8.1 against 7a5e7dd1c37f) catch tampering/staleness even under `python3 -O`."""
+4c87f960ab14; V8.0b + V8.1 against 71f11d565656) catch tampering/staleness even under `python3 -O`."""
+from functools import lru_cache
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 FROZEN_V8_0A_COMMIT = '4c87f960ab144474514b8cbcf6631ab2d254bc85'
-FROZEN_V8_1_COMMIT = '7a5e7dd1c37f56b2225042b95c0bf8509267ffaf'
+FROZEN_V8_1_COMMIT = '71f11d565656c2409475a9785ea405f042629c3f'
 
-_FROZEN_SRC_CACHE = None
-_FROZEN_V8_1_SRC_CACHE = None
-
-
-def _git_tree_bytes(sha: str, paths: list) -> dict:
+@lru_cache(maxsize=2)
+def _git_tree_bytes(sha: str, paths: tuple) -> dict:
     out = subprocess.check_output(
-        ['git', '-C', str(REPO), 'ls-tree', '-r', '--name-only', sha, '--'] + paths,
+        ['git', '-C', str(REPO), 'ls-tree', '-r', '--name-only', sha, '--', *paths],
         text=True,
     )
     return {rel: subprocess.check_output(['git', '-C', str(REPO), 'show', f'{sha}:{rel}'])
             for rel in sorted(line for line in out.splitlines() if line)}
 
 
-def _load_frozen_v8_1_sources() -> dict:
-    """`include/`, `python/` and `pyproject.toml` exactly as frozen with the V8.0b/V8.1 reports (7a5e7dd)."""
-    global _FROZEN_V8_1_SRC_CACHE
-    if _FROZEN_V8_1_SRC_CACHE is None:
-        _FROZEN_V8_1_SRC_CACHE = _git_tree_bytes(FROZEN_V8_1_COMMIT, ['include', 'python', 'pyproject.toml'])
-    return _FROZEN_V8_1_SRC_CACHE
-
-
 def _write_frozen_v8_1_sources(sb: Path, prefixes: tuple) -> None:
-    for rel, raw in _load_frozen_v8_1_sources().items():
+    sources = _git_tree_bytes(FROZEN_V8_1_COMMIT, ('include', 'python', 'pyproject.toml'))
+    for rel, raw in sources.items():
         if rel.startswith(prefixes):
             dst = sb / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(raw)
-
-
-def _load_frozen_sources() -> dict:
-    global _FROZEN_SRC_CACHE
-    if _FROZEN_SRC_CACHE is None:
-        out = subprocess.check_output(
-            ['git', '-C', str(REPO), 'ls-tree', '-r', '--name-only', FROZEN_V8_0A_COMMIT,
-             '--', 'include', 'apps', 'tests', 'CMakeLists.txt'],
-            text=True,
-        )
-        cache = {}
-        for rel in sorted(line for line in out.splitlines() if line):
-            cache[rel] = subprocess.check_output(
-                ['git', '-C', str(REPO), 'show', f'{FROZEN_V8_0A_COMMIT}:{rel}']
-            )
-        _FROZEN_SRC_CACHE = cache
-    return _FROZEN_SRC_CACHE
 
 
 def make_sandbox(td: Path) -> Path:
@@ -59,7 +33,8 @@ def make_sandbox(td: Path) -> Path:
     sb = td / 'repo'
     for rel in ('tools', 'codingame', 'benchmarks/data', 'benchmarks/v8_0a', 'benchmarks/v7', 'benchmarks/v6', 'benchmarks/v6_1', 'benchmarks/v6_2', 'benchmarks/v4', 'benchmarks/v3', 'benchmarks/v2', 'docs'):
         shutil.copytree(REPO / rel, sb / rel)
-    for rel, raw in _load_frozen_sources().items():
+    sources = _git_tree_bytes(FROZEN_V8_0A_COMMIT, ('include', 'apps', 'tests', 'CMakeLists.txt'))
+    for rel, raw in sources.items():
         dst = sb / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(raw)
@@ -2336,7 +2311,7 @@ def main() -> None:
             raise SystemExit(f'MUTATION SURVIVED (frozen_extra_file_in_dir):\n{r.stderr}')
         print(f'[KILLED] frozen_extra_file_in_dir: {r.stderr.strip().splitlines()[-1]}')
 
-    # 42-43. Frozen-tree guards for the V8.0b/V8.1 era (frozen against 7a5e7dd when V8.2 advanced include/)
+    # 42-43. Frozen-tree guards for the V8.0b/V8.1 era (frozen against 71f11d5 when V8.2 advanced include/)
     def _frozen_guard(name: str, mutate) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
             sb = Path(td_raw) / 'repo'
@@ -2346,7 +2321,7 @@ def main() -> None:
             mutate(sb)
             r = subprocess.run([sys.executable, '-O', str(sb / 'tools/verify_frozen_reports.py'), '--repo', str(sb)],
                                capture_output=True, text=True)
-            if r.returncode == 0 or 'ValueError' not in r.stderr or '7a5e7dd1c37f' not in r.stderr:
+            if r.returncode == 0 or 'ValueError' not in r.stderr or FROZEN_V8_1_COMMIT[:12] not in r.stderr:
                 raise SystemExit(f'MUTATION SURVIVED ({name}):\n{r.stderr}')
             print(f'[KILLED] {name}: {r.stderr.strip().splitlines()[-1]}')
 
@@ -2557,7 +2532,7 @@ def main() -> None:
             raise SystemExit('R2-D01 strict qualification gate failed to flag missed target_phase factor_cancel!')
         print('[ACCEPTED] v8b_authentic_missed_target_phase_r2d01_g05_separation: PASS (auth=ACCEPT, strict_qual=FLAG)')
 
-    # === PART 8: 37 V8.1 PYTHON BINDINGS BENCHMARK MUTATIONS + 2 POSITIVE ACCEPTANCE TESTS ===
+    # === PART 8: 46 V8.1 PYTHON BINDINGS BENCHMARK MUTATIONS + 2 POSITIVE ACCEPTANCE TESTS ===
     import importlib.util as _ilu
     _v81_spec = _ilu.spec_from_file_location('_libga_v81_report', REPO / 'benchmarks/v8_1/report.py')
     if _v81_spec is None or _v81_spec.loader is None:
@@ -2585,6 +2560,54 @@ def main() -> None:
                 )
             last = (r.stderr.strip().splitlines() or [''])[-1]
             print(f'[KILLED] {name}: {last}')
+
+    # Fixed-budget solvers must not inherit the early-stop allowance of SciPy.
+    def undercount(suite, solver):
+        def mutate(sb):
+            p = sb / 'benchmarks/v8_1/results.json'
+            data = json.loads(p.read_text())
+            row = next(r for r in data[suite] if r['solver'] == solver)
+            row['wrapper_evals'] = 1
+            if 'unique_evals' in row:
+                row['unique_evals'] = 1
+            p.write_text(json.dumps(data))
+        return mutate
+
+    for solver in ('libga_lshade', 'libga_sepcma', 'optuna_cmaes'):
+        expect_v81_rejected('v81_undercount_' + solver, undercount('suite2_dfree_2000', solver),
+                            'suite2 invalid wrapper_evals')
+    for solver in ('libga_cbo', 'libga_clshade', 'optuna_tpe_cons'):
+        expect_v81_rejected('v81_undercount_' + solver, undercount('suite3_constrained_150', solver),
+                            'suite3 invalid wrapper_evals')
+
+    def mut_cpp_trace_only(sb):
+        import math
+        p = sb / 'benchmarks/v8_1/results.json'
+        data = json.loads(p.read_text())
+        ent = data['suite6_binding_runtime']['cpp_vs_py_parity']['bayesopt_hartmann6_100']
+        # One ULP leaves the trajectory within tolerance but changes the C++ digest.
+        cx = ent['eval_trace'][0][3]
+        cx[0] = math.nextafter(cx[0], 0.5 if cx[0] != 0.5 else 0.0)
+        ent['max_coord_abs_diff'] = max(abs(a - b) for x, _, _, y in ent['eval_trace']
+                                        for a, b in zip(x, y))
+        p.write_text(json.dumps(data))
+    expect_v81_rejected('v81_cpp_independent_coords', mut_cpp_trace_only, 'cpp_trajectory_sha256 mismatch')
+
+    def mut_gil_fingerprint(sb):
+        p = sb / 'benchmarks/v8_1/results.json'
+        data = json.loads(p.read_text())
+        run = data['suite6_binding_runtime']['gil_release_tsp_4x_a280_fixed_work']['seq_runs'][0]
+        run['run_fingerprint_sha256'] = '0' * 64
+        p.write_text(json.dumps(data))
+    expect_v81_rejected('v81_final_state_fingerprint', mut_gil_fingerprint, 'run_fingerprint_sha256 mismatch')
+
+    def mut_sync_dispatch(sb):
+        p = sb / 'benchmarks/v8_1/results.json'
+        data = json.loads(p.read_text())
+        row = next(r for r in data['suite6_binding_runtime']['py_async_bimodal'] if r['mode'] == 'sync_pool')
+        row['events'][-1][2] = row['budget_ms'] + 1
+        p.write_text(json.dumps(data))
+    expect_v81_rejected('v81_late_sync_dispatch', mut_sync_dispatch, 'post-deadline or negative dispatch')
 
     # 1. Header tamper
     def mut_v81_hdr(sb: Path):
@@ -2873,7 +2896,7 @@ def main() -> None:
         gil = d['suite6_binding_runtime']['gil_release_tsp_4x_a280_fixed_work']
         pr0 = gil['par_runs'][0]
         pr0['work_consumed'] += 100
-        pr0['trajectory_sha256'] = _v81r.compute_gil_run_fingerprint(
+        pr0['run_fingerprint_sha256'] = _v81r.compute_gil_run_fingerprint(
             pr0['seed'], pr0['work_consumed'], pr0['stats'], pr0['best_tour']
         )
         p.write_text(json.dumps(d))
@@ -2904,7 +2927,7 @@ def main() -> None:
         # Perturb an intermediate step that is not the global optimum while keeping final scores equal
         for step in ent['eval_trace']:
             if abs(float(step[1]) - float(ent['py_score'])) > 1e-3:
-                step[3] = 1e-3
+                step[3][0] += 1e-3 if step[3][0] < 0.5 else -1e-3
                 ent['max_coord_abs_diff'] = 1e-3
                 break
         p.write_text(json.dumps(d))
@@ -2967,7 +2990,7 @@ def main() -> None:
             raise SystemExit(f'Authentic suboptimal V8.1 TSP row wrongly rejected:\n{r_ok.stderr}')
         print('[ACCEPTED] v81_authentic_suboptimal_libga_tsp: PASS (integrity != forced wins)')
 
-    print('All 248 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b frozen + 4 frozen-tree guards + 37 V8.1 frozen) killed + 17 positive acceptance tests passed under python3 -O.')
+    print('All 257 report integrity mutations (30 V5+V6 + 13 V4 + 20 V6.1 + 16 V6.2 + 33 V7 + 44 V8.0a frozen + 51 V8.0b frozen + 4 frozen-tree guards + 46 V8.1 frozen) killed + 17 positive acceptance tests passed under python3 -O.')
 
 
 if __name__ == '__main__':

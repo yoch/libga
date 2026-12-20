@@ -150,8 +150,6 @@ public:
         std::vector<double> soft_gain;
         // Partition crossover & zero-alloc exact sub-block DP buffers
         std::vector<int> comp, bfs_q, px_lidx;
-        std::vector<std::int64_t> comp_ha, comp_hb, comp_sa_int, comp_sb_int;
-        std::vector<double> comp_sa, comp_sb;
         std::vector<std::uint32_t> seen_clause;
         std::vector<PxPackedClause> px_packed;
         int problem_n = 0, problem_m = 0;
@@ -162,7 +160,7 @@ public:
         std::uint32_t stamp = 1;
         std::uint64_t px_calls = 0, px_success = 0, px_components = 0, px_block_solves = 0, flips = 0;
 
-        Workspace(int n, int m) :
+        Workspace(int n, int m, bool exact_blocks = true) :
             sat_count((n >= 1 && m >= 1) ? m : throw std::invalid_argument("MaxSat::Workspace requires n >= 1 and m >= 1"), 0),
             sat_xor(m, 0),
             hard_unsat_list(m, 0), hard_unsat_pos(m, -1),
@@ -170,10 +168,8 @@ public:
             good_list(n, 0), good_pos(n, -1),
             tabu(n, 0),
             hard_gain(n, 0), soft_gain_int(n, 0), soft_gain(n, 0.0),
-            comp(n, -1), bfs_q(n, 0), px_lidx(n, -1),
-            comp_ha(n, 0), comp_hb(n, 0), comp_sa_int(n, 0), comp_sb_int(n, 0),
-            comp_sa(n, 0.0), comp_sb(n, 0.0),
-            seen_clause(m, 0), px_packed(m),
+            comp(n, -1), bfs_q(n, 0), px_lidx(exact_blocks ? n : 0, -1),
+            seen_clause(m, 0), px_packed(exact_blocks ? m : 0),
             problem_n(n), problem_m(m) {}
     };
 
@@ -188,11 +184,12 @@ private:
         const int req_m = std::max(1, m_);
         if (ws.problem_n != n_ || ws.problem_m != req_m ||
             ws.good_list.size() != static_cast<std::size_t>(n_) ||
-            ws.px_lidx.size() != static_cast<std::size_t>(n_) ||
             ws.sat_count.size() != static_cast<std::size_t>(req_m) ||
             ws.sat_xor.size() != static_cast<std::size_t>(req_m) ||
             ws.seen_clause.size() != static_cast<std::size_t>(req_m) ||
-            ws.px_packed.size() != static_cast<std::size_t>(req_m))
+            (config_.px_exact_block_limit >= 2 &&
+             (ws.px_lidx.size() != static_cast<std::size_t>(n_) ||
+              ws.px_packed.size() != static_cast<std::size_t>(req_m))))
             throw std::invalid_argument(ctx);
     }
 
@@ -414,7 +411,7 @@ public:
             for (int c : neg_tmp[v]) neg_clauses_.push_back(c);
             neg_start_[v + 1] = int(neg_clauses_.size());
         }
-        default_ws_ = Workspace(n_, std::max(1, m_));
+        default_ws_ = make_workspace();
     }
 
     // Exact reduction of weighted Max-Cut on undirected edges (u, v, w > 0) into Weighted MAX-2SAT:
@@ -432,7 +429,7 @@ public:
         return MaxSat(num_vertices, cls, cfg);
     }
 
-    Workspace make_workspace() const { return Workspace(n_, std::max(1, m_)); }
+    Workspace make_workspace() const { return Workspace(n_, std::max(1, m_), config_.px_exact_block_limit >= 2); }
     std::size_t size() const noexcept { return n_; }
     int num_clauses() const noexcept { return m_; }
     int num_hard_clauses() const noexcept { return num_hard_; }
@@ -689,8 +686,7 @@ public:
             int qh = 0, qt = 0, px_cl_cnt = 0;
             ws.bfs_q[qt++] = v;
             ws.comp[v] = num_comps;
-            ws.comp_ha[num_comps] = ws.comp_hb[num_comps] = 0;
-            ws.comp_sa_int[num_comps] = ws.comp_sb_int[num_comps] = 0;
+            std::int64_t hard_a = 0, hard_b = 0, int_a = 0, int_b = 0;
             double sa_sum = 0.0, sa_c = 0.0, sb_sum = 0.0, sb_c = 0.0;
             while (qh < qt) {
                 const int u = ws.bfs_q[qh++];
@@ -716,13 +712,13 @@ public:
                     }
                     if (shared_sat) return true;
                     if (!sa) {
-                        if (c_hard_[c]) ++ws.comp_ha[num_comps];
-                        else if (exact_int_) ws.comp_sa_int[num_comps] += c_weight_int_[c];
+                        if (c_hard_[c]) ++hard_a;
+                        else if (exact_int_) int_a += c_weight_int_[c];
                         else neumaier_add(sa_sum, sa_c, c_weight_[c]);
                     }
                     if (!sb) {
-                        if (c_hard_[c]) ++ws.comp_hb[num_comps];
-                        else if (exact_int_) ws.comp_sb_int[num_comps] += c_weight_int_[c];
+                        if (c_hard_[c]) ++hard_b;
+                        else if (exact_int_) int_b += c_weight_int_[c];
                         else neumaier_add(sb_sum, sb_c, c_weight_[c]);
                     }
                     for (int k = cs; k < ce; ++k) {
@@ -742,13 +738,13 @@ public:
                 for (int idx = neg_start_[u]; idx < neg_start_[u + 1]; ++idx)
                     if (!visit_clause(neg_clauses_[idx])) { ga::copy(a, out); return {false, false, 0}; }
             }
-            ws.comp_sa[num_comps] = sa_sum + sa_c;
-            ws.comp_sb[num_comps] = sb_sum + sb_c;
+            const double soft_a = sa_sum + sa_c;
+            const double soft_b = sb_sum + sb_c;
 
-            const bool use_b = (ws.comp_hb[num_comps] != ws.comp_ha[num_comps])
-                ? (ws.comp_hb[num_comps] < ws.comp_ha[num_comps])
-                : (exact_int_ ? (ws.comp_sb_int[num_comps] < ws.comp_sa_int[num_comps])
-                              : (ws.comp_sb[num_comps] < ws.comp_sa[num_comps]));
+            const bool use_b = (hard_b != hard_a)
+                ? (hard_b < hard_a)
+                : (exact_int_ ? (int_b < int_a)
+                              : (soft_b < soft_a));
             for (int qi = 0; qi < qt; ++qi) {
                 const int u = ws.bfs_q[qi];
                 out[u] = use_b ? b[u] : a[u];
@@ -771,21 +767,21 @@ public:
                 }
                 for (int qi = 0; qi < qt; ++qi) ws.px_lidx[ws.bfs_q[qi]] = -1;
 
-                std::int64_t best_h = use_b ? ws.comp_hb[num_comps] : ws.comp_ha[num_comps];
-                std::int64_t best_si = use_b ? ws.comp_sb_int[num_comps] : ws.comp_sa_int[num_comps];
-                double best_sd = use_b ? ws.comp_sb[num_comps] : ws.comp_sa[num_comps];
+                std::int64_t best_h = use_b ? hard_b : hard_a;
+                std::int64_t best_si = use_b ? int_b : int_a;
+                double best_sd = use_b ? soft_b : soft_a;
                 int best_mask = -1;
                 const std::uint32_t n_masks = std::uint32_t(1) << qt;
                 for (std::uint32_t msk = 0; msk < n_masks; ++msk) {
-                    bfs_ops += static_cast<std::uint64_t>(px_cl_cnt);
-                    if (budget && (bfs_ops >= 64)) {
-                        bfs_ops &= 63;
-                        if (!budget->tick()) { ga::copy(a, out); return {false, false, 0}; }
-                    }
                     std::int64_t ch = 0, csi = 0;
                     double csd = 0.0, csc = 0.0;
                     bool pruned = false;
                     for (int ci = 0; ci < px_cl_cnt; ++ci) {
+                        // Charge actual clause visits, including long masks and early pruning.
+                        if (budget && (++bfs_ops & 63U) == 0 && !budget->tick()) {
+                            ga::copy(a, out);
+                            return {false, false, 0};
+                        }
                         const auto& pc = ws.px_packed[ci];
                         if (((msk & pc.pm) == 0U) && (((~msk) & pc.nm) == 0U)) {
                             if (pc.hard) {

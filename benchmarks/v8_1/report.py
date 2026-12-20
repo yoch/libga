@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Libga V8.1 Python Bindings Benchmark & Independent Integrity Verifier (schema v8_1_v3).
+"""Libga V8.1 Python Bindings Benchmark & Independent Integrity Verifier (schema v8_1_v4).
 
 Modes:
-  --run                   Build isolated sdist -> wheel, install & cryptographically authenticate
+  --run                   Build sdist -> wheel, install in a temporary directory and verify
                           the loaded `_libga` binary against live sources (R1-B03), execute all
                           6 V8.1 suites comparing libga Python bindings against SciPy, Optuna
                           (GPSampler/TPESampler/CmaEsSampler/NSGAIISampler), and OR-Tools Routing
@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 REPO = Path(__file__).resolve().parents[2]
-SCHEMA_VERSION = "v8_1_v3"
+SCHEMA_VERSION = "v8_1_v4"
 
 EXPECTED_ROUTING_DATASETS = (
     "benchmarks/data/kroA100.txt",
@@ -182,12 +182,12 @@ def compute_gil_run_fingerprint(seed: int, work_consumed: int, stats: Dict[str, 
     return sha256_bytes(payload)
 
 
-def compute_eval_trace_sha256(eval_trace: Sequence[Sequence[Any]], use_cpp_y: bool = False) -> str:
+def compute_eval_trace_sha256(eval_trace: Sequence[Sequence[Any]], use_cpp: bool = False) -> str:
     """Canonical SHA-256 over an ordered continuous evaluation sequence [(x_list, y), ...]."""
     h = hashlib.sha256()
-    y_idx = 2 if use_cpp_y else 1
+    y_idx = 2 if use_cpp else 1
     for step_k, row in enumerate(eval_trace):
-        xs = [f"{float(v):.17g}" for v in row[0]]
+        xs = [f"{float(v):.17g}" for v in row[3 if use_cpp else 0]]
         yv = f"{float(row[y_idx]):.17g}"
         h.update(f"{step_k}:{','.join(xs)}->{yv}\n".encode("ascii"))
     return h.hexdigest()
@@ -494,10 +494,9 @@ def verify_vrptw_routes(
 # Hermetic Build-Chain Provenance Helper (R1-B03: sources -> sdist -> wheel -> _libga)
 # ============================================================================
 
-def _build_and_install_provenance_wheel(repo: Path) -> Dict[str, Any]:
+def _build_and_install_provenance_wheel(repo: Path, target: Path) -> Dict[str, Any]:
     """Builds clean sdist -> wheel from `repo`, inspects embedded .rodata stamp inside the wheel's
-    compiled extension BEFORE installation, and installs the exact produced wheel into the active
-    Python environment BEFORE `libga` is imported (guaranteeing 1-to-1 source -> wheel -> binary provenance)."""
+    compiled extension BEFORE installation, and installs the exact produced wheel in a temporary directory BEFORE `libga` is imported (guaranteeing 1-to-1 source -> wheel -> binary provenance)."""
     require("libga" not in sys.modules and "libga._libga" not in sys.modules,
             "libga must NOT be imported prior to hermetic sdist->wheel build & installation")
     exp_hdr = compute_headers_digest(repo)
@@ -562,9 +561,10 @@ def _build_and_install_provenance_wheel(repo: Path) -> Dict[str, Any]:
                 "built wheel extension is missing embedded LIBGA_V8_1_SOURCE_STAMP in .rodata")
 
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", str(whl_p)],
+            [sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(target), str(whl_p)],
             check=True,
         )
+        sys.path.insert(0, str(target))
         importlib.invalidate_caches()
         return {
             "headers_digest": exp_hdr,
@@ -599,8 +599,8 @@ def _resolve_cxx_compiler() -> str:
     raise RuntimeError("No C++17 compiler found (set CXX environment variable)")
 
 
-def _run_all_suites(repo: Path) -> Dict[str, Any]:
-    build_chain = _build_and_install_provenance_wheel(repo)
+def _run_all_suites(repo: Path, target: Path) -> Dict[str, Any]:
+    build_chain = _build_and_install_provenance_wheel(repo, target)
 
     import concurrent.futures
     import threading
@@ -622,6 +622,7 @@ def _run_all_suites(repo: Path) -> Dict[str, Any]:
 
     ext_path = Path(_ext.__file__).resolve()
     ext_bytes = ext_path.read_bytes()
+    require(ext_path.is_relative_to(target.resolve()), "extension loaded outside temporary installation")
     ext_sha256 = sha256_bytes(ext_bytes)
     bi = dict(libga.__build_info__)
 
@@ -1450,7 +1451,7 @@ int main() {{
                 max_dy = step_dy
             if step_dx <= 1e-12 and step_dy <= 1e-12:
                 matched_steps += 1
-            eval_trace.append([px, py_y, cpp_y, step_dx])
+            eval_trace.append([px, py_y, cpp_y, cx])
         require(matched_steps == n_evals, f"C++ vs Python trajectory diverged: matched {matched_steps}/{n_evals}")
 
         # 2. Uninstrumented warmed multi-repetition timing in Python
@@ -1488,8 +1489,8 @@ int main() {{
             "matched_trajectory_steps": matched_steps,
             "max_coord_abs_diff": float(max_dx),
             "max_eval_score_abs_diff": float(max_dy),
-            "py_trajectory_sha256": compute_eval_trace_sha256(eval_trace, use_cpp_y=False),
-            "cpp_trajectory_sha256": compute_eval_trace_sha256(eval_trace, use_cpp_y=True),
+            "py_trajectory_sha256": compute_eval_trace_sha256(eval_trace, use_cpp=False),
+            "cpp_trajectory_sha256": compute_eval_trace_sha256(eval_trace, use_cpp=True),
             "cpp_reps_ms": cpp_reps,
             "py_reps_ms": py_reps,
             "cpp_ms": cpp_med,
@@ -1523,7 +1524,7 @@ int main() {{
 
     # 6b. Witness-verified Equal-WORK GIL release computational scaling (R1-B02):
     # Records Budget.work, Engine Stats, full 280-city best_tour, independently recomputed score,
-    # and deterministic SHA-256 trajectory fingerprint for ALL 8 runs (4 sequential + 4 parallel threads).
+    # and deterministic SHA-256 final-state fingerprint for ALL 8 runs (4 sequential + 4 parallel threads).
     a280_list = load_tsp_file(repo / "benchmarks/data/a280.txt")
     a280_pts = np.array(a280_list, dtype=np.float64)
 
@@ -1553,7 +1554,7 @@ int main() {{
             "stats": st_dict,
             "reported_score": rep_sc,
             "verified_score": ver_sc,
-            "trajectory_sha256": fp,
+            "run_fingerprint_sha256": fp,
             "best_tour": tour,
         }
 
@@ -1582,8 +1583,8 @@ int main() {{
     par_runs = [r for r in par_runs_opt if r is not None]
     require(len(par_runs) == len(GIL_SEEDS), "incomplete parallel GIL runs")
     for k in range(len(GIL_SEEDS)):
-        require(seq_runs[k]["trajectory_sha256"] == par_runs[k]["trajectory_sha256"],
-                f"GIL fixed-work trajectory drift on slot {k}")
+        require(seq_runs[k]["run_fingerprint_sha256"] == par_runs[k]["run_fingerprint_sha256"],
+                f"GIL fixed-work final-state drift on slot {k}")
 
     seq_scores = [r["verified_score"] for r in seq_runs]
     par_scores = [r["verified_score"] for r in par_runs]
@@ -1633,9 +1634,9 @@ int main() {{
                         batch_seq += 1
                         futs: List[Tuple[concurrent.futures.Future, float, int]] = []
                         for i in range(X.shape[0]):
-                            disp_ms = round((time.perf_counter() - t_start) * 1000.0, 4)
+                            disp_ms = (time.perf_counter() - t_start) * 1000.0
                             if disp_ms > T_ms:
-                                disp_ms = T_ms
+                                break
                             futs.append((ex.submit(_sim_eval, X[i].tolist(), job_idx), disp_ms, i))
                             job_idx += 1
                         raw_batch: List[Tuple[int, int, float, float, float, float, int, List[float]]] = []
@@ -1647,7 +1648,7 @@ int main() {{
                                 fin_ms = max(fin_ms, st_ms)
                             raw_batch.append((idx_e, slow_e, disp_ms, st_ms, fin_ms, sc, slot_i, xl))
                             batch_scores.append(sc)
-                        all_before_T = all(it[4] <= T_ms for it in raw_batch) and (
+                        all_before_T = len(futs) == len(X) and all(it[4] <= T_ms for it in raw_batch) and (
                             (time.perf_counter() - t_start) * 1000.0 <= T_ms
                         )
                         if all_before_T:
@@ -1989,7 +1990,7 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_installed_ext: bool 
             seen.add(key)
             require(is_strict_int(r["budget"]) and r["budget"] == expected_budget, f"{label} budget mismatch on {key}")
             we = r["wrapper_evals"]
-            require(is_strict_int(we) and (we == expected_budget if exact_budget else 1 <= we <= expected_budget),
+            require(is_strict_int(we) and (we == expected_budget if exact_budget or s not in ("scipy_de", "scipy_da") else 1 <= we <= expected_budget),
                     f"{label} invalid wrapper_evals={we!r} on {key}")
             require(is_strict_num(r["elapsed_ms"]) and r["elapsed_ms"] > 0.0,
                     f"{label} non-positive elapsed_ms on {key}")
@@ -2039,7 +2040,7 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_installed_ext: bool 
         require(is_strict_int(r["budget"]) and r["budget"] == 150, f"suite3 budget invalid on {key}")
         we = r["wrapper_evals"]
         ue = r["unique_evals"]
-        require(is_strict_int(we) and 1 <= we <= 150, f"suite3 invalid wrapper_evals={we!r} on {key}")
+        require(is_strict_int(we) and (1 <= we <= 150 if r["solver"] == "scipy_de_cons" else we == 150), f"suite3 invalid wrapper_evals={we!r} on {key}")
         require(is_strict_int(ue) and 1 <= ue <= we, f"suite3 invalid unique_evals={ue!r} on {key}")
         require(is_strict_num(r["elapsed_ms"]) and r["elapsed_ms"] > 0.0, f"suite3 elapsed_ms <= 0 on {key}")
         require(isinstance(r["feasible"], bool), f"suite3 non-bool feasible on {key}")
@@ -2248,7 +2249,7 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_installed_ext: bool 
         require(is_strict_int(ent.get("matched_trajectory_steps")) and ent["matched_trajectory_steps"] == exp_evals,
                 f"suite6 {label} matched_trajectory_steps != {exp_evals}")
         require(is_sha256_hex(ent.get("py_trajectory_sha256")) and is_sha256_hex(ent.get("cpp_trajectory_sha256")),
-                f"suite6 {label} invalid trajectory SHA-256 format")
+                f"suite6 {label} invalid final-state SHA-256 format")
 
         obs_max_dx = 0.0
         obs_max_dy = 0.0
@@ -2258,20 +2259,24 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_installed_ext: bool 
         for step_k, row_tr in enumerate(trace):
             require(isinstance(row_tr, list) and len(row_tr) == 4,
                     f"suite6 {label} malformed eval_trace entry at step {step_k}")
-            xk, py_yk, cpp_yk, dx_k = row_tr
+            xk, py_yk, cpp_yk, cx = row_tr
             require(isinstance(xk, list) and len(xk) == dim,
                     f"suite6 {label} eval_trace dim mismatch at step {step_k}")
             for v, a, b in zip(xk, lo, hi):
                 require(is_strict_num(v) and a - 1e-12 <= float(v) <= b + 1e-12,
                         f"suite6 {label} eval_trace out of bounds at step {step_k}")
-            require(is_strict_num(py_yk) and is_strict_num(cpp_yk) and is_strict_num(dx_k),
+            require(is_strict_num(py_yk) and is_strict_num(cpp_yk) and isinstance(cx, list) and len(cx) == dim,
                     f"suite6 {label} non-numeric eval_trace scalar at step {step_k}")
-            dx_f = float(dx_k)
+            for v, a, b in zip(cx, lo, hi):
+                require(is_strict_num(v) and a - 1e-12 <= float(v) <= b + 1e-12,
+                        f"suite6 {label} C++ eval_trace out of bounds at step {step_k}")
+            dx_f = max(abs(a - b) for a, b in zip(xk, cx))
             require(0.0 <= dx_f <= 1e-12,
                     f"suite6 {label} C++ vs Python coordinate trajectory drift {dx_f} at step {step_k}")
             rec_yk = fn(xk)
             require(abs(float(py_yk) - rec_yk) <= 1e-12 * max(1.0, abs(rec_yk)),
                     f"suite6 {label} eval_trace py_y mismatch vs recomputed at step {step_k}")
+            rec_yk = fn(cx)
             require(abs(float(cpp_yk) - rec_yk) <= 1e-12 * max(1.0, abs(rec_yk)),
                     f"suite6 {label} eval_trace cpp_y mismatch vs recomputed at step {step_k}")
             dy_f = abs(float(py_yk) - float(cpp_yk))
@@ -2298,9 +2303,9 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_installed_ext: bool 
         require(is_strict_num(ent.get("max_eval_score_abs_diff"))
                 and abs(float(ent["max_eval_score_abs_diff"]) - obs_max_dy) <= 1e-15,
                 f"suite6 {label} max_eval_score_abs_diff mismatch vs eval_trace")
-        require(ent["py_trajectory_sha256"] == compute_eval_trace_sha256(trace, use_cpp_y=False),
+        require(ent["py_trajectory_sha256"] == compute_eval_trace_sha256(trace, use_cpp=False),
                 f"suite6 {label} py_trajectory_sha256 mismatch")
-        require(ent["cpp_trajectory_sha256"] == compute_eval_trace_sha256(trace, use_cpp_y=True),
+        require(ent["cpp_trajectory_sha256"] == compute_eval_trace_sha256(trace, use_cpp=True),
                 f"suite6 {label} cpp_trajectory_sha256 mismatch")
 
     # Suite 6b: Witness-Verified Equal-Work 4-Thread GIL Scaling (R1-B02)
@@ -2355,8 +2360,8 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_installed_ext: bool 
         require(is_strict_num(rw.get("verified_score")) and float(rw["verified_score"]) == recomp_len,
                 f"suite6 GIL {label_w} verified_score mismatch vs recomputed a280 tour length ({recomp_len})")
         exp_fp = compute_gil_run_fingerprint(exp_seed, wc, st, rw["best_tour"])
-        require(is_sha256_hex(rw.get("trajectory_sha256")) and rw["trajectory_sha256"] == exp_fp,
-                f"suite6 GIL {label_w} trajectory_sha256 mismatch")
+        require(is_sha256_hex(rw.get("run_fingerprint_sha256")) and rw["run_fingerprint_sha256"] == exp_fp,
+                f"suite6 GIL {label_w} run_fingerprint_sha256 mismatch")
         return recomp_len
 
     rec_seq_scores: List[float] = []
@@ -2366,11 +2371,11 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_installed_ext: bool 
         p_len = _verify_gil_run_witness(par_runs_v[k], exp_sd, f"par_runs[{k}]")
         rec_seq_scores.append(s_len)
         rec_par_scores.append(p_len)
-        # Equal-work proof: exact work, engine stats, tour, score, and trajectory SHA-256!
+        # Equal-work proof: exact work, engine stats, tour, score, and final-state SHA-256!
         require(seq_runs_v[k]["work_consumed"] == par_runs_v[k]["work_consumed"]
                 and seq_runs_v[k]["stats"] == par_runs_v[k]["stats"]
                 and seq_runs_v[k]["best_tour"] == par_runs_v[k]["best_tour"]
-                and seq_runs_v[k]["trajectory_sha256"] == par_runs_v[k]["trajectory_sha256"],
+                and seq_runs_v[k]["run_fingerprint_sha256"] == par_runs_v[k]["run_fingerprint_sha256"],
                 f"suite6 GIL equal-work divergence between seq_runs[{k}] and par_runs[{k}]")
 
     require(gil.get("seq_scores") == rec_seq_scores and gil.get("par_scores") == rec_par_scores,
@@ -2496,13 +2501,18 @@ def verify_results(data: Dict[str, Any], repo: Path, verify_installed_ext: bool 
 
         # Synchronous batch barrier check
         if mode == "sync_pool":
-            require(len(evs) % ASYNC_MAX_WORKERS == 0, f"suite6 py_async sync_pool partial batch on {key}")
+            # A deadline may interrupt dispatch of the final batch. Only cancelled tails are valid.
             for b0 in range(0, len(evs), ASYNC_MAX_WORKERS):
                 grp = evs[b0 : b0 + ASYNC_MAX_WORKERS]
                 cmt0 = float(grp[0][5])
                 out0 = grp[0][8]
                 int0 = grp[0][10]
-                for g_ev in grp:
+                if len(grp) < ASYNC_MAX_WORKERS:
+                    require(int0 == 0 and cmt0 >= T_ms - eps_t,
+                            f"suite6 py_async invalid partial final batch on {key}")
+                for slot, g_ev in enumerate(grp):
+                    require(g_ev[7] == [b0 // ASYNC_MAX_WORKERS + 1, slot, 0],
+                            f"suite6 py_async invalid sync batch order on {key}")
                     require(abs(float(g_ev[5]) - cmt0) <= eps_t and g_ev[8] == out0 and g_ev[10] == int0,
                             f"suite6 py_async sync_pool broke batch commit barrier on {key}")
                 if b0 + ASYNC_MAX_WORKERS < len(evs):
@@ -2809,7 +2819,7 @@ def render_markdown(data: Dict[str, Any]) -> str:
         "",
         "Every evaluated point `x^{(k)}` and objective value `f(x^{(k)})` (`k = 0..N-1`) is recorded in an untimed pass and compared step-by-step between C++ and Python (`matched_trajectory_steps`, `max_coord_abs_diff`, `max_eval_score_abs_diff`, and full-sequence SHA-256). Timing medians and IQRs are measured separately in an uninstrumented pass with warm-up in both C++ and Python.",
         "",
-        "| Workload | Matched Steps | Max `|dx|` | Max `|dy|` | C++ Score | Python Score | C++ Med (IQR) ms | Py Med (IQR) ms | Delta (µs/eval) |",
+        "| Workload | Matched Steps | Max abs(dx) | Max abs(dy) | C++ Score | Python Score | C++ Med (IQR) ms | Py Med (IQR) ms | Delta (µs/eval) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         f"| `LShade` (`ackley10`, s8601) | {p_ls['matched_trajectory_steps']}/{p_ls['evals']} | {p_ls['max_coord_abs_diff']:.2e} | {p_ls['max_eval_score_abs_diff']:.2e} | {p_ls['cpp_score']:.12f} | {p_ls['py_score']:.12f} | {p_ls['cpp_ms']:.2f} ({p_ls['cpp_iqr_ms']:.2f}) | {p_ls['py_ms']:.2f} ({p_ls['py_iqr_ms']:.2f}) | {p_ls['delta_us_per_eval']:+.2f} |",
         f"| `BayesOpt` (`hartmann6`, s8601) | {p_bo['matched_trajectory_steps']}/{p_bo['evals']} | {p_bo['max_coord_abs_diff']:.2e} | {p_bo['max_eval_score_abs_diff']:.2e} | {p_bo['cpp_score']:.12f} | {p_bo['py_score']:.12f} | {p_bo['cpp_ms']:.2f} ({p_bo['cpp_iqr_ms']:.2f}) | {p_bo['py_ms']:.2f} ({p_bo['py_iqr_ms']:.2f}) | {p_bo['delta_us_per_eval']:+.2f} |",
@@ -2818,7 +2828,7 @@ def render_markdown(data: Dict[str, Any]) -> str:
         "",
         f"- **Hardware Concurrency Context**: `{gil['num_threads']}` Python solver threads on `{gil['logical_cpus']}` logical CPUs (hardware ceiling `{gil['hardware_concurrency_ceiling']}x`)",
         f"- **4 Sequential Fixed-Work Solvers**: `{gil['seq_4x_ms']:.1f} ms` (independently verified `a280` `EUC_2D` tour scores `{gil['seq_scores']}`, `Budget.work` `{gil_works}`, children `{gil_children}`)",
-        f"- **4 Parallel Python Threads (GIL released, bit-identical `Budget.work`, `Stats`, 280-city tours & trajectory SHA-256 across all 4 pairs)**: `{gil['par_4x_ms']:.1f} ms` -> **`{gil['wallclock_speedup']:.2f}x` equal-work speedup** (`{gil['hardware_parallel_efficiency']*100.0:.1f}%` of `{gil['hardware_concurrency_ceiling']}`-CPU ceiling)",
+        f"- **4 Parallel Python Threads (GIL released, bit-identical `Budget.work`, `Stats`, 280-city tours & final-state SHA-256 across all 4 pairs)**: `{gil['par_4x_ms']:.1f} ms` -> **`{gil['wallclock_speedup']:.2f}x` equal-work speedup** (`{gil['hardware_parallel_efficiency']*100.0:.1f}%` of `{gil['hardware_concurrency_ceiling']}`-CPU ceiling)",
         "",
         "### 7c. Sweep-Line Verified Python `ThreadPoolExecutor` Sync vs Async Token `BatchBayesOpt` (PRNG 25% Slow 1 ms / 20 ms, `q=4`, 120 ms, 5 Seeds)",
         "",
@@ -2855,9 +2865,13 @@ def main() -> None:
     md_path = repo / "docs/REPORT-V8-1.md"
 
     if args.run:
-        # Step 1: update script on disk already done; execute full hermetic build + benchmark
-        data = _run_all_suites(repo)
-        verify_results(data, repo, verify_installed_ext=True)
+        with tempfile.TemporaryDirectory(prefix="libga-v81-install-") as target:
+            try:
+                data = _run_all_suites(repo, Path(target))
+                verify_results(data, repo, verify_installed_ext=True)
+            finally:
+                if target in sys.path:
+                    sys.path.remove(target)
         res_path.parent.mkdir(parents=True, exist_ok=True)
         res_path.write_text(json.dumps(data, separators=(",", ":")) + "\n")
         md_text = render_markdown(data)

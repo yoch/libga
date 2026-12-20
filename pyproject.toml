@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.9", "nanobind>=2.0"]
+requires = ["scikit-build-core>=0.9", "nanobind>=3.1.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -25,6 +25,12 @@ classifiers = [
 [project.optional-dependencies]
 test = ["pytest>=7.0"]
 bench = [
+    "build>=1.2",
+    "scikit-build-core>=0.9",
+    "nanobind>=3.1.0",
+    "cmake>=3.16",
+    "ninja",
+    "greenlet",
     "scipy>=1.10",
     "optuna>=3.6",
     "cmaes>=0.10",

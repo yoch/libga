@@ -241,6 +241,38 @@ jobs:
           python -c "import libga; from benchmarks.v8_1.report import compute_headers_digest, compute_python_bindings_digest; from pathlib import Path; r = Path('.').resolve(); assert libga.__version__ == '8.1.0'; assert libga.__headers_digest__ == compute_headers_digest(r); assert libga.__python_bindings_digest__ == compute_python_bindings_digest(r); print('libga', libga.__version__, 'provenance OK:', libga.__source_tree_digest__[:16])"
           pytest -v /tmp/libga-sdist/libga-*/python/tests
 
+  python-bindings-minimum:
+    name: Linux Python 3.12 minimum nanobind
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build and test against the declared nanobind floor
+        run: |
+          python -m pip install numpy pytest build scikit-build-core ninja cmake
+          python - <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import tomllib
+          from benchmarks.v8_1.report import _build_and_install_provenance_wheel
+
+          deps = tomllib.loads(Path("pyproject.toml").read_text())["build-system"]["requires"]
+          minimum = next(dep for dep in deps if dep.startswith("nanobind>="))
+          subprocess.run([sys.executable, "-m", "pip", "install", minimum.replace(">=", "==")], check=True)
+          assert importlib.util.find_spec("libga") is None
+          with tempfile.TemporaryDirectory() as target:
+              _build_and_install_provenance_wheel(Path.cwd(), Path(target))
+              subprocess.run([sys.executable, "-m", "pytest", "-q", "python/tests"],
+                             env=dict(os.environ, PYTHONPATH=target), check=True)
+          subprocess.run([sys.executable, "-c", "import importlib.util; assert importlib.util.find_spec('libga') is None"], check=True)
+          PY
+
   python-bindings-ubsan:
     name: Linux Python 3.12 Bindings UBSan (GCC -Werror, -fsanitize=undefined)
     runs-on: ubuntu-latest

@@ -372,6 +372,21 @@ private:
         }
     }
 
+    // Cache the winning observation before later samples can evict it from the archive.
+    void commit_posterior_best() noexcept {
+        std::size_t winner = 0;
+        best_post_mu_ = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i < m_; ++i) {
+            const double mu = y_warped_[i] - active_nugget_ * alpha_[i];
+            if (mu < best_post_mu_) {
+                winner = i;
+                best_post_mu_ = mu;
+            }
+        }
+        best_post_oriented_y_ = y_oriented_[winner];
+        std::copy_n(u_arch_.data() + winner * d_, d_, best_post_u_.data());
+    }
+
     template<bool ForceFull, int InjectFail, class CancelFn>
     FitStatus fit_impl(CancelFn&& is_cancelled, bool force_ard) noexcept {
         auto fail_fit = [&](FitStatus st) noexcept -> FitStatus {
@@ -647,17 +662,7 @@ private:
                         std_bilog_scale_ = new_bilog_scale;
                         std_is_const_ = new_std_is_const;
                         y_min_warped_ = new_y_min;
-                        {
-                            double best_pm = std::numeric_limits<double>::infinity();
-                            std::size_t best_pi = 0;
-                            for (std::size_t i = 0; i < m_; ++i) {
-                                const double pm = y_warped_[i] - nug_inc * alpha_[i];
-                                if (pm < best_pm) { best_pm = pm; best_pi = i; }
-                            }
-                            best_post_mu_ = best_pm;
-                            best_post_oriented_y_ = y_oriented_[best_pi];
-                            std::copy_n(u_arch_.data() + best_pi * d_, d_, best_post_u_.data());
-                        }
+                        commit_posterior_best();
                         m_fit_ = m_;
                         samples_since_fit_ = 0;
                         if (need_ard_recompute) {
@@ -756,17 +761,7 @@ private:
         evicted_since_fit_ = false;
         y_min_warped_ = new_y_min;
         active_nugget_ = nug;
-        {
-            double best_pm = std::numeric_limits<double>::infinity();
-            std::size_t best_pi = 0;
-            for (std::size_t i = 0; i < m_; ++i) {
-                const double pm = y_warped_[i] - nug * alpha_[i];
-                if (pm < best_pm) { best_pm = pm; best_pi = i; }
-            }
-            best_post_mu_ = best_pm;
-            best_post_oriented_y_ = y_oriented_[best_pi];
-            std::copy_n(u_arch_.data() + best_pi * d_, d_, best_post_u_.data());
-        }
+        commit_posterior_best();
         m_fit_ = m_;
         samples_since_fit_ = 0;
         if (need_ard_recompute) {
@@ -1517,7 +1512,11 @@ public:
 
         const double dycors_prob = std::min(1.0, 12.0 / double(n_));
 
-        while (!budget.stopped()) {
+        for (;;) {
+            // A scheduled fit costs no evaluations. Commit it at a fixed-work boundary
+            // so the last observation can affect the reported noisy incumbent.
+            const bool finished = budget.stopped();
+            if (finished && (!cfg_.noisy_observations || budget.is_timed())) return;
             const bool bypass_surr = fallback_next_step_;
             if (!bypass_surr && gp_.size() >= 4 &&
                 (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval ||
@@ -1529,7 +1528,7 @@ public:
                     improved_since_fit_ = false;
                     if (cfg_.noisy_observations && gp_.best_posterior_point({best_.data(), n_})) {
                         const double oy = gp_.best_posterior_oriented_y();
-                        best_score_ = (Direction == Objective::minimize) ? oy : -oy;
+                        best_score_ = orient(oy);
                         has_best_ = true;
                     }
                 } else if (fst == FitStatus::cancelled) {
@@ -1542,6 +1541,7 @@ public:
                     improved_since_fit_ = false;
                 }
             }
+            if (finished) return;
             if (!bypass_surr && budget.deadline_expired()) { fallback_next_step_ = true; ++abandoned_steps; return; }
             if (!bypass_surr && gp_.ready()) {
                 gp_snapshot_age_sum += gp_.samples_since_fit();

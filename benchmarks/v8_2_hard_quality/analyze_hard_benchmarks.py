@@ -170,7 +170,7 @@ def main():
     t3 = by_track["track3_combinatorial"]
     for prob in list(dict.fromkeys(r["problem"] for r in t3)):
         pr = [r for r in t3 if r["problem"] == prob]
-        best_known = min(r["score"] for r in pr if r.get("feasible", True))
+        best_known = min((r["score"] for r in pr if r.get("feasible", True)), default=None)
         hk_lb = pr[0].get("hk_lb", 0.0)
         has_feas = "feasible" in pr[0]
         extra_hdr = " | Gap vs HK LB" if hk_lb > 0 else " | Gap vs Best"
@@ -179,18 +179,20 @@ def main():
         md.append(f"| Solver{feas_hdr} | Median (↓) | IQR [Q25 ; Q75] | Best{extra_hdr} | Median work |")
         md.append(f"|---{'|---:' if has_feas else ''}|---:|---:|---:|---:|---:|")
 
-        sols = list(dict.fromkeys(r["solver"] for r in pr))
         rows_s = []
-        for sol in sols:
+        unavailable = []
+        for sol in dict.fromkeys(r["solver"] for r in pr):
             sr = [r for r in pr if r["solver"] == sol]
-            feas_r = [r for r in sr if r.get("feasible", True)]
-            sc = [r["score"] for r in feas_r] if feas_r else [r["score"] for r in sr]
+            sc = [r["score"] for r in sr if r.get("feasible", True)]
+            wk = statistics.median(r["work"] for r in sr)
+            frate = f"{len(sc)}/{len(sr)}"
+            if not sc:
+                unavailable.append(f"| {sol} | {frate} | — | — | — | — | {wk:,.0f} |")
+                continue
             med = statistics.median(sc)
             q25, q75 = quantile(sc, 0.25), quantile(sc, 0.75)
-            wk = statistics.median(r["work"] for r in sr)
             ref = hk_lb if hk_lb > 0 else best_known
             gap = 100.0 * (med - ref) / max(1e-9, abs(ref))
-            frate = f"{len(feas_r)}/{len(sr)}"
             rows_s.append((med, sol, frate, q25, q75, min(sc), gap, wk))
         rows_s.sort(key=lambda x: x[0])
         for i, (med, sol, frate, q25, q75, mn, gap, wk) in enumerate(rows_s):
@@ -199,6 +201,7 @@ def main():
             md.append(
                 f"| {tag}{fcol} | {fmt_num(med)} | [{fmt_num(q25)} ; {fmt_num(q75)}] | {fmt_num(mn)} | +{gap:.2f}% | {wk:,.0f} |"
             )
+        md.extend(unavailable)
         md.append("")
 
     report_text = "\n".join(md) + "\n"
