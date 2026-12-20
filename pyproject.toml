@@ -1,0 +1,77 @@
+[build-system]
+requires = ["scikit-build-core>=0.9", "nanobind>=3.1.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "libga"
+version = "8.1.0"
+description = "Lightweight opt-in Python bindings for libga (C++17 evolutionary, surrogate Bayesian, constrained, multi-objective, and combinatorial optimization)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.21"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+bench = [
+    "build>=1.2",
+    "scikit-build-core>=0.9",
+    "nanobind>=3.1.0",
+    "cmake>=3.16",
+    "ninja",
+    "greenlet",
+    "scipy>=1.10",
+    "optuna>=3.6",
+    "cmaes>=0.10",
+    "ortools>=9.8",
+    "torch>=2.0",
+]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.source-dir = "python"
+cmake.build-type = "Release"
+wheel.packages = ["python/libga"]
+sdist.include = [
+    "/include/**/*.hpp",
+    "/python/CMakeLists.txt",
+    "/python/src/*.hpp",
+    "/python/src/*.cpp",
+    "/python/libga/*.py",
+    "/python/libga/py.typed",
+    "/python/tests/*.py",
+    "/README.md",
+]
+sdist.exclude = [
+    ".git/**",
+    ".github/**",
+    ".gitignore",
+    ".pytest_cache/**",
+    "**/.DS_Store",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "apps/**",
+    "benchmarks/**",
+    "build*/**",
+    "cmake/**",
+    "CMakeLists.txt",
+    "codingame/**",
+    "docs/**",
+    "examples/**",
+    "tests/**",
+    "tools/**",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
