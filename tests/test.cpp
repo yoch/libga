@@ -2392,17 +2392,24 @@ static void v9_0_algorithmic_tests() {
         CHECK(std::abs(eng.best_score() - vrp.evaluate(eng.best())) < 1e-7);
     }
 
-    // 4. TSP V9.0 defaults: lk_depth == 5, auto sparse alpha-nearness for N > 1500, Held-Karp schedule for N >= 600
+    // 4. TSP V9.0: sparse alpha-nearness for dense N > 1500, Held-Karp schedule for N >= 600
     {
-        problems::TspConfig def_cfg{};
-        CHECK(def_cfg.lk_depth == 5);
         ga::Random rng(9003);
         std::vector<problems::Point> pts1600;
         pts1600.reserve(1600);
         for (int i = 0; i < 1600; ++i) pts1600.push_back({rng.unit() * 1000.0, rng.unit() * 1000.0});
         problems::Tsp tsp_large(pts1600, true);
+        CHECK(!tsp_large.is_sparse());
         CHECK(tsp_large.num_alpha_neighbours() > 0);
         CHECK(tsp_large.one_tree_bound() > 0.0);
+        CHECK(!tsp_large.one_tree_bound_valid()); // sparse 1-tree: estimate, not a proven bound
+        int alpha_differs = 0;
+        for (int u = 0; u < 1600; ++u) {
+            for (int q = 0; q < tsp_large.num_alpha_neighbours(); ++q) {
+                if (tsp_large.alpha_neighbour_city(u, q) != tsp_large.neighbour_city(u, q)) { ++alpha_differs; break; }
+            }
+        }
+        CHECK(alpha_differs > 0); // alpha-nearness, not a copy of the Euclidean list
 
         std::vector<problems::Point> pts650(pts1600.begin(), pts1600.begin() + 650);
         problems::Tsp tsp_med(pts650, true);

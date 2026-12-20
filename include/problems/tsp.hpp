@@ -17,11 +17,7 @@ struct TspConfig {
     bool relocation = true;
     int three_opt = 0;
     bool alpha_candidates = true;
-#ifndef GA_CODINGAME
-    int lk_depth = 5;
-#else
     int lk_depth = 4;
-#endif
     bool nonseq_four_opt = true;
     bool incremental_dlb = true;
     int eax_brood = 2;
@@ -2211,6 +2207,8 @@ public:
         }
         build_candidates();
 #ifndef GA_CODINGAME
+        // Dense mode always gets alpha-nearness LK candidates: the exact O(N^2) alpha above for N <= 1500 and the
+        // sparse 1-tree alpha here for larger dense instances (alpha_near_ only; near_ keeps its Euclidean list).
         if (config_.alpha_candidates && (config_.sparse_alpha_candidates || (dense_ && n_ > 1500)) && n_ > k_ + 1 && n_ >= 6) {
             build_sparse_alpha_candidates(points);
         }
