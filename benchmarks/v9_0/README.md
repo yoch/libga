@@ -1,19 +1,19 @@
 # V9.0 — Review and Ablation of the External Patch Set
 
-This directory records how the four external V9.0 patches (GP / BayesOpt, CVRP local search, TSP candidates, tests) were checked before being merged, and why some of their changes were kept, changed or made opt-in. All measurements were taken on one Apple M5 Pro (macOS 27.2.1, Apple clang 21, `-O3`) on 2026-12-20. The numbers in the patch set's own report were taken elsewhere and are not used here.
+The [Linux rerun](linux/README.md) compares the reviewed code against main and external solvers. The tables below document the earlier Apple M5 Pro ablations (macOS 27.2.1, Apple clang 21, `-O3`, 2026-12-20). The historical `noL` experiment included unconstrained polish. The final code keeps only constrained polish.
 
 ## Outcome
 
 | Patch | Decision | Why |
 |---|---|---|
-| CVRP: per-route timestamps, O(1) cumulative loads, exact SWAP* lower bound, Relocate(2,0), Swap(2,1), Or-opt(2) | **Kept as is** | Correct (the SWAP* bound is exact, also with rounded distances), standard HGS techniques, and a clear gain at equal time: 25 wins, 4 ties, 6 losses against main over 7 instances and 5 seeds. |
+| CVRP: per-route timestamps, O(1) cumulative loads, exact SWAP* lower bound, Relocate(2,0), Swap(2,1), Or-opt(2) | **Kept as is** | Correct (the SWAP* bound is exact, also with rounded distances), standard HGS techniques, and a clear gain at equal time: 25 wins, 4 ties, 6 losses against main over 7 budget cells on 6 instances and 5 seeds. |
 | TSP: Held-Karp step schedule fix (dense mode) | **Kept** | The old schedule never halved the step for N > 600. Gains on rat783, pcb1173 and fl1577. |
 | TSP: sparse 1-tree alpha candidates for dense instances above 1500 cities | **Kept, documented as a rule** | Dense mode now always has alpha-nearness LK candidates (exact alpha up to 1500 cities, sparse 1-tree alpha above). fl1577 at 2 s: 0.69% → 0.17% mean gap. Extending it to sparse mode (N > 2000) made pr2392 worse, so it stays limited to dense mode. |
 | TSP: default `lk_depth` 4 → 5 | **Dropped** | No measurable effect (35 wins, 32 losses against `lk_depth=4` over the same runs). The default stays 4 in both builds. |
-| BayesOpt / ConstrainedBayesOpt: profile-LML grid over a lengthscale factor and the nugget | **Made opt-in** (`learn_hyperparameters`, default `false`) | Net loss on the hard suite (39 wins, 87 losses against main), e.g. RotRosenbrock-20D median 325 → 2404 and NarrowCorridor-8D 3.23 → 7.44 when used alone. It does help low-dimensional g08 (−0.028 → −0.095), hence the option. |
+| Profile-LML hyperparameter grid | **Removed** | 39 wins and 87 losses for LML alone. A full factorization could run between cancellation checks. |
 | BayesOpt: automatic noise mode when the learned nugget is ≥ 0.04 | **Removed** | It switched deterministic runs into noisy-mode reporting: `best_score()` was worse than the best evaluated point in 8 of 20 deterministic runs. Noisy mode again follows only `noisy_observations`. A unit test now checks `best_score()` against the best observed value. |
-| BayesOpt / ConstrainedBayesOpt: local acquisition polish (2 × 16 points) | **Kept** | Net gain: 65 wins, 58 losses on the hard suite and 44 wins, 30 losses on the realistic suite. |
-| Underflow-free LogEI | **Kept** | Numerically sound. No measurable effect on results once the polish is on. |
+| Local acquisition polish | **ConstrainedBayesOpt only** | Realistic paired wins/ties/losses were 27/1/12 for constrained optimization and 17/0/18 for ordinary BO. |
+| LogEI | **Constrained search** | Compute positive standard deviations in log space, including below 1e-12. A deterministic prediction uses the positive part of the improvement. |
 | Tests | **Kept, extended** | The default `lk_depth == 5` check was removed. Added checks: the dense alpha list is built and flagged as an estimate, and the deterministic `best_score()` contract holds. |
 
 ## Method
@@ -32,7 +32,7 @@ This directory records how the four external V9.0 patches (GP / BayesOpt, CVRP l
 | `lk4` | `v9` with `lk_depth = 4`; this is the TSP code kept |
 | `tspG` | `lk4` with sparse alpha extended to sparse mode |
 | `fixA` / `fixB` | `v9` with the auto-noise switch removed from the incumbent (`fixA`), or entirely (`fixB`) |
-| `noL` | `fixB` without LML; this is the BayesOpt code kept |
+| `noL` | `fixB` without LML; historical polish and LogEI on both optimizers |
 | `onlyL`, `onlyP`, `onlyE` | One of LML, polish or LogEI on its own |
 | `noP`, `noE` | `fixA` without polish, or without LogEI |
 | `lsOnly`, `lsP` | LML on the lengthscale only (fixed nugget), without and with polish |
@@ -70,7 +70,7 @@ pr2392 and rl5915 run in sparse mode, where the kept code is identical to main. 
 
 ### BayesOpt — hard suite (9 seeds, fixed evaluations), median
 
-| Problem / solver | main | V9 | kept (`noL`) | `onlyL` | `lsOnly` |
+| Problem / solver | main | V9 | trial (`noL`) | `onlyL` | `lsOnly` |
 |---|---:|---:|---:|---:|---:|
 | ODE-DuffingVdP-8D / BayesOpt | 0.0331 | 0.0613 | 0.0290 | 0.0868 | 0.0476 |
 | CEC-RotHybrid-12D / BayesOpt | 460.4 | 1826.2 | 496.7 | 633.0 | 425.4 |
@@ -84,7 +84,7 @@ pr2392 and rl5915 run in sparse mode, where the kept code is identical to main. 
 
 ### BayesOpt — realistic suite (fixed evaluations), median
 
-| Problem | main | V9 | kept (`noL`) | kept W/T/L vs main |
+| Problem | main | V9 | trial (`noL`) | trial W/T/L vs main |
 |---|---:|---:|---:|---:|
 | ODE-DuffingVdP-8D | 0.0458 | 0.0268 | 0.0370 | 5/0/5 |
 | NoisyHartmann6 (σ = 0.1) | −3.0612 | −2.9977 | −3.0326 | 5/0/5 |
@@ -99,7 +99,7 @@ pr2392 and rl5915 run in sparse mode, where the kept code is identical to main. 
 
 - `results/ab-cvrp-tsp-main-vs-v9.jsonl`: CVRP and TSP, main vs V9 as delivered.
 - `results/ab-tsp-ablation.jsonl`: TSP ablation, 4 variants.
-- `results/hard-bo-<variant>.jsonl`: BayesOpt rows of the hard suite per variant. The main rows are in `../v8_2_hard_quality/hard_results.jsonl` as of `2c5d37c`; that file now holds the V9.0 reference run.
-- `results/realistic-<variant>.jsonl`: BBO and constrained tracks of the realistic suite per variant. The main rows are in `../realistic/results.jsonl`.
+- `results/hard-bo-<variant>.jsonl`: BayesOpt rows of the hard suite per variant. The main rows are in `../v8_2_hard_quality/hard_results.jsonl` as of `2c5d37c`; that reference is preserved.
+- `results/realistic-<variant>.jsonl`: BBO and constrained tracks of the realistic suite per variant. The historical main rows are in PR #13. They include under-budget trials. Use the new Linux files for strict paired analysis.
 - `ab_one.py`, `ab_pool.py`, `ab_report.py`: equal-time A/B runner and report. They need `benchmarks/realistic/run.py` and the instances it fetches.
 - `hard_cmp.py`, `real_cmp.py`: per-variant comparison tables.

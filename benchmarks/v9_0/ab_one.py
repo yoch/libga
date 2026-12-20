@@ -22,5 +22,5 @@ else:
     sol = s.decoded_solution()
     score = R.cvrp_cost(coords, dem, cap, [[int(v) for v in r] for r in sol["routes"]])
     ref = R.CVRP_BKS[inst]
-print(json.dumps(dict(kind=kind, inst=inst, seed=seed, sec=sec, score=score,
+print(json.dumps(dict(headers_digest=libga.__headers_digest__, kind=kind, inst=inst, seed=seed, sec=sec, score=score,
                       gap_pct=100.0 * (score - ref) / ref, build_s=build, wall_s=time.perf_counter() - t0)))

@@ -16,10 +16,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.environ.get("LIBGA_REALISTIC_DIR", os.path.join(HERE, "..", "realistic"))  # benchmarks/realistic (run.py)
 DATA = os.environ["LIBGA_DATA_DIR"]  # directory holding tsplib/ and cvrplib/ (see benchmarks/realistic/fetch_instances.py)
 PY = os.environ.get("LIBGA_PYTHON", sys.executable)  # interpreter with numpy; each variant's libga comes from its PYTHONPATH
+# Check the actual import, including fallback to a system installation.
+digests = {v: subprocess.check_output(
+    [PY, "-c", "import libga; print(libga.__headers_digest__)"],
+    env=dict(os.environ, PYTHONPATH=path), text=True).strip()
+    for v, path in variants.items()}
+if len(set(digests.values())) != len(variants):
+    raise ValueError("two variants use identical libga headers")
 done = set()
 if os.path.exists(out):
     for l in open(out):
-        r = json.loads(l); done.add((r["variant"], r["kind"], r["inst"], r["seed"], r["sec"]))
+        r = json.loads(l)
+        key = r["variant"], r["kind"], r["inst"], r["seed"], r["sec"]
+        if r["variant"] in variants and r.get("headers_digest") != digests[r["variant"]]:
+            raise ValueError(f"stale build for {key}")
+        if "error" in r or key in done:
+            raise ValueError(f"invalid prior run {key}")
+        done.add(key)
 jobs = [(v, k, n, s, float(t)) for (k, n, t), s, v in itertools.product(specs, seeds, variants)
         if (v, k, n, s, float(t)) not in done]
 def go(j):
@@ -28,9 +41,13 @@ def go(j):
     p = subprocess.run([PY, os.path.join(HERE, "ab_one.py"), BENCH, DATA, k, n, str(s), str(t)],
                        env=env, capture_output=True, text=True)
     if p.returncode:
-        return dict(variant=v, kind=k, inst=n, seed=s, sec=t, error=p.stderr[-2000:])
-    r = json.loads(p.stdout.strip().splitlines()[-1]); r["variant"] = v; return r
+        raise RuntimeError(f"{j}: {p.stderr[-2000:]}")
+    r = json.loads(p.stdout.strip().splitlines()[-1])
+    if r["headers_digest"] != digests[v]:
+        raise ValueError(f"unexpected build for {j}")
+    r["variant"] = v
+    return r
 with ThreadPoolExecutor(workers) as ex, open(out, "a") as f:
     for r in ex.map(go, jobs):
         f.write(json.dumps(r) + "\n"); f.flush()
-        print(r.get("variant"), r.get("inst"), r.get("seed"), r.get("gap_pct", r.get("error")), flush=True)
+        print(r.get("variant"), r.get("inst"), r.get("seed"), r["gap_pct"], flush=True)
