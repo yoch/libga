@@ -112,6 +112,7 @@ jobs:
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v7/qual.cpp -o build/v7_qual -pthread
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV80A_OPT benchmarks/v8_0a/qual.cpp -o build/v8_0a_qual -pthread
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV80B_OPT benchmarks/v8_0b/qual.cpp -o build/v8_0b_qual -pthread
+          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v8_2_hard_quality/hard_bench.cpp -o build/hard_bench -pthread
           python3 benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 tests/test_report_integrity.py

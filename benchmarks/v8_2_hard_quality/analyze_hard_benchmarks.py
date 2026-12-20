@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze Libga V8.2 Hard, Quality-First Benchmark Suite results and generate REPORT-V8-2-HARD-QUALITY.md."""
+"""Analyze Libga hard, quality-first benchmark suite results (hard_bench.cpp) and generate a Markdown report."""
 import json
 import math
 import statistics
@@ -37,7 +37,7 @@ def fmt_num(x):
 
 def main():
     in_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("hard_results.jsonl")
-    out_md = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("REPORT-V8-2-HARD-QUALITY.md")
+    out_md = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("REPORT-HARD-QUALITY.md")
     rows = [json.loads(line) for line in in_path.read_text().splitlines() if line.strip()]
 
     by_track = defaultdict(list)
@@ -45,20 +45,22 @@ def main():
         by_track[r["track"]].append(r)
 
     md = []
-    md.append("# Libga V8.2 — Rapport de Benchmarks Difficiles Orientés Qualité & Évaluations Coûteuses\n")
+    md.append("# Libga — Hard, Quality-First and Expensive-Evaluation Benchmark Report\n")
+    if len(sys.argv) > 3:
+        md.append(sys.argv[3].strip() + "\n")
     md.append(
-        "Cette suite complète les benchmarks historiques (souvent centrés sur la vitesse brute sur des fonctions peu coûteuses) "
-        "en mettant l'**efficacité d'échantillonnage (sample efficiency)** et la **qualité de solution** au premier plan :\n"
-        "- **Track 1A** : Boîte noire continue difficile à budget très serré (100–250 évaluations, 9 seeds), incluant une simulation physique RK4 réelle (`ODE-DuffingVdP-8D`), un hybride tourné CEC-12D, un Rosenbrock tourné 20D, et Hartmann-6 bruité ($\\sigma=0.05$, évalué sur la vraie fonction sans bruit).\n"
-        "- **Track 1B** : Non-séparable 30D à budget moyen (5 000 évaluations, 7 seeds) : `LShade` vs `SepCmaEs` vs `CovCmaEs` vs `CovCmaEs+Powell`.\n"
-        "- **Track 2** : Optimisation contrainte stricte (`WeldedBeam-4D`, `NarrowCorridor-8D`) et multi-objectif non-convexe déconnecté (`RotZDT3-10D`) à budget serré (120–160 évaluations, 9 seeds).\n"
-        "- **Track 3** : Combinatoire structuré difficile à temps égal (0,40 s, 7 seeds) : PW-MaxSAT modulaire frustré (500 vars), QAP structuré sur grille (60) et asymétrique réel (50), TSP fortement clusterisé (1 000 avec borne Held-Karp prouvée, et 2 200 villes).\n"
+        "This suite complements the historical benchmarks (mostly raw speed on cheap functions) by putting "
+        "**sample efficiency** and **solution quality** first:\n"
+        "- **Track 1A**: hard continuous black-box problems under very tight budgets (100–250 evaluations, 9 seeds), including a real RK4 physics simulation (`ODE-DuffingVdP-8D`), a rotated CEC-style hybrid (12D), a rotated Rosenbrock (20D), and noisy Hartmann-6 ($\\sigma=0.05$ and $0.10$, scored on the true noiseless function).\n"
+        "- **Track 1B**: non-separable 30D problems at a medium budget (5,000 evaluations, 7 seeds): `LShade` vs `SepCmaEs` vs `CovCmaEs` vs `CovCmaEs+Powell`.\n"
+        "- **Track 2**: tightly constrained (`WeldedBeam-4D`, `NarrowCorridor-8D`) and disconnected non-convex multi-objective (`RotZDT3-10D`) problems under tight budgets (120–160 evaluations, 9 seeds).\n"
+        "- **Track 3**: hard structured combinatorial problems at equal wall-clock time (0.40 s, 7 seeds): frustrated modular partial weighted MAX-SAT (500 vars), grid-structured QAP (60) and asymmetric real-valued QAP (50), strongly clustered TSP (1,000 cities with a proven Held-Karp lower bound, and 2,200 cities).\n"
     )
 
     # ------------------------------------------------------------------
     # TRACK 1A
     # ------------------------------------------------------------------
-    md.append("## Track 1A — Boîte Noire Continue Coûteuse (Budget Fixe 100–250 Évals, 9 Seeds)\n")
+    md.append("## Track 1A — Expensive Continuous Black-Box (Fixed Budget 100–250 Evals, 9 Seeds)\n")
     t1a = by_track["track1a_expensive"]
     probs_1a = list(dict.fromkeys(r["problem"] for r in t1a))
     solvers_1a = list(dict.fromkeys(r["solver"] for r in t1a))
@@ -66,8 +68,8 @@ def main():
     for prob in probs_1a:
         pr = [r for r in t1a if r["problem"] == prob]
         budget = pr[0]["budget_evals"]
-        md.append(f"### {prob} (budget = {budget} évals, 9 seeds)\n")
-        md.append("| Solveur | Médiane (↓) | IQR [Q25 ; Q75] | Meilleur | Anytime @50% | Temps moteur (ms) | Part moteur @ $t_{eval}=10\\text{ ms}$ | Part moteur @ $t_{eval}=100\\text{ ms}$ |")
+        md.append(f"### {prob} (budget = {budget} evals, 9 seeds)\n")
+        md.append("| Solver | Median (↓) | IQR [Q25 ; Q75] | Best | Anytime @50% | Wall time (ms) | Solver share @ $t_{eval}=10\\text{ ms}$ | Solver share @ $t_{eval}=100\\text{ ms}$ |")
         md.append("|---|---:|---:|---:|---:|---:|---:|---:|")
 
         # Rank by median score
@@ -100,12 +102,12 @@ def main():
     # ------------------------------------------------------------------
     # TRACK 1B
     # ------------------------------------------------------------------
-    md.append("## Track 1B — Non-Séparable 30D à Budget Moyen (5 000 Évals, 7 Seeds)\n")
+    md.append("## Track 1B — Non-Separable 30D, Medium Budget (5,000 Evals, 7 Seeds)\n")
     t1b = by_track["track1b_nonsep30d"]
     for prob in list(dict.fromkeys(r["problem"] for r in t1b)):
         pr = [r for r in t1b if r["problem"] == prob]
-        md.append(f"### {prob} (5 000 évals, 7 seeds)\n")
-        md.append("| Solveur | Médiane (↓) | IQR [Q25 ; Q75] | Meilleur | Anytime @50% | Temps (ms) |")
+        md.append(f"### {prob} (5,000 evals, 7 seeds)\n")
+        md.append("| Solver | Median (↓) | IQR [Q25 ; Q75] | Best | Anytime @50% | Time (ms) |")
         md.append("|---|---:|---:|---:|---:|---:|")
         sols = list(dict.fromkeys(r["solver"] for r in pr))
         rows_s = []
@@ -125,10 +127,10 @@ def main():
     # ------------------------------------------------------------------
     # TRACK 2: CONSTRAINED & MULTI-OBJECTIVE
     # ------------------------------------------------------------------
-    md.append("## Track 2 — Optimisation Contrainte & Multi-Objectif Coûteuse (120–160 Évals, 9 Seeds)\n")
+    md.append("## Track 2 — Expensive Constrained & Multi-Objective Optimization (120–160 Evals, 9 Seeds)\n")
     t2c = by_track["track2_constrained"]
-    md.append("### Problèmes Contraints (Taux de Faisabilité & Qualité Faisable)\n")
-    md.append("| Problème | Budget | Solveur | Faisabilité | Médiane faisable (↓) | IQR faisable | Meilleur faisable | Temps moteur (ms) |")
+    md.append("### Constrained Problems (Feasibility Rate & Feasible Quality)\n")
+    md.append("| Problem | Budget | Solver | Feasible | Feasible median (↓) | Feasible IQR | Best feasible | Wall time (ms) |")
     md.append("|---|---:|---|---:|---:|---:|---:|---:|")
     for prob in list(dict.fromkeys(r["problem"] for r in t2c)):
         pr = [r for r in t2c if r["problem"] == prob]
@@ -147,8 +149,8 @@ def main():
     md.append("")
 
     t2m = by_track["track2_mo"]
-    md.append("### Problème Multi-Objectif Non-Convexe Déconnecté : RotZDT3-10D (160 Évals, 9 Seeds)\n")
-    md.append("| Solveur | Hypervolume médian (↑) | IQR [Q25 ; Q75] | Meilleur HV | Temps moteur (ms) | Part moteur @ $t_{eval}=100\\text{ ms}$ |")
+    md.append("### Disconnected Non-Convex Multi-Objective Problem: RotZDT3-10D (160 Evals, 9 Seeds)\n")
+    md.append("| Solver | Median hypervolume (↑) | IQR [Q25 ; Q75] | Best HV | Wall time (ms) | Solver share @ $t_{eval}=100\\text{ ms}$ |")
     md.append("|---|---:|---:|---:|---:|---:|")
     for sol in list(dict.fromkeys(r["solver"] for r in t2m)):
         sr = [r for r in t2m if r["solver"] == sol]
@@ -164,7 +166,7 @@ def main():
     # ------------------------------------------------------------------
     # TRACK 3: HARD COMBINATORIAL
     # ------------------------------------------------------------------
-    md.append("## Track 3 — Combinatoire Structuré Difficile (Qualité à Temps Égal 0,40 s, 7 Seeds)\n")
+    md.append("## Track 3 — Hard Structured Combinatorial (Quality at Equal Time 0.40 s, 7 Seeds)\n")
     t3 = by_track["track3_combinatorial"]
     for prob in list(dict.fromkeys(r["problem"] for r in t3)):
         pr = [r for r in t3 if r["problem"] == prob]
@@ -172,9 +174,9 @@ def main():
         hk_lb = pr[0].get("hk_lb", 0.0)
         has_feas = "feasible" in pr[0]
         extra_hdr = " | Gap vs HK LB" if hk_lb > 0 else " | Gap vs Best"
-        feas_hdr = " | Faisabilité" if has_feas else ""
-        md.append(f"### {prob} (0,40 s/run, 7 seeds{f', HK LB prouvée = {hk_lb:.1f}' if hk_lb > 0 else ''})\n")
-        md.append(f"| Solveur{feas_hdr} | Médiane (↓) | IQR [Q25 ; Q75] | Meilleur{extra_hdr} | Work médian |")
+        feas_hdr = " | Feasible" if has_feas else ""
+        md.append(f"### {prob} (0.40 s/run, 7 seeds{f', proven HK LB = {hk_lb:.1f}' if hk_lb > 0 else ''})\n")
+        md.append(f"| Solver{feas_hdr} | Median (↓) | IQR [Q25 ; Q75] | Best{extra_hdr} | Median work |")
         md.append(f"|---{'|---:' if has_feas else ''}|---:|---:|---:|---:|---:|")
 
         sols = list(dict.fromkeys(r["solver"] for r in pr))
