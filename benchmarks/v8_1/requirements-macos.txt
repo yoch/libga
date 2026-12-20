@@ -1,0 +1,13 @@
+# Direct dependencies of the macOS arm64 reference run (Apple Silicon, AppleClang 21, CPython 3.12.16).
+build==1.6.1
+cmake==4.5.1
+nanobind==3.1.0
+ninja==1.13.2
+scikit-build-core==1.2.1
+numpy==2.5.5
+scipy==1.18.1
+optuna==5.1.0
+greenlet==3.5.5
+cmaes==0.13.1
+ortools==9.15.6755
+torch==2.15.0

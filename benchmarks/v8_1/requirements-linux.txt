@@ -1,4 +1,4 @@
-# Direct dependencies of the Linux x86-64 reference run (CPython 3.12.16).
+# Direct dependencies of the external Linux x86-64 indicator run (CPython 3.12.16, GCC 14). The reference run is macOS arm64: see requirements-macos.txt.
 # Install the CPU build of torch first, as described in README.md.
 build==1.6.1
 cmake==4.5.1
