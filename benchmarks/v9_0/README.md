@@ -2,6 +2,8 @@
 
 The [Linux rerun](linux/README.md) compares the reviewed code against main and external solvers. The tables below document the earlier Apple M5 Pro ablations (macOS 27.2.1, Apple clang 21, `-O3`, 2026-12-20). The historical `noL` experiment included unconstrained polish. The final code keeps only constrained polish.
 
+The hard reference (`../v8_2_hard_quality`) was regenerated on the Apple M5 Pro for the final code (`include/` at `2e6bc096`). In the fixed-budget tracks only the `ConstrainedBayesOpt` rows differ from main: 11 wins, 108 ties and 7 losses over 126 paired trials (WeldedBeam-4D median 1.7674 → 1.7581, NarrowCorridor-8D 3.2319 → 3.2325). Track 3 runs at equal wall time; the Held-Karp fix raises the proven lower bound of Hard-TSP-Clustered1000 from 63,039.6 to 64,152.3.
+
 ## Outcome
 
 | Patch | Decision | Why |
@@ -99,7 +101,7 @@ pr2392 and rl5915 run in sparse mode, where the kept code is identical to main. 
 
 - `results/ab-cvrp-tsp-main-vs-v9.jsonl`: CVRP and TSP, main vs V9 as delivered.
 - `results/ab-tsp-ablation.jsonl`: TSP ablation, 4 variants.
-- `results/hard-bo-<variant>.jsonl`: BayesOpt rows of the hard suite per variant. The main rows are in `../v8_2_hard_quality/hard_results.jsonl` as of `2c5d37c`; that reference is preserved.
+- `results/hard-bo-<variant>.jsonl`: BayesOpt rows of the hard suite per variant. The main rows are in `../v8_2_hard_quality/hard_results.jsonl` as of `2c5d37c` (git history).
 - `results/realistic-<variant>.jsonl`: BBO and constrained tracks of the realistic suite per variant. The historical main rows are in PR #13. They include under-budget trials. Use the new Linux files for strict paired analysis.
 - `ab_one.py`, `ab_pool.py`, `ab_report.py`: equal-time A/B runner and report. They need `benchmarks/realistic/run.py` and the instances it fetches.
 - `hard_cmp.py`, `real_cmp.py`: per-variant comparison tables.
