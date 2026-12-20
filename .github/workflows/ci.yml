@@ -111,6 +111,7 @@ jobs:
           python3 tests/validate.py --build build --standalone build/standalone_tsp --output build/validation.json
           python3 tools/verify_frozen_reports.py
           python3 -O tools/verify_frozen_reports.py
+          python3 -O benchmarks/v9_0/test_comparisons.py
           # The benchmark programs only need to compile; build them concurrently (4 vCPU).
           printf '%s\n' \
             "benchmarks/v6_1/qual.cpp build/v6_1_qual" \
