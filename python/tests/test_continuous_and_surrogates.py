@@ -226,3 +226,30 @@ def test_map_elites_qd_archive():
     )
     me_max.run(libga.Budget(50))
     assert me_max.has_best and me_max.best_score <= 0.0
+
+
+def test_sbx_only_disables_de_and_preserves_initial_design():
+    cfg = libga.SurrogateMoeadConfig()
+    assert not cfg.sbx_only
+    cfg.pre_candidates = 1
+    cfg.max_replacements = 1
+
+    def trace(sbx, factor):
+        cfg.sbx_only = sbx
+        cfg.de_f = factor
+        points = []
+
+        def objective(x):
+            points.append(np.array(x, copy=True))
+            return [x[0], x[1], np.sum((x - 0.5) ** 2)]
+
+        solver = libga.SurrogateMoeaD(objective, np.zeros(8), np.ones(8),
+                                     num_objectives=3, seed=91, config=cfg)
+        solver.run(libga.Budget(48))
+        return np.asarray(points)
+
+    default = trace(False, 0.5)
+    sbx = trace(True, 0.5)
+    np.testing.assert_array_equal(sbx[:cfg.subproblems], default[:cfg.subproblems])
+    assert not np.array_equal(sbx, default)
+    np.testing.assert_array_equal(sbx, trace(True, 0.9))

@@ -2427,6 +2427,58 @@ static void v9_0_algorithmic_tests() {
     }
 }
 
+static void surrogate_sbx_tests() {
+    struct Dtlz1Scaled {
+        double scale = 1.0;
+        std::size_t size() const noexcept { return 8; }
+        std::size_t num_objectives() const noexcept { return 3; }
+        double lower(std::size_t) const noexcept { return 0.0; }
+        double upper(std::size_t) const noexcept { return 1.0; }
+        void evaluate_multi(ga::View<const double> x, ga::View<double> out) const noexcept {
+            double g = 0.0;
+            for (std::size_t i = 2; i < 8; ++i) {
+                const double d = x[i] - 0.5;
+                g += d * d - std::cos(20.0 * 3.14159265358979323846 * d);
+            }
+            g = 100.0 * (6.0 + g);
+            out[0] = scale * 0.5 * (1.0 + g) * x[0] * x[1];
+            out[1] = scale * 0.5 * (1.0 + g) * x[0] * (1.0 - x[1]);
+            out[2] = scale * 0.5 * (1.0 + g) * (1.0 - x[0]);
+        }
+    };
+    Dtlz1Scaled p_full{1.0}, p_chunk{1.0}, p_tiny{1e-60}, p_huge{1e60};
+    ga::surrogate::SurrogateMoeadConfig cfg;
+    cfg.sbx_only = true;
+    ga::surrogate::SurrogateMoeaD<Dtlz1Scaled> s_full(p_full, 9102, cfg), s_chunk(p_chunk, 9102, cfg);
+    ga::Budget b_full(120);
+    const auto a0 = ga::alloc::current();
+    s_full.run(b_full);
+    CHECK(ga::alloc::current() == a0);
+    ga::Budget b1(17), b2(42), b3(61);
+    s_chunk.run(b1); s_chunk.run(b2); s_chunk.run(b3);
+    CHECK(s_full.evaluations == 120 && s_chunk.evaluations == 120);
+    for (std::size_t j = 0; j < 3; ++j)
+        CHECK(s_full.ideal()[j] == s_chunk.ideal()[j]);
+
+    CHECK(s_full.population_size() == s_chunk.population_size());
+    for (std::size_t i = 0; i < s_full.population_size(); ++i) {
+        for (std::size_t d = 0; d < 8; ++d)
+            CHECK(s_full.individual(i)[d] == s_chunk.individual(i)[d]);
+        for (std::size_t j = 0; j < 3; ++j)
+            CHECK(s_full.objectives(i)[j] == s_chunk.objectives(i)[j]);
+    }
+
+    ga::surrogate::SurrogateMoeaD<Dtlz1Scaled> s_tiny(p_tiny, 9103, cfg), s_huge(p_huge, 9103, cfg);
+    ga::Budget bt(80), bh(80);
+    s_tiny.run(bt); s_huge.run(bh);
+    for (std::size_t j = 0; j < 3; ++j) {
+        const double r_tiny = s_tiny.ideal()[j] / 1e-60;
+        const double r_huge = s_huge.ideal()[j] / 1e60;
+        CHECK(std::isfinite(r_tiny) && std::isfinite(r_huge));
+        CHECK(std::abs(r_tiny - r_huge) <= 1e-9 * std::max(1.0, std::abs(r_tiny)));
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -2451,6 +2503,7 @@ int main() {
         v8_2_parallel_island_tests();
         v8_3_quality_tests();
         v9_0_algorithmic_tests();
+        surrogate_sbx_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';

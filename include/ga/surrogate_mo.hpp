@@ -28,6 +28,7 @@ struct SurrogateMoeadConfig {
     bool refit_on_improvement = true;   // Also refit immediately when an ideal-point objective improves
     bool use_surrogate_screening = true;// true => GP LCB Tchebycheff screening; false => random pick among pre_candidates (E01 ablation)
     std::size_t ard_refit_interval = 8; // Hold ARD lengthscales up to K non-improving samples for O(M^2) incremental Cholesky
+    bool sbx_only = false;              // Two sampled parents, no DE or forced mutation coordinate
 };
 
 // Surrogate-Assisted MOEA/D (SA-MOEA/D): combines normalized MOEA/D Tchebycheff decomposition with M independent
@@ -316,8 +317,8 @@ public:
                     const double* x1 = pop_x_.data() + p1 * n_;
                     const double* x2 = pop_x_.data() + p2 * n_;
 
-                    const std::size_t j_rand = rng_.index(n_);
-                    const bool use_de = (n_trials == 1) ? ((evaluations & 1u) == 0u) : ((tc & 1u) == 0u);
+                    const std::size_t j_rand = cfg_.sbx_only ? n_ : rng_.index(n_);
+                    const bool use_de = !cfg_.sbx_only && ((n_trials == 1 ? evaluations : tc) & 1u) == 0u;
                     if (use_de) {
                         const double F = cfg_.de_f * (0.7 + 0.6 * rng_.unit());
                         for (std::size_t d = 0; d < n_; ++d) {
@@ -336,14 +337,17 @@ public:
                             dst[d] = real::safe_lerp(lo, hi, real::clamp_box(u_val, 0.0, 1.0));
                         }
                     } else {
+                        const double* parent_a = cfg_.sbx_only ? x1 : xi;
+                        const double* parent_b = cfg_.sbx_only ? x2 : x1;
+                        const double crossover = cfg_.sbx_only ? 0.5 : 0.9;
                         const double p_mut = std::max(cfg_.mut_prob, 1.0 / double(n_));
                         for (std::size_t d = 0; d < n_; ++d) {
                             const double lo = problem_.lower(d), hi = problem_.upper(d);
                             const double span = hi - lo;
-                            const double ui = real::clamp_box((xi[d] - lo) / span, 0.0, 1.0);
-                            const double u1 = real::clamp_box((x1[d] - lo) / span, 0.0, 1.0);
+                            const double ui = real::clamp_box((parent_a[d] - lo) / span, 0.0, 1.0);
+                            const double u1 = real::clamp_box((parent_b[d] - lo) / span, 0.0, 1.0);
                             double u_val = ui;
-                            if (rng_.unit() < 0.9) {
+                            if (rng_.unit() < crossover) {
                                 const double u = rng_.unit();
                                 const double beta = (u <= 0.5)
                                     ? std::pow(2.0 * u, 1.0 / 16.0)
