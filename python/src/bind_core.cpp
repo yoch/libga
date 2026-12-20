@@ -102,15 +102,10 @@ void bind_core(nb::module_& m) {
             return std::make_unique<PyBudget>(b.slice(limit, seconds));
         }, nb::arg("limit"), nb::arg("seconds"),
            "Create a combined work-limit and cooperative wall-clock time budget.")
-        .def_prop_rw("work",
-            [](const PyBudget& b) {
-                ScopedBusyGuard g(b.busy, "Budget is currently in use by an active solver call");
-                return b.inner.work;
-            },
-            [](PyBudget& b, std::uint64_t w) {
-                ScopedBusyGuard g(b.busy, "Budget is currently in use by an active solver call");
-                b.inner.work = w;
-            })
+        .def_prop_ro("work", [](const PyBudget& b) {
+            ScopedBusyGuard g(b.busy, "Budget is currently in use by an active solver call");
+            return b.inner.work;
+        }, "Consumed work units. Create a new budget to restart.")
         .def_prop_ro("limit", [](const PyBudget& b) {
             ScopedBusyGuard g(b.busy, "Budget is currently in use by an active solver call");
             return b.inner.limit();

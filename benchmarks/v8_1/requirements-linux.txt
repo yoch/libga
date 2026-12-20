@@ -1,0 +1,14 @@
+# Direct dependencies of the Linux x86-64 reference run (CPython 3.12.16).
+# Install the CPU build of torch first, as described in README.md.
+build==1.6.1
+cmake==4.5.1
+nanobind==3.1.0
+ninja==1.13.2
+scikit-build-core==1.2.1
+numpy==2.3.5
+scipy==1.17.0
+optuna==5.1.0
+greenlet==3.5.5
+cmaes==0.13.1
+ortools==9.15.6755
+torch==2.16.0+cpu

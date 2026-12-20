@@ -213,6 +213,10 @@ For heterogeneous external evaluators (e.g., variable-latency simulations or rem
 pip install .
 ```
 
+The build requires nanobind 3.1.0 or newer. `Budget.work` is read-only. Create a fresh budget to restart or use `slice` and `absorb` to share a work limit.
+
+`MaxSatSolver.from_maxcut` requires distinct, zero-based vertices in range and finite positive edge weights. The native reduction uses half-weights in binary64. Integer inputs that would lose precision during conversion raise `ValueError`. For an edgeless `GcpSolver` graph pass `[]` or an integer array of shape `(0, 2)`.
+
 ### Quick examples
 
 ```python
@@ -246,15 +250,26 @@ All engines (`LShade`, `SepCmaEs`, `BayesOpt`, `SurrogateLShade`, `SurrogateSepC
 
 ## Performance Highlights
 
+### Reproduce the V8.1 reference campaign
+
+Run from the repository root on Linux x86-64 with CPython 3.12, GCC and an empty virtual environment. The reference run used Python 3.12.16. The requirements file pins direct dependencies. Timings vary by machine.
+
+```sh
+python3.12 -m venv /tmp/libga-v81
+. /tmp/libga-v81/bin/activate
+python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.16.0+cpu'
+python -m pip install -r benchmarks/v8_1/requirements-linux.txt
+export CC=gcc CXX=g++ CMAKE_BUILD_PARALLEL_LEVEL=3
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python benchmarks/v8_1/report.py --run
+python -O benchmarks/v8_1/report.py --check --check-md
+```
+
+`--run` builds the sdist and wheel using the environment's build tools, loads the wheel from a temporary directory and replaces the V8.1 results and report after verification. It leaves existing libga installations untouched. To verify committed results without rebuilding, run only the final command with standard-library Python. For exploratory runs, `pip install '.[bench]'` installs the benchmark and build dependencies without pinning reference versions.
+
 Full reproducible benchmark campaigns and integrity reports live in `docs/`:
 
-- **Python Bindings vs SciPy, Optuna & OR-Tools (V8.1, [Report](docs/REPORT-V8-1.md))**:
-  - **Low-Budget Surrogate / Bayesian Optimization (`100` evals, 10 seeds)**: `libga.BayesOpt` (built at `-O3` via `NOMINSIZE`) exhibits **~185×–340× lower optimizer/acquisition overhead** than Optuna's PyTorch `GPSampler` on fast synthetic objectives (`7.4–8.8 ms` vs `1,464–3,013 ms`; on multi-second external simulations, end-to-end wall time is bounded by the objective evaluation cost) while matching `hartmann6` (`-3.3099` vs `-3.3197`, tighter IQR `0.0276` vs `0.1187`), leading on `ackley10` (`2.4812` vs `2.8858`), and beating `GPSampler` by **2.9×** on `rosenbrock10` (`17.07` vs `50.11`, Optuna `TPESampler` `94.91`, SciPy DE `454.89`).
-  - **Derivative-Free Continuous (`2,000` evals, 10 seeds)**: `libga.LShade` / `libga.SepCmaEs` finish in `2.4–2.7 ms` (**~5–7× faster** than SciPy DE/DA, **~210–235× faster** than Optuna `CmaEsSampler`); `libga.SepCmaEs` reaches `0.0000` on `ackley10` while SciPy `dual_annealing` (with local L-BFGS-B) leads on smooth `rosenbrock10` (`0.0000`) and `rastrigin10` (`3.98` vs `13.93`).
-  - **Constrained Engineering (`150` evals, 10 seeds)**: `libga.ConstrainedBayesOpt` achieves `10/10` feasible solutions on all 4 problems (`50.5–141.0 ms`) and beats both Optuna constrained `TPESampler` and SciPy `differential_evolution(NonlinearConstraint)` on `spring` (`0.0127` vs `0.0397` / `0.0216`), `vessel` (`6240.5` vs `12954` / `13619`), and `beam` (`1.8337` vs `2.3486` / `3.1610`), while `scipy_de_cons` (`-0.0956`) and `libga.ConstrainedLShade` (`-0.0907`, `0.3 ms`) lead on sinusoidal `g08`.
-  - **Multi-Objective (`150` evals, 10 seeds)**: `libga.SurrogateMoeaD` achieves **8.1× higher all-evaluated Hypervolume** than Optuna `NSGAIISampler` on `zdt1_6d` (`0.3355` vs `0.0414`) and `5.4264` vs `5.1613` on `dtlz2_6d` while running **~2.3× faster** (`6.4–6.6 ms` vs `14.9 ms`).
-  - **Combinatorial Routing vs Native-Matrix OR-Tools GLS (`PATH_CHEAPEST_ARC + GUIDED_LOCAL_SEARCH`, 5 runs/cell)**: compared against this standard native-matrix OR-Tools GLS configuration at sub-second budgets (`0.15–0.50 s`, zero Python callbacks during search), `libga.TspSolver` hits the exact TSPLIB global optimum on all 4 TSPLIB instances (`kroA100`, `ch150`, `pr226`, `a280`) within `0.15 s` and leads on `10/10` cells for both 1-island and 3-island (`-0.12%` to `-5.76%`, cooperative deadline overshoot `<= 0.017 ms` vs `0.612 ms` for OR-Tools), and `libga.VrpTwSolver` leads on `4/4` Solomon VRPTW cells (`-0.83%` to `-3.35%`, `5/5` exact float64 feasibility, max deadline overshoot `0.028 ms` vs `38.2 ms` for OR-Tools VRPTW).
-  - **Bit-Exact Trajectory Parity, Witness-Verified Equal-Work GIL Scaling & Sweep-Verified Async Python**: C++ vs Python matches **100% of evaluated points and scores in exact order** (`2000/2000` on `LShade/ackley10` and `100/100` on `BayesOpt/hartmann6`, `0.00e+00` max coordinate and score diff; warmed 15-rep end-to-end delta `+0.79 µs/eval` on `LShade` and `+2.18 µs/eval` on `BayesOpt`, the latter within run-to-run timing noise); 4 Python threads running `TspSolver(a280, Budget(10,000,000))` execute bit-identical `Budget.work`, evolutionary `Stats`, 280-city tours (`2579.0`), and trajectory SHA-256 fingerprints at **`3.62×` equal-work speedup** (`321.6 ms -> 88.8 ms`, `90.6%` of the 4-thread ceiling); sweep-line verified Python `ThreadPoolExecutor` async token `BatchBayesOpt` (`max_active_workers <= 4`, unclamped utilization, exact `ProposalToken`/`try_tell()` completed vs integrated tracking) achieves **`2.24×` throughput** (`65.0` vs `29.0` completed `<= 120 ms`, `65.0` vs `28.0` GP-integrated, `93.6%` vs `41.5%` `[0, T]` utilization).
+- **Python bindings vs SciPy, Optuna and OR-Tools** ([V8.1 report](docs/REPORT-V8-1.md)). The Linux x86-64 campaign covers Bayesian, continuous, constrained and multi-objective optimization, routing, and Python overhead. Suite 6 records the C++ and Python coordinates separately. The GIL comparison checks final-state fingerprints, work, statistics and tours. The asynchronous comparison counts jobs completed within 120 ms separately from observations integrated into the model.
 
 - **Large-scale TSP (up to 15,000 cities)**: the adaptive sparse k-NN builder (contiguous uniform spatial grid on balanced clouds, flat-array 2D KD-tree on clustered/collinear/anisotropic/outlier clouds, and $O(N \cdot k)$ exact coincident fast-path) uses **31.5 MiB RSS** at 15,000 cities (less than the 36.3 MiB dense matrix at 2,000 cities), builds in **0.22–14.79 ms** across all 6 distributions (`uniform` **11.54 ms** / `1.02×`, `clustered` **14.79 ms** / `2.54×`, `collinear` **6.96 ms** / `3.91×`, `anisotropic` **8.97 ms** / `36.8×`, `coincident` **0.22 ms** / `856×`, `single_outlier` **14.78 ms** / `17.6×` vs V6.1), and improves on multi-start Lin-Kernighan by **+1.38%** at 2,500 cities and **+0.74%** at 4,000 cities.
 - **VRPTW (Solomon)**: a deterministic content-verified 4-way Split cache (95.4%–97.3% hit rate, exact fixed-work equivalence) delivers **1.80×–2.02×** full paired throughput (**14.0×** no-LS) and achieves **5/5 feasible solutions** on `solomon50` (857.6) and `solomon100` (mean **1,519.3**).
@@ -279,7 +294,7 @@ Detailed campaign reports: [V8.1](docs/REPORT-V8-1.md) · [V8.0b](docs/REPORT-V8
 
 ## Testing, Sanitizers, and Verification
 
-CI runs 9 Linux jobs on every push and pull request under `-Werror`: 5 pure C++17 jobs — Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` multi-consumer smoke test compiling [`examples/async_coordinator.cpp`](examples/async_coordinator.cpp), `--verify-git-ref`, autonomous frozen historical authentication, live V8.0b & V8.1 report verification, and 246 integrity mutations + 17 positive tests), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast) — plus 4 isolated Linux Python jobs (Python 3.10, 3.12 & 3.13 GCC `-Werror` sdist + wheel provenance round-trip + `pytest`, and a dedicated Python 3.12 `UBSan` `-fsanitize=undefined` fail-fast job). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
+CI runs 10 Linux jobs on every push and pull request under `-Werror`: 5 pure C++17 jobs — Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` multi-consumer smoke test compiling [`examples/async_coordinator.cpp`](examples/async_coordinator.cpp), `--verify-git-ref`, autonomous frozen historical authentication, live V8.0b & V8.1 report verification, and 255 integrity mutations + 17 positive tests), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast) — plus 5 isolated Linux Python jobs (Python 3.10, 3.12 & 3.13 GCC `-Werror` sdist + wheel provenance round-trip + `pytest`, a minimum-nanobind build, and a dedicated Python 3.12 `UBSan` `-fsanitize=undefined` fail-fast job). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
 
 ```sh
 # 1. Fail-fast AddressSanitizer + UndefinedBehaviorSanitizer build
@@ -293,7 +308,7 @@ python3 -O benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --c
 python3 -O benchmarks/v8_1/report.py --check --check-md
 python3 -O tools/verify_frozen_reports.py
 python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check
-python3 -O tests/test_report_integrity.py   # 246 tampering mutations rejected + 17 positive acceptance tests
+python3 -O tests/test_report_integrity.py   # 255 tampering mutations rejected + 17 positive acceptance tests
 ```
 
 ---

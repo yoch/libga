@@ -41,10 +41,14 @@ def test_budget_primitives():
     assert b.remaining == 50
     s = b.slice(15)
     assert s.limit == 15
-    s.work = 12
+    libga.LShade(sphere, [-1.0, -1.0], [1.0, 1.0]).run(s)
+    assert s.stopped()
+    with pytest.raises(AttributeError):
+        s.work = 0
+    assert s.remaining == 0
     b.absorb(s)
-    assert b.work == 12
-    assert b.remaining == 38
+    assert b.work == 15
+    assert b.remaining == 35
 
     bt = libga.Budget.from_seconds(0.05)
     assert bt.is_timed

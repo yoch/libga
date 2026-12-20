@@ -192,3 +192,28 @@ def test_maxsat_and_maxcut_solvers():
     cut_w = sum(w for u, v, w in mc_edges if assign[u] != assign[v])
     assert cut_w == 4.0
     assert mc.best_score.soft_unsat == 0.0
+
+
+@pytest.mark.parametrize("weight", [2**53 + 1, np.int64(2**53 + 1), np.array(2**63 - 1)])
+def test_maxcut_rejects_lossy_integer_weights(weight):
+    with pytest.raises(ValueError, match="exactly"):
+        libga.MaxSatSolver.from_maxcut(3, [(0, 1, weight)])
+
+
+def test_maxcut_preserves_exact_weights_and_rejects_invalid_edges():
+    for w in (2**53, 2**53 + 2):
+        m = libga.MaxSatSolver.from_maxcut(3, [(0, 1, w)])
+        assert m.is_exact_int and m.total_soft_weight_int == w
+    for bad in [(-1, 0), (0, 3), (1, 1), (0, 2, -1), (0, 2, 0),
+                (1, 2, float("nan")), (1, 2, float("inf")), (0, 2, 5e-324)]:
+        with pytest.raises(ValueError):
+            libga.MaxSatSolver.from_maxcut(3, [(0, 1, 2), bad])
+
+
+def test_gcp_validates_empty_matrices():
+    for edges in ([], (), np.empty((0, 2), dtype=int)):
+        assert libga.GcpSolver(4, 3, edges).size == 4
+    for edges in (np.empty((2, 0), dtype=int), np.empty((0, 3), dtype=int),
+                  np.empty((0, 2), dtype=float), [[], []]):
+        with pytest.raises(ValueError):
+            libga.GcpSolver(4, 3, edges)
