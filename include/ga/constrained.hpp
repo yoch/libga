@@ -483,7 +483,7 @@ public:
         init_n_(cfg.init_samples ? cfg.init_samples
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 4))),
         gp_obj_(std::max<std::size_t>(1, problem.size()),
-                surrogate::SurrogateConfig{cfg.max_archive, surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval}),
+                surrogate::SurrogateConfig{cfg.max_archive, surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval, true}),
         block_q_(gp_obj_.make_block_scratch()),
         tr_radius_(cfg.init_trust_radius) {
         if (!n_ || !k_cons_ || k_cons_ > 64 || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 ||
@@ -497,7 +497,7 @@ public:
             ? surrogate::TargetTransform::bilog_standardized
             : surrogate::TargetTransform::standardized;
         for (std::size_t k = 0; k < k_cons_; ++k) {
-            gp_cons_.emplace_back(n_, surrogate::SurrogateConfig{cfg.max_archive, c_tr, 1.0, 1e-5, true, cfg.ard_refit_interval});
+            gp_cons_.emplace_back(n_, surrogate::SurrogateConfig{cfg.max_archive, c_tr, 1.0, 1e-5, true, cfg.ard_refit_interval, false});
         }
         cand_.assign(n_, 0.0);
         cand_tile_.assign(surrogate::detail::checked_mul(surrogate::RankGpModel::block_width, n_), 0.0);
@@ -812,17 +812,17 @@ public:
                         for (std::size_t b = 0; b < b_cnt; ++b) {
                             const double log_pof = acc_info_[b];
                             const double mean_lp = acc_primary_[b];
-                            const double ei = surrogate::RankGpModel::ei_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), target_w);
-                            const bool pos_ei = std::isfinite(ei) && (ei > 0.0);
+                            const double log_ei = surrogate::RankGpModel::log_ei_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), target_w);
+                            const bool pos_ei = std::isfinite(log_ei) && (log_ei > -1e90);
                             bool take = false;
                             if (!have_win) {
                                 take = true;
                                 win_has_pos_ei = pos_ei && std::isfinite(log_pof);
-                                best_primary = win_has_pos_ei ? (std::log(ei) + log_pof) : log_pof;
+                                best_primary = win_has_pos_ei ? (log_ei + log_pof) : log_pof;
                                 best_log_pof = log_pof;
                                 best_fallback_score = std::isfinite(mean_lp) ? mean_lp : -std::numeric_limits<double>::infinity();
                             } else if (pos_ei && std::isfinite(log_pof)) {
-                                const double score = std::log(ei) + log_pof;
+                                const double score = log_ei + log_pof;
                                 if (!win_has_pos_ei || (std::isfinite(score) && score > best_primary)) {
                                     take = true;
                                     win_has_pos_ei = true;
@@ -863,6 +863,67 @@ public:
                                 if (!have_win || (std::isfinite(mean_lp) && mean_lp > best_fallback_score)) {
                                     have_win = true;
                                     best_fallback_score = std::isfinite(mean_lp) ? mean_lp : best_fallback_score;
+                                    copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
+                                }
+                            }
+                        }
+                    }
+                }
+                if (have_win && has_feasible_ && !infeasible_plateau && gp_obj_.ready()) {
+                    static constexpr double polish_scales[2] = {0.25, 0.08};
+                    for (double p_scale : polish_scales) {
+                        if (budget.deadline_expired()) break;
+                        const std::size_t b_cnt = std::min<std::size_t>(tile_cap, surrogate::RankGpModel::block_width);
+                        const double step_r = std::max(0.005, tr_radius_ * p_scale);
+                        for (std::size_t b = 0; b < b_cnt; ++b) {
+                            double* dst = cand_tile_.data() + b * n_;
+                            for (std::size_t d = 0; d < n_; ++d) {
+                                const double lo = problem_.lower(d), hi = problem_.upper(d);
+                                dst[d] = real::clamp_box(win_cand_[d] + rng_.normal() * step_r * (hi - lo), lo, hi);
+                            }
+                        }
+                        std::fill(acc_info_.begin(), acc_info_.begin() + b_cnt, 0.0);
+                        bool ok_p = true;
+                        for (std::size_t k = 0; k < k_cons_; ++k) {
+                            if (gp_cons_[k].is_constant_snapshot()) {
+                                const double lp = gp_cons_[k].log_prob_leq_from_moments(0.0, 0.0, 0.0);
+                                surrogate_queries += b_cnt;
+                                for (std::size_t b = 0; b < b_cnt; ++b) acc_info_[b] += lp;
+                            } else {
+                                ++tiles_started;
+                                if (!gp_cons_[k].predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                                      {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                                      block_q_, &budget)) {
+                                    ++tiles_cancelled;
+                                    ok_p = false;
+                                    break;
+                                }
+                                ++tiles_completed;
+                                surrogate_queries += b_cnt;
+                                for (std::size_t b = 0; b < b_cnt; ++b) {
+                                    acc_info_[b] += gp_cons_[k].log_prob_leq_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), 0.0);
+                                }
+                            }
+                        }
+                        if (!ok_p) break;
+                        ++tiles_started;
+                        if (!gp_obj_.predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
+                                                          {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
+                                                          block_q_, &budget)) {
+                            ++tiles_cancelled;
+                            break;
+                        }
+                        ++tiles_completed;
+                        surrogate_queries += b_cnt;
+                        for (std::size_t b = 0; b < b_cnt; ++b) {
+                            const double log_pof = acc_info_[b];
+                            const double log_ei = surrogate::RankGpModel::log_ei_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), target_w);
+                            if (std::isfinite(log_ei) && log_ei > -1e90 && std::isfinite(log_pof)) {
+                                const double score = log_ei + log_pof;
+                                if (!win_has_pos_ei || (std::isfinite(score) && score > best_primary)) {
+                                    win_has_pos_ei = true;
+                                    best_primary = score;
+                                    best_log_pof = log_pof;
                                     copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
                                 }
                             }
