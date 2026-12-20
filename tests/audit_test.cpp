@@ -1676,6 +1676,7 @@ static int audit_r2_cvrp() {
     // R2-CVRP-01: Direct production SWAP* + Top-3 cache + 2-opt* + linked-list invariant verification via improve_observed()
     {
         int observed_relocates = 0, observed_swap_stars = 0, observed_two_opt_stars = 0, observed_non_inplace = 0;
+        int pairs = 0, swaps21 = 0;
         std::uint64_t total_pen_repairs = 0;
         for (int trial = 0; trial < 120; ++trial) {
             const int n = 12 + int(rng.index(18));
@@ -1701,6 +1702,8 @@ static int audit_r2_cvrp() {
                         seen[cur] = 1;
                         tot += vrp.distance_at(prev, cur);
                         load += vrp.demand(cur);
+                        if (w.cum_load[cur] != load || w.route_mod_tick[r] > w.ls_tick)
+                            return -1.0;
                         ++cnt;
                         prev = cur;
                         cur = w.r_next[cur];
@@ -1737,9 +1740,24 @@ static int audit_r2_cvrp() {
                         int prod_after = vp;
                         problems::Cvrp::lookup_top3_excluding(w, rv, v, prod_best, prod_after);
                         if (std::abs(prod_best - bf_best) > 1e-8) invariant_ok = false;
-                        (void)ru;
+                        // Exhaustively insert v into ru after deleting u, independently of the pruning bound.
+                        int last = 0;
+                        double reverse_best = std::numeric_limits<double>::infinity();
+                        for (int next = w.r_head[ru]; ; next = w.r_next[next]) {
+                            if (next == u) continue;
+                            const double ins = vrp.distance_at(last, v) + vrp.distance_at(v, next) - vrp.distance_at(last, next);
+                            reverse_best = std::min(reverse_best, ins);
+                            if (!next) break;
+                            last = next;
+                        }
+                        const int up = w.r_prev[u], un = w.r_next[u];
+                        const double saving = vrp.distance_at(up, u) + vrp.distance_at(u, un) - vrp.distance_at(up, un)
+                                            + vrp.distance_at(vp, v) + vrp.distance_at(v, vn) - vrp.distance_at(vp, vn);
+                        if (std::abs(gain - (saving - bf_best - reverse_best)) > 1e-7) invariant_ok = false;
                     }
                 } else {
+                    if (kind == problems::Cvrp::MoveKind::inter_relocate_pair) ++pairs;
+                    if (kind == problems::Cvrp::MoveKind::inter_swap_21) ++swaps21;
                     if (kind == problems::Cvrp::MoveKind::inter_relocate) ++observed_relocates;
                     if (kind == problems::Cvrp::MoveKind::inter_swap_star) ++observed_swap_stars;
                     if (kind == problems::Cvrp::MoveKind::inter_two_opt_star) ++observed_two_opt_stars;
@@ -1765,6 +1783,14 @@ static int audit_r2_cvrp() {
             rng.shuffle(t2.data(), n);
             double c2 = vrp.evaluate({t2.data(), std::size_t(n)}, ws);
             const double c2_0 = c2;
+            // Reuse the workspace across interruption and counter rollover.
+            ws.ls_tick = std::numeric_limits<std::uint32_t>::max();
+            ga::Budget short_run(1 + trial);
+            vrp.improve({t2.data(), std::size_t(n)}, c2, ws, rng, short_run);
+            CHECK(short_run.work <= std::uint64_t(1 + trial));
+            CHECK(vrp.valid({t2.data(), std::size_t(n)}, ws));
+            CHECK(std::abs(c2 - vrp.evaluate({t2.data(), std::size_t(n)}, ws)) < 1e-7);
+            CHECK(c2 <= c2_0 + 1e-8);
             ga::Budget bg2(50000);
             const auto a0 = ga::alloc::current();
             vrp.improve({t2.data(), std::size_t(n)}, c2, ws, rng, bg2);
@@ -1772,6 +1798,7 @@ static int audit_r2_cvrp() {
             CHECK(vrp.valid({t2.data(), std::size_t(n)}, ws) && c2 <= c2_0 + 1e-8);
             total_pen_repairs += ws.penalty_repairs;
         }
+        CHECK(pairs > 0 && swaps21 > 0);
         CHECK(observed_relocates > 50);
         CHECK(observed_swap_stars > 50);
         CHECK(observed_two_opt_stars > 20);

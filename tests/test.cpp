@@ -2347,35 +2347,18 @@ static void v9_0_algorithmic_tests() {
         CHECK(l1 > l2 && l2 > l3);
     }
 
-    // 2. Profile-LML hyperparameter & noise learning + zero-alloc BayesOpt & ConstrainedBayesOpt
+    // A positive standard deviation is never a deterministic prediction.
     {
-        struct Smooth2D {
-            std::size_t size() const noexcept { return 2; }
-            double lower(std::size_t) const noexcept { return -2.0; }
-            double upper(std::size_t) const noexcept { return 2.0; }
-            double evaluate(ga::View<const double> x) const noexcept {
-                return (x[0] - 0.3) * (x[0] - 0.3) + (x[1] + 0.4) * (x[1] + 0.4);
-            }
-        } prob;
-        ga::surrogate::RankGpModel gp_noisy(2, ga::surrogate::SurrogateConfig{64, ga::surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, 1, true});
-        gp_noisy.reset(prob);
-        ga::Random rng(202609);
-        for (int i = 0; i < 40; ++i) {
-            double pt[2] = {-2.0 + 4.0 * rng.unit(), -2.0 + 4.0 * rng.unit()};
-            gp_noisy.add_sample({pt, 2}, rng.normal()); // pure noise
+        using GP = ga::surrogate::RankGpModel;
+        for (double sd : {1e-10, 1e-12, 1e-16, 1e-300}) {
+            CHECK(std::abs(GP::log_ei_from_moments(0, sd, 0) - (std::log(sd) - 0.9189385332046727)) < 1e-12);
         }
-        CHECK(gp_noisy.fit());
-        CHECK(gp_noisy.active_nugget() >= 0.03);
-
-        ga::surrogate::BayesOpt<Smooth2D> bo(prob, 42);
-        ga::Budget b(40);
-        const auto alloc0 = ga::alloc::current();
-        bo.run(b);
-        CHECK(ga::alloc::current() == alloc0);
-        CHECK(bo.best_score() < 0.05);
+        CHECK(GP::log_ei_from_moments(0, 0, 0) == -std::numeric_limits<double>::infinity());
+        CHECK(GP::log_ei_from_moments(0, 0, 2) == std::log(2.0));
+        CHECK(GP::log_ei_from_moments(0, 1e-310, 2) == std::log(2.0));
     }
 
-    // 2b. Deterministic contract: best_score() is the best observed value, with or without hyperparameter learning
+    // 2. Deterministic BayesOpt returns the best observed value.
     {
         struct Rastrigin5 {
             mutable double min_seen = std::numeric_limits<double>::infinity();
@@ -2389,17 +2372,15 @@ static void v9_0_algorithmic_tests() {
                 return s;
             }
         };
-        for (bool learn : {false, true}) {
-            for (std::uint64_t seed : {1u, 2u, 3u}) {
-                Rastrigin5 prob;
-                ga::surrogate::BayesOptConfig cfg;
-                cfg.learn_hyperparameters = learn;
-                ga::surrogate::BayesOpt<Rastrigin5> bo(prob, seed, cfg);
-                ga::Budget b(120);
-                bo.run(b);
-                CHECK(bo.best_score() == prob.min_seen);
-                CHECK(bo.best_score() == prob.evaluate(bo.best()));
-            }
+        for (std::uint64_t seed : {1u, 2u, 3u}) {
+            Rastrigin5 prob;
+            ga::surrogate::BayesOpt<Rastrigin5> bo(prob, seed);
+            ga::Budget b(120);
+            const auto alloc0 = ga::alloc::current();
+            bo.run(b);
+            CHECK(ga::alloc::current() == alloc0);
+            CHECK(bo.best_score() == prob.min_seen);
+            CHECK(bo.best_score() == prob.evaluate(bo.best()));
         }
     }
 

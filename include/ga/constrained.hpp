@@ -403,7 +403,6 @@ struct ConstrainedBayesOptConfig {
     bool use_bilog_constraints = true;    // true => scale-invariant bilog_standardized; false => plain standardized (ablation)
     std::size_t ard_refit_interval = 4;   // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
     bool mixed_plateau_weighting = true;  // true => weight plateau sd by non-plateau log-PoF; false => pure plateau sd (E01 ablation)
-    bool learn_hyperparameters = false;   // Opt-in profile-LML tuning of the objective GP (see BayesOptConfig, V9.0)
 };
 
 // Constrained Trust-Region Bayesian Optimizer (SCBO / Gardner-style Constrained EI with Rank-Warped Objective GP
@@ -484,7 +483,7 @@ public:
         init_n_(cfg.init_samples ? cfg.init_samples
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 4))),
         gp_obj_(std::max<std::size_t>(1, problem.size()),
-                surrogate::SurrogateConfig{cfg.max_archive, surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval, cfg.learn_hyperparameters}),
+                surrogate::SurrogateConfig{cfg.max_archive, surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval}),
         block_q_(gp_obj_.make_block_scratch()),
         tr_radius_(cfg.init_trust_radius) {
         if (!n_ || !k_cons_ || k_cons_ > 64 || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 ||
@@ -498,7 +497,7 @@ public:
             ? surrogate::TargetTransform::bilog_standardized
             : surrogate::TargetTransform::standardized;
         for (std::size_t k = 0; k < k_cons_; ++k) {
-            gp_cons_.emplace_back(n_, surrogate::SurrogateConfig{cfg.max_archive, c_tr, 1.0, 1e-5, true, cfg.ard_refit_interval, false});
+            gp_cons_.emplace_back(n_, surrogate::SurrogateConfig{cfg.max_archive, c_tr, 1.0, 1e-5, true, cfg.ard_refit_interval});
         }
         cand_.assign(n_, 0.0);
         cand_tile_.assign(surrogate::detail::checked_mul(surrogate::RankGpModel::block_width, n_), 0.0);
@@ -814,7 +813,7 @@ public:
                             const double log_pof = acc_info_[b];
                             const double mean_lp = acc_primary_[b];
                             const double log_ei = surrogate::RankGpModel::log_ei_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), target_w);
-                            const bool pos_ei = std::isfinite(log_ei) && (log_ei > -1e90);
+                            const bool pos_ei = std::isfinite(log_ei);
                             bool take = false;
                             if (!have_win) {
                                 take = true;
@@ -919,7 +918,7 @@ public:
                         for (std::size_t b = 0; b < b_cnt; ++b) {
                             const double log_pof = acc_info_[b];
                             const double log_ei = surrogate::RankGpModel::log_ei_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), target_w);
-                            if (std::isfinite(log_ei) && log_ei > -1e90 && std::isfinite(log_pof)) {
+                            if (std::isfinite(log_ei) && std::isfinite(log_pof)) {
                                 const double score = log_ei + log_pof;
                                 if (!win_has_pos_ei || (std::isfinite(score) && score > best_primary)) {
                                     win_has_pos_ei = true;

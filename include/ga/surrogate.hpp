@@ -29,7 +29,6 @@ struct SurrogateConfig {
     double nugget = 1e-5;               // Base diagonal jitter for SPD guarantee
     bool ard_lengthscales = true;       // Coordinate-wise Automatic Relevance Determination from elite spread
     std::size_t ard_refit_interval = 1; // 1 => full ARD on every fit(); K > 1 => hold ARD up to K samples & use O(M^2) incremental Cholesky row appends
-    bool optimize_hyperparams = false;  // Opt-in: profile Log-Marginal Likelihood tuning of lengthscale scale & noise nugget
 };
 
 namespace detail {
@@ -693,87 +692,6 @@ private:
         m_fit_ = 0;
         active_nugget_ = 0.0;
 
-        double nug = std::max(1e-9, cfg_.nugget);
-        const std::size_t row_chk_mask = (m_ >= 256) ? 3 : 15;
-
-        // Zero-allocation profile Log-Marginal Likelihood (LML) tuning of global lengthscale factor & noise nugget.
-        // Concentrates out optimal signal variance sigma_f^2 = ||v||^2 / m, adapting automatically to sharp/oscillatory
-        // landscapes (small lengthscale), smooth landscapes (large lengthscale), and noisy evaluations (higher nugget).
-        if (cfg_.optimize_hyperparams && need_ard_recompute && m_ >= 8) {
-            const double min_nug = std::max(1e-5, cfg_.nugget);
-            double best_lml = -std::numeric_limits<double>::infinity();
-            double best_s = 1.0;
-            double best_nug = nug;
-            const double m_d = double(m_);
-            auto eval_lml = [&](double s_mult, double cand_nug) noexcept -> double {
-                for (std::size_t j = 0; j < d_; ++j) {
-                    const double ej = real::clamp_box(ell_[j] * s_mult, 0.02 * base_scale, 3.0 * base_scale);
-                    inv_ell_[j] = 1.0 / ej;
-                }
-                for (std::size_t i = 0; i < m_; ++i) {
-                    const double* ui = u_arch_.data() + i * d_;
-                    double* si = u_fit_scaled_.data() + i * d_;
-                    for (std::size_t j = 0; j < d_; ++j) si[j] = ui[j] * inv_ell_[j];
-                }
-                double log_det = 0.0;
-                for (std::size_t i = 0; i < m_; ++i) {
-                    if (!factor_cholesky_row(i, cand_nug)) return -std::numeric_limits<double>::infinity();
-                    log_det += std::log(L_[i * cap_ + i]);
-                }
-                double* vq = default_q_.v_q.data();
-                double v_norm2 = 0.0;
-                for (std::size_t i = 0; i < m_; ++i) {
-                    const double* Li = L_.data() + i * cap_;
-                    double s = y_warped_[i];
-                    for (std::size_t k = 0; k < i; ++k) s -= Li[k] * vq[k];
-                    const double vi = s * inv_L_diag_[i];
-                    if (!std::isfinite(vi)) return -std::numeric_limits<double>::infinity();
-                    vq[i] = vi;
-                    v_norm2 += vi * vi;
-                }
-                const double sigma2 = std::max(1e-12, v_norm2 / m_d);
-                return -0.5 * m_d * std::log(sigma2) - log_det;
-            };
-            static constexpr double s_grid[5] = {0.10, 0.25, 0.55, 1.15, 2.20};
-            const double nug_grid[3] = {min_nug, std::max(min_nug, 0.03), std::max(min_nug, 0.25)};
-            for (double s_mult : s_grid) {
-                for (double cand_nug : nug_grid) {
-                    if (is_cancelled()) return fail_fit(FitStatus::cancelled);
-                    const double lml = eval_lml(s_mult, cand_nug);
-                    if (std::isfinite(lml) && lml > best_lml) {
-                        best_lml = lml;
-                        best_s = s_mult;
-                        best_nug = cand_nug;
-                    }
-                }
-            }
-            if (std::isfinite(best_lml)) {
-                const double s_ref[2] = {best_s * 0.65, best_s * 1.50};
-                for (double s_mult : s_ref) {
-                    if (is_cancelled()) return fail_fit(FitStatus::cancelled);
-                    const double lml = eval_lml(s_mult, best_nug);
-                    if (std::isfinite(lml) && lml > best_lml) {
-                        best_lml = lml;
-                        best_s = s_mult;
-                    }
-                }
-                const double n_ref[2] = {std::max(min_nug, best_nug * 0.25), std::min(0.80, best_nug * 3.0)};
-                for (double cand_nug : n_ref) {
-                    if (cand_nug == best_nug) continue;
-                    if (is_cancelled()) return fail_fit(FitStatus::cancelled);
-                    const double lml = eval_lml(best_s, cand_nug);
-                    if (std::isfinite(lml) && lml > best_lml) {
-                        best_lml = lml;
-                        best_nug = cand_nug;
-                    }
-                }
-                for (std::size_t j = 0; j < d_; ++j) {
-                    ell_[j] = real::clamp_box(ell_[j] * best_s, 0.02 * base_scale, 3.0 * base_scale);
-                }
-                nug = best_nug;
-            }
-        }
-
         for (std::size_t j = 0; j < d_; ++j) inv_ell_[j] = 1.0 / ell_[j];
         const std::size_t scale_chk_mask = (d_ >= 32) ? 7 : 31;
         for (std::size_t i = 0; i < m_; ++i) {
@@ -782,6 +700,9 @@ private:
             double* si = u_fit_scaled_.data() + i * d_;
             for (std::size_t j = 0; j < d_; ++j) si[j] = ui[j] * inv_ell_[j];
         }
+
+        const std::size_t row_chk_mask = (m_ >= 256) ? 3 : 15;
+        double nug = std::max(1e-9, cfg_.nugget);
         bool spd_ok = false;
         for (int attempt = 0; attempt < 6 && !spd_ok; ++attempt) {
             if (is_cancelled()) return fail_fit(FitStatus::cancelled);
@@ -1239,12 +1160,13 @@ public:
     }
 
     // Underflow-free Log Expected Improvement (Ament et al., NeurIPS 2023):
-    // returns log(sd * (z * Phi(z) + phi(z))) with exact asymptotic Mills-ratio expansion for z <= -8.
+    // returns log(sd * (z * Phi(z) + phi(z))) with truncated asymptotic Mills-ratio expansion for z <= -8.
     static double log_ei_from_moments(double mu, double sd, double target_warped, double xi = 0.0) noexcept {
         const double imp = target_warped - mu - xi;
-        if (sd <= 1e-12) {
-            return (imp > 1e-300) ? std::log(imp) : (-1e100 + imp);
-        }
+        if (sd <= 0.0)
+            return imp > 0.0 ? std::log(imp) : -std::numeric_limits<double>::infinity();
+        // At large positive z the correction is below machine precision. Avoid imp/sd overflow.
+        if (imp > 0.0 && imp >= 10.0 * sd) return std::log(imp);
         const double z = imp / sd;
         double log_h = 0.0;
         if (z > -8.0) {
@@ -1503,8 +1425,6 @@ struct BayesOptConfig {
     bool refit_on_improvement = true;   // When refit_interval > 1, also refit immediately after a new incumbent
     std::size_t ard_refit_interval = 8; // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
     bool noisy_observations = false;    // Opt-in: GP-denoised incumbent, trust-region center & plug-in noisy EI
-    bool learn_hyperparameters = false; // Opt-in: profile-LML grid over a global lengthscale factor and the nugget (V9.0;
-                                        // helps some low-dimensional problems, hurts rugged or higher-dimensional ones)
 };
 
 // Lightweight Trust-Region Bayesian Optimizer (TuRBO / DYCORS + Rank-Warped Matérn-5/2 GP).
@@ -1557,7 +1477,7 @@ public:
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
         gp_(std::max<std::size_t>(1, problem.size()),
             SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0,
-                            cfg.noisy_observations ? 0.15 : 1e-5, true, cfg.ard_refit_interval, cfg.learn_hyperparameters}),
+                            cfg.noisy_observations ? 0.15 : 1e-5, true, cfg.ard_refit_interval}),
         block_q_(gp_.make_block_scratch()),
         tr_radius_(cfg.init_trust_radius) {
         if (!n_ || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 || cfg.refit_interval < 1 ||
@@ -1710,58 +1630,12 @@ public:
                     surrogate_queries += b_cnt;
                     for (std::size_t b = 0; b < b_cnt; ++b) {
                         const double sd = std::sqrt(var_tile_[b]);
-                        const double acq = use_ei ? RankGpModel::log_ei_from_moments(mu_tile_[b], sd, y_min_w)
+                        const double acq = use_ei ? RankGpModel::ei_from_moments(mu_tile_[b], sd, y_min_w)
                                                   : -RankGpModel::lcb_from_moments(mu_tile_[b], sd, kappa);
                         if (!have_win || (std::isfinite(acq) && acq > best_acq)) {
                             best_acq = std::isfinite(acq) ? acq : best_acq;
                             have_win = true;
                             copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
-                        }
-                    }
-                }
-                // Zero-allocation batched local acquisition polish around the best screened candidate (2 x 16 points).
-                if (have_win && gp_.ready() && !cfg_.noisy_observations) {
-                    static constexpr double polish_scales[2] = {0.12, 0.035};
-                    const double pol_prob = std::min(1.0, 4.0 / double(n_));
-                    for (double p_scale : polish_scales) {
-                        if (budget.deadline_expired()) break;
-                        const std::size_t b_cnt = std::min<std::size_t>(tile_cap, RankGpModel::block_width);
-                        const double step_r = std::max(0.004, tr_radius_ * p_scale);
-                        for (std::size_t b = 0; b < b_cnt; ++b) {
-                            double* dst = cand_tile_.data() + b * n_;
-                            std::size_t chg = 0;
-                            for (std::size_t d = 0; d < n_; ++d) {
-                                if (rng_.unit() < pol_prob) {
-                                    const double lo = problem_.lower(d), hi = problem_.upper(d);
-                                    dst[d] = real::clamp_box(win_cand_[d] + rng_.normal() * step_r * (hi - lo), lo, hi);
-                                    ++chg;
-                                } else {
-                                    dst[d] = win_cand_[d];
-                                }
-                            }
-                            if (!chg) {
-                                const std::size_t d = rng_.index(n_);
-                                const double lo = problem_.lower(d), hi = problem_.upper(d);
-                                dst[d] = real::clamp_box(win_cand_[d] + rng_.normal() * step_r * (hi - lo), lo, hi);
-                            }
-                        }
-                        ++tiles_started;
-                        if (!gp_.predict_block_status({cand_tile_.data(), b_cnt * n_}, b_cnt,
-                                                      {mu_tile_.data(), b_cnt}, {var_tile_.data(), b_cnt},
-                                                      block_q_, &budget)) {
-                            ++tiles_cancelled;
-                            break;
-                        }
-                        ++tiles_completed;
-                        surrogate_queries += b_cnt;
-                        for (std::size_t b = 0; b < b_cnt; ++b) {
-                            const double sd = std::sqrt(var_tile_[b]);
-                            const double acq = use_ei ? RankGpModel::log_ei_from_moments(mu_tile_[b], sd, y_min_w)
-                                                      : -RankGpModel::lcb_from_moments(mu_tile_[b], sd, kappa);
-                            if (std::isfinite(acq) && acq > best_acq) {
-                                best_acq = acq;
-                                copy(View<const double>{cand_tile_.data() + b * n_, n_}, View<double>{win_cand_.data(), n_});
-                            }
                         }
                     }
                 }
