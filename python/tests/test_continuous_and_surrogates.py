@@ -228,14 +228,16 @@ def test_map_elites_qd_archive():
     assert me_max.has_best and me_max.best_score <= 0.0
 
 
-def test_sbx_only_disables_de_and_preserves_initial_design():
+def test_sbx_disables_de_and_preserves_initial_design():
     cfg = libga.SurrogateMoeadConfig()
-    assert not cfg.sbx_only and not cfg.sbx_single_mutation
+    assert cfg.variation == libga.MoeadVariation.mixed
+    with pytest.raises(TypeError):
+        cfg.variation = True
     cfg.pre_candidates = 1
     cfg.max_replacements = 1
 
     def trace(sbx, factor):
-        cfg.sbx_only = sbx
+        cfg.variation = libga.MoeadVariation.sbx if sbx else libga.MoeadVariation.mixed
         cfg.de_f = factor
         points = []
 
@@ -257,9 +259,10 @@ def test_sbx_only_disables_de_and_preserves_initial_design():
 
 def test_compact_sbx_is_an_independent_editable_config():
     cfg = libga.SurrogateMoeadConfig.compact_sbx()
-    assert cfg.sbx_only and cfg.neighborhood == cfg.max_replacements == 4
+    assert cfg.neighborhood == cfg.max_replacements == 4
     assert cfg.subproblems == 6 and cfg.lcb_kappa == 0
-    assert cfg.sbx_single_mutation and cfg.mut_sigma == 0.025
+    assert cfg.variation == libga.MoeadVariation.sbx_single_mutation
+    assert cfg.mut_sigma == 0.025
     cfg.max_replacements = 1
     assert libga.SurrogateMoeadConfig.compact_sbx().max_replacements == 4
     assert libga.SurrogateMoeadConfig().max_replacements == 2

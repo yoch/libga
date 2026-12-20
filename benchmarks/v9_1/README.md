@@ -14,10 +14,20 @@ to one random coordinate before clipping. The standard deviation is 0.025 of
 the coordinate range. No problem name or known optimum enters the solver.
 
 - The default keeps mixed DE/SBX and polynomial mutation after SBX.
-- Setting only `sbx_only` skips DE and uses two sampled parents with polynomial
+- Setting `variation` to `sbx` skips DE and uses two sampled parents with polynomial
   mutation probability `max(mut_prob, 1/n)` and no forced coordinate.
 - `sbx_single_mutation` replaces the SBX polynomial mutation with one Gaussian
-  step using `mut_sigma`. The SBX branch then ignores `mut_prob`. DE is unaffected.
+  step using `mut_sigma`. The SBX branch then ignores `mut_prob`. This mode skips DE.
+
+In Python use `cfg.variation = libga.MoeadVariation.sbx`. In C++ use
+`cfg.variation = ga::surrogate::MoeadVariation::sbx;`. The former PR flags
+`sbx_only` and `sbx_single_mutation` have been replaced by one choice.
+Use `mixed` for neither, `sbx` for the first alone and `sbx_single_mutation`
+for both. The second flag alone previously produced a hybrid. Choose either
+mixed variation or single-coordinate SBX explicitly.
+
+See the [follow-up benchmarks](review/README.md) for the decomposition
+experiments, CVRP pruning and optional TSP kick.
 
 ### Choosing a profile
 
@@ -84,7 +94,7 @@ runs only the two original libga solvers.
 ### What changed the scores?
 
 A follow-up control on the same validation seeds kept the compact population,
-screening and replacement settings, with `sbx_single_mutation = false` and
+screening and replacement settings, with `variation = MoeadVariation::sbx` and
 `mut_prob = 0` (polynomial mutation at 1/n). Its medians were 19.819 and
 50.647. The compact settings account for much of the improvement over plain
 SBX. Switching to the single Gaussian step further reduced both medians.

@@ -756,7 +756,7 @@ def run_mo(sink: Sink, seeds: Sequence[int], holdout=False) -> None:
                         if solver in ("libga_sa_moead", "libga_sa_sbx", "libga_sa_compact"):
                             cfg = libga.SurrogateMoeadConfig()
                             if solver == "libga_sa_sbx":
-                                cfg.sbx_only = True
+                                cfg.variation = libga.MoeadVariation.sbx
                             elif solver == "libga_sa_compact":
                                 cfg = libga.SurrogateMoeadConfig.compact_sbx()
                             libga.SurrogateMoeaD(f, lo, hi, num_objectives=m, seed=seed, config=cfg).run(libga.Budget(B))

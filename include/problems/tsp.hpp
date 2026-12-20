@@ -25,6 +25,7 @@ struct TspConfig {
     double mutation = 0.30;
 #ifndef GA_CODINGAME
     bool sparse_alpha_candidates = false;
+    bool geometric_kick = false;
 #endif
 };
 struct TspStats {
@@ -1734,6 +1735,26 @@ private:
             (base + 3 + r[1]) % n_,
             (base + 4 + r[2]) % n_
         };
+#ifndef GA_CODINGAME
+        // Keep the original cuts as a fallback if the walk cannot separate four edges.
+        if (config_.geometric_kick && n_ >= 24 && k_ >= 4 && (rng.next() & 1)) {
+            positions(ga::readonly(x), ws);
+            int walk[4] = {base};
+            int count = 1;
+            for (int trial = 0; trial < 24 && count < 4; ++trial) {
+                const int city = x[walk[count - 1]];
+                const auto idx = std::size_t(city) * k_ + rng.index(std::min(k_, 12));
+                const int pos = ws.pos[near_[idx].city];
+                bool separated = true;
+                for (int j = 0; j < count; ++j) {
+                    const int gap = std::abs(pos - walk[j]);
+                    if (gap < 2 || gap == n_ - 1) { separated = false; break; }
+                }
+                if (separated) walk[count++] = pos;
+            }
+            if (count == 4) std::copy_n(walk, 4, cuts);
+        }
+#endif
         std::sort(cuts, cuts + 4);
         int p = 0;
         for (int i = 0; i <= cuts[0]; ++i) ws.temp[p++] = x[i];

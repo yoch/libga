@@ -624,11 +624,13 @@ public:
             ws.r_load[r] = ld;
         };
 
+        std::uint32_t last_pair_tick = 0, pair_start = 0;
         auto next_ls_tick = [&]() noexcept -> std::uint32_t {
             if (ws.ls_tick == std::numeric_limits<std::uint32_t>::max()) {
                 std::fill(ws.route_mod_tick.begin(), ws.route_mod_tick.begin() + ws.num_routes, 1);
                 std::fill(ws.route_intra_tick.begin(), ws.route_intra_tick.begin() + ws.num_routes, 0);
                 std::fill(ws.node_tested_tick.begin(), ws.node_tested_tick.begin() + n_ + 1, 0);
+                last_pair_tick = pair_start = 0;
                 ws.ls_tick = 1;
             }
             return ++ws.ls_tick;
@@ -746,6 +748,7 @@ public:
                 ++ws.local_moves;
             };
 
+            last_pair_tick = 0; // Capacity slack and penalties can change between phases.
             const std::uint32_t init_tick = next_ls_tick();
             for (int r = 0; r < ws.num_routes; ++r) {
                 refresh_route_meta(r, init_tick);
@@ -1092,6 +1095,9 @@ public:
 
                 // At a granular local optimum, search beyond the customer candidate lists.
                 if (improved || !pair_search || budget.stopped()) continue;
+                // A move late in this pass can improve an already visited pair.
+                // Save the start tick so both modified routes remain dirty next time.
+                pair_start = ws.ls_tick;
                 auto sector = [&](int r) {
                     ws.r_angle[r] = centroid_angle(r);
                     double span = 0.0;
@@ -1100,11 +1106,13 @@ public:
                     ws.r_span[r] = span;
                 };
                 for (int r = 0; r < ws.num_routes; ++r)
-                    if (ws.r_len[r]) sector(r);
+                    if (ws.r_len[r] && ws.route_mod_tick[r] > last_pair_tick) sector(r);
                 for (int ru = 0; ru < ws.num_routes; ++ru) {
                     if (!ws.r_len[ru]) continue;
                     for (int rv = ru + 1; rv < ws.num_routes; ++rv) {
                         if (!budget.tick()) return any_move;
+                        if (ws.route_mod_tick[ru] <= last_pair_tick &&
+                            ws.route_mod_tick[rv] <= last_pair_tick) continue;
                         if (!ws.r_len[rv] || angular_diff(ws.r_angle[ru], ws.r_angle[rv]) >
                             ws.r_span[ru] + ws.r_span[rv]) continue;
 
@@ -1147,6 +1155,7 @@ public:
                         }
                     }
                 }
+                last_pair_tick = pair_start;
             }
             return any_move;
         };

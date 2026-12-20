@@ -2427,10 +2427,65 @@ static void v9_0_algorithmic_tests() {
     }
 }
 
-static_assert(!ga::surrogate::SurrogateMoeadConfig{}.sbx_only);
-static_assert(!ga::surrogate::SurrogateMoeadConfig{}.sbx_single_mutation);
+static_assert(ga::surrogate::SurrogateMoeadConfig{}.variation == ga::surrogate::MoeadVariation::mixed);
+static_assert(!problems::TspConfig{}.geometric_kick);
 static_assert(problems::CvrpConfig{}.swap_star);
 static_assert(!problems::CvrpConfig{}.route_pair_swap_star);
+
+static void routing_variant_tests() {
+    // The third exchange revisits a pair affected late in the previous pass.
+    // An end-of-pass timestamp misses it and returns 362 instead of 361.
+    for (bool rollover : {false, true}) {
+        ga::Random rng(1813);
+        std::vector<problems::CvrpCustomer> customers(10);
+        for (auto& c : customers) c = {double(rng.index(100)), double(rng.index(100)), 1};
+        problems::CvrpConfig cfg;
+        cfg.neighbours = 1;
+        cfg.penalty_search = false;
+        cfg.route_pair_swap_star = true;
+        problems::Cvrp vrp(50, 50, customers, 3, true, cfg);
+        auto ws = vrp.make_workspace();
+        std::vector<int> tour(10);
+        std::iota(tour.begin(), tour.end(), 1);
+        double cost = vrp.evaluate({tour.data(), tour.size()}, ws);
+        ga::Budget budget(1000);
+        bool wrapped = false;
+        auto observe = [&](problems::Cvrp::MoveKind kind, bool after, double, int, int, int, int,
+                           const problems::Cvrp::Workspace&) {
+            if (rollover && !wrapped && !after && kind == problems::Cvrp::MoveKind::inter_swap_star) {
+                ws.ls_tick = std::numeric_limits<std::uint32_t>::max();
+                wrapped = true;
+            }
+        };
+        vrp.improve_observed({tour.data(), tour.size()}, cost, ws, rng, budget, observe);
+        CHECK(wrapped == rollover);
+        CHECK(cost == 361 && vrp.evaluate({tour.data(), tour.size()}, ws) == cost);
+        if (!rollover) CHECK(budget.work < 232); // unpruned scan used 232 ticks
+    }
+
+    ga::Random rng(16);
+    std::vector<problems::Point> pts(64);
+    for (auto& p : pts) p = {rng.unit(), rng.unit()};
+    problems::TspConfig cfg;
+    cfg.mutation = 1.0;
+    problems::Tsp base(pts, false, cfg);
+    cfg.geometric_kick = true;
+    problems::Tsp walk(pts, false, cfg);
+    auto a = base.make_workspace(), b = walk.make_workspace();
+    std::vector<int> x(64), y(64);
+    bool different = false;
+    const auto alloc = ga::alloc::current();
+    for (int i = 0; i < 30; ++i) {
+        std::iota(x.begin(), x.end(), 0);
+        y = x;
+        auto copy = rng;
+        base.mutate({x.data(), x.size()}, a, copy);
+        walk.mutate({y.data(), y.size()}, b, rng);
+        CHECK(y[0] == 0 && walk.valid({y.data(), y.size()}));
+        different |= x != y;
+    }
+    CHECK(different && ga::alloc::current() == alloc);
+}
 
 static void surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig cfg) {
     struct Dtlz1Scaled {
@@ -2452,7 +2507,7 @@ static void surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig cfg) {
         }
     };
     Dtlz1Scaled p_full{1.0}, p_chunk{1.0}, p_tiny{1e-60}, p_huge{1e60};
-    cfg.sbx_only = true;
+
     ga::surrogate::SurrogateMoeaD<Dtlz1Scaled> s_full(p_full, 9102, cfg), s_chunk(p_chunk, 9102, cfg);
     ga::Budget b_full(120);
     const auto a0 = ga::alloc::current();
@@ -2507,7 +2562,10 @@ int main() {
         v8_2_parallel_island_tests();
         v8_3_quality_tests();
         v9_0_algorithmic_tests();
-        surrogate_sbx_tests({});
+        routing_variant_tests();
+        ga::surrogate::SurrogateMoeadConfig sbx;
+        sbx.variation = ga::surrogate::MoeadVariation::sbx;
+        surrogate_sbx_tests(sbx);
         surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig::compact_sbx());
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {

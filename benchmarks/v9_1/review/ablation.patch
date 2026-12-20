@@ -1,0 +1,234 @@
+--- a/include/ga/surrogate_mo.hpp
++++ b/include/ga/surrogate_mo.hpp
+@@ -12,7 +12,80 @@
+
+ namespace ga::surrogate {
+
++// Structured Das-Dennis simplex lattice for M >= 3 (topped up by maximin farthest-point sampling),
++// and uniform [0, 1] grid for M == 2.
++inline void init_simplex_weights(double* weights, std::size_t pop, std::size_t m, Random& rng) {
++    if (m == 2) {
++        for (std::size_t i = 0; i < pop; ++i) {
++            const double w0 = double(i) / double(pop - 1);
++            weights[i * 2] = w0;
++            weights[i * 2 + 1] = 1.0 - w0;
++        }
++        return;
++    }
++    auto n_choose = [](std::size_t n, std::size_t k) noexcept -> std::size_t {
++        if (k > n) return 0;
++        if (k > n - k) k = n - k;
++        std::size_t r = 1;
++        for (std::size_t i = 1; i <= k; ++i) {
++            if (r > std::numeric_limits<std::size_t>::max() / (n - k + i))
++                return std::numeric_limits<std::size_t>::max();
++            r = r * (n - k + i) / i;
++        }
++        return r;
++    };
++    std::size_t H = 1;
++    while (n_choose(H + m, m - 1) <= pop) ++H;
++    std::size_t cnt = 0;
++    std::vector<std::size_t> cur_w(m, 0);
++    auto emit_dd = [&](auto&& self, std::size_t idx, std::size_t rem) -> void {
++        if (cnt >= pop) return;
++        if (idx + 1 == m) {
++            cur_w[idx] = rem;
++            for (std::size_t j = 0; j < m; ++j) weights[cnt * m + j] = double(cur_w[j]) / double(H);
++            ++cnt;
++            return;
++        }
++        for (std::size_t v = 0; v <= rem && cnt < pop; ++v) {
++            cur_w[idx] = v;
++            self(self, idx + 1, rem - v);
++        }
++    };
++    if (n_choose(H + m - 1, m - 1) <= pop) emit_dd(emit_dd, 0, H);
++    std::vector<double> best_cand(m, 1.0 / double(m)), cand(m, 0.0);
++    while (cnt < pop) {
++        double best_min_d2 = -1.0;
++        for (std::size_t tr = 0; tr < 32; ++tr) {
++            double s = 0.0;
++            for (std::size_t j = 0; j < m; ++j) {
++                double u = rng.unit();
++                if (u < 1e-12) u = 1e-12;
++                const double e = -std::log(u);
++                cand[j] = e;
++                s += e;
++            }
++            for (std::size_t j = 0; j < m; ++j) cand[j] /= s;
++            double min_d2 = std::numeric_limits<double>::infinity();
++            for (std::size_t k = 0; k < cnt; ++k) {
++                double d2 = 0.0;
++                for (std::size_t j = 0; j < m; ++j) {
++                    const double df = cand[j] - weights[k * m + j];
++                    d2 += df * df;
++                }
++                if (d2 < min_d2) min_d2 = d2;
++            }
++            if (min_d2 > best_min_d2) {
++                best_min_d2 = min_d2;
++                best_cand = cand;
++            }
++        }
++        for (std::size_t j = 0; j < m; ++j) weights[cnt * m + j] = best_cand[j];
++        ++cnt;
++    }
++}
++
+ struct SurrogateMoeadConfig {
++    int ablation = 0;
+     std::size_t subproblems = 24;       // Compact decomposition grid suited to expensive 100-300 eval budgets
+     std::size_t neighborhood = 6;
+     double neighbor_mating_prob = 0.85;
+@@ -114,12 +187,42 @@
+     // strictly smaller normalized Tchebycheff wins; at exact tie, never allow a strictly dominated child to overwrite.
+     bool tchebycheff_accept(const double* child, const double* cur, const double* w) const noexcept {
+         double mxc = -1.0, mxp = -1.0;
+-        for (std::size_t j = 0; j < m_; ++j) {
+-            const double wj = (w[j] < 1e-6) ? 1e-6 : w[j];
+-            const double vc = wj * norm_obj_dist(child[j], j);
+-            const double vp = wj * norm_obj_dist(cur[j], j);
+-            if (vc > mxc) mxc = vc;
+-            if (vp > mxp) mxp = vp;
++        if (m_ >= 3 && cfg_.ablation >= 2) {
++            // Normalized Penalty-Based Boundary Intersection (PBI, theta = 5.0; Zhang & Li 2007) for M >= 3.
++            // Preserves strict positive scale invariance via norm_obj_dist while pulling all M objectives simultaneously.
++            double wn2 = 0.0;
++            for (std::size_t j = 0; j < m_; ++j) {
++                const double wj = (w[j] < 1e-6) ? 1e-6 : w[j];
++                wn2 += wj * wj;
++            }
++            const double inv_wn = 1.0 / std::sqrt(wn2);
++            double d1c = 0.0, d1p = 0.0;
++            double fc[16], fp[16];
++            for (std::size_t j = 0; j < m_; ++j) {
++                const double u = ((w[j] < 1e-6) ? 1e-6 : w[j]) * inv_wn;
++                fc[j] = norm_obj_dist(child[j], j);
++                fp[j] = norm_obj_dist(cur[j], j);
++                d1c += fc[j] * u;
++                d1p += fp[j] * u;
++            }
++            double d2c = 0.0, d2p = 0.0;
++            for (std::size_t j = 0; j < m_; ++j) {
++                const double u = ((w[j] < 1e-6) ? 1e-6 : w[j]) * inv_wn;
++                const double rc = fc[j] - d1c * u;
++                const double rp = fp[j] - d1p * u;
++                d2c += rc * rc;
++                d2p += rp * rp;
++            }
++            mxc = d1c + 5.0 * std::sqrt(d2c);
++            mxp = d1p + 5.0 * std::sqrt(d2p);
++        } else {
++            for (std::size_t j = 0; j < m_; ++j) {
++                const double wj = (w[j] < 1e-6) ? 1e-6 : w[j];
++                const double vc = wj * norm_obj_dist(child[j], j);
++                const double vp = wj * norm_obj_dist(cur[j], j);
++                if (vc > mxc) mxc = vc;
++                if (vp > mxp) mxp = vp;
++            }
+         }
+         if (mxc < mxp) return true;
+         if (mxc > mxp) return false;
+@@ -194,7 +297,9 @@
+         perm_.assign(pop_, 0);
+         upd_order_.assign(pop_, 0);
+
+-        if (m_ == 2) {
++        if (m_ >= 3 && (cfg_.ablation == 1 || cfg_.ablation == 4)) {
++            init_simplex_weights(weights_.data(), pop_, m_, rng_);
++        } else if (m_ == 2) {
+             for (std::size_t i = 0; i < pop_; ++i) {
+                 const double w0 = double(i) / double(pop_ - 1);
+                 weights_[i * 2] = w0;
+@@ -406,6 +511,8 @@
+                             aborted_screen = true;
+                             break;
+                         }
++                        double lcb_mat[RankGpModel::block_width * 16];
++                        double mu_mat[RankGpModel::block_width * 16];
+                         const std::size_t b_cnt = std::min(tile_cap, n_trials - tc0);
+                         for (std::size_t b = 0; b < b_cnt; ++b) {
+                             gen_mo_trial(tc0 + b, cand_tile_.data() + b * n_);
+@@ -429,10 +536,36 @@
+                             surrogate_queries += b_cnt;
+                             for (std::size_t b = 0; b < b_cnt; ++b) {
+                                 const double lcb_j = RankGpModel::lcb_from_moments(mu_tile_[b], std::sqrt(var_tile_[b]), cfg_.lcb_kappa);
+-                                const double val = wj * (lcb_j - ideal_warped_[j]);
++                                const double dv = lcb_j - ideal_warped_[j];
++                                lcb_mat[b * 16 + j] = dv;
++                                mu_mat[b * 16 + j] = cfg_.ablation == 2 ? dv : mu_tile_[b] - ideal_warped_[j];
++                                const double val = wj * dv;
+                                 if (val > tch_tile_[b]) tch_tile_[b] = val;
+                             }
+                         }
++                        if (!aborted_screen && m_ >= 3 && cfg_.ablation >= 2) {
++                            double wn2 = 0.0;
++                            for (std::size_t j = 0; j < m_; ++j) {
++                                const double wj = (wi[j] < 1e-6) ? 1e-6 : wi[j];
++                                wn2 += wj * wj;
++                            }
++                            const double inv_wn = 1.0 / std::sqrt(wn2);
++                            for (std::size_t b = 0; b < b_cnt; ++b) {
++                                double d1 = 0.0, d1_m = 0.0;
++                                for (std::size_t j = 0; j < m_; ++j) {
++                                    const double u = ((wi[j] < 1e-6) ? 1e-6 : wi[j]) * inv_wn;
++                                    d1 += lcb_mat[b * 16 + j] * u;
++                                    d1_m += mu_mat[b * 16 + j] * u;
++                                }
++                                double d2 = 0.0;
++                                for (std::size_t j = 0; j < m_; ++j) {
++                                    const double u = ((wi[j] < 1e-6) ? 1e-6 : wi[j]) * inv_wn;
++                                    const double r = mu_mat[b * 16 + j] - d1_m * u;
++                                    d2 += r * r;
++                                }
++                                tch_tile_[b] = d1 + 5.0 * std::sqrt(d2);
++                            }
++                        }
+                         if (aborted_screen) break;
+                         for (std::size_t b = 0; b < b_cnt; ++b) {
+                             if (!have_win || (std::isfinite(tch_tile_[b]) && tch_tile_[b] < best_tch)) {
+--- a/python/src/bind_continuous.cpp
++++ b/python/src/bind_continuous.cpp
+@@ -644,6 +644,7 @@
+         .def_rw("refit_on_improvement", &ga::surrogate::SurrogateMoeadConfig::refit_on_improvement)
+         .def_rw("use_surrogate_screening", &ga::surrogate::SurrogateMoeadConfig::use_surrogate_screening)
+         .def_rw("sbx_single_mutation", &ga::surrogate::SurrogateMoeadConfig::sbx_single_mutation)
++        .def_rw("ablation", &ga::surrogate::SurrogateMoeadConfig::ablation)
+         .def_rw("sbx_only", &ga::surrogate::SurrogateMoeadConfig::sbx_only)
+         .def_rw("ard_refit_interval", &ga::surrogate::SurrogateMoeadConfig::ard_refit_interval);
+
+--- a/benchmarks/v9_1/generalization/evaluate.py
++++ b/benchmarks/v9_1/generalization/evaluate.py
+@@ -41,6 +41,10 @@
+     link = name.startswith("link")
+     wfg = problem.startswith("wfg")
+     name = name.replace("link", "dtlz")
++    # Structural ablation, frozen design.
++    methods = ["mixed", "lattice", "lcb", "mean", "combined", "compact", "p21"]
++    if seed < 1000:
++        budgets = [200]
+     p = (
+         get_problem(name, n_var=dim)
+         if zdt
+@@ -116,8 +120,7 @@
+                 if method == "compact"
+                 else libga.SurrogateMoeadConfig()
+             )
+-            if method == "sbx":
+-                cfg.sbx_only = True
++            cfg.ablation = {"lattice": 1, "lcb": 2, "mean": 3, "combined": 4}.get(method, 0)
+             libga.SurrogateMoeaD(
+                 f, lo, hi, num_objectives=p.n_obj, seed=seed, config=cfg
+             ).run(libga.Budget(limit))
+@@ -151,8 +154,9 @@
+         python=sys.version,
+     )
+     frequency = [(f"dtlz{i}_periods{k}", 12) for i in (1, 3) for k in (5, 20)]
+-    cells = CASES + CONTROLS + frequency + [("zdt4", 10), ("zdt6", 10)]
++    cells = CASES + CONTROLS + frequency
+     jobs = [(*cell, seed) for seed in SEEDS for cell in cells]
++    jobs = [(f, 8, seed) for seed in range(131, 231) for f in ("dtlz1","dtlz2","dtlz3")] + jobs
+     with Pool(int(os.environ.get("WORKERS", 8))) as pool, gzip.open(
+         sys.argv[1], "xt"
+     ) as fh:

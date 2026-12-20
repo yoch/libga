@@ -87,7 +87,7 @@ front uses 496 Das-Dennis directions. ZDT uses pymoo's sampled front.
 
 From a fresh output directory, set `study` to this directory. To analyze
 the archive, only NumPy and SciPy are required. To repeat the search,
-install the tested libga wheel and pymoo. The study used Python 3.12,
+install pymoo and build the wheel from the same checkout as evaluate.py. The study used Python 3.12,
 NumPy 2.3.5, SciPy 1.17.0 and pymoo 0.6.2.
 
 ```sh

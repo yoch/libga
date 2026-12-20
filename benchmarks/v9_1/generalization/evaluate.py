@@ -1,4 +1,4 @@
-"""Run from a fresh directory with the wheel for e3a2f28 installed."""
+"""Run from a fresh directory with the matching checkout’s wheel installed."""
 
 import gzip, json, os, sys
 from multiprocessing import Pool
@@ -117,7 +117,7 @@ def evaluate(job):
                 else libga.SurrogateMoeadConfig()
             )
             if method == "sbx":
-                cfg.sbx_only = True
+                cfg.variation = libga.MoeadVariation.sbx
             libga.SurrogateMoeaD(
                 f, lo, hi, num_objectives=p.n_obj, seed=seed, config=cfg
             ).run(libga.Budget(limit))
