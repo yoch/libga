@@ -82,8 +82,11 @@ TSP_OPT = {  # TSPLIB optimal tour lengths (TSP-BEST.html)
     "fl1577": 22249, "pr2392": 378032, "rl5915": 565530, "usa13509": 19982859,
 }
 TSP_BUDGETS = {"pcb442": (0.5, 2.0), "rat783": (0.5, 2.0), "pr1002": (2.0, 10.0), "pcb1173": (2.0, 10.0),
-               "d1291": (2.0, 10.0), "fl1577": (2.0, 10.0), "pr2392": (2.0, 10.0),
-               "rl5915": (10.0, 60.0), "usa13509": (10.0, 60.0)}
+               "d1291": (2.0, 10.0), "fl1577": (2.0, 10.0), "pr2392": (5.0, 20.0),
+               "rl5915": (30.0, 120.0), "usa13509": (120.0, 300.0)}
+# LKH-3 needs its candidate-set preprocessing (subgradient ascent) before the first tour: measured
+# 2.3 s on pr2392, 15 s on rl5915 and 90 s on usa13509. The budgets above leave it time for that.
+TSP_MAX_SEEDS = {"rl5915": 3, "usa13509": 3}
 
 
 def read_tsplib(path: Path) -> np.ndarray:
@@ -118,6 +121,8 @@ def run_tsp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[st
                    + "".join(f"{k + 1} {float(x)} {float(y)}\n" for k, (x, y) in enumerate(pts)) + "EOF\n")
         for budget in TSP_BUDGETS[name]:
             for seed in seeds:
+                if seed > TSP_MAX_SEEDS.get(name, seed):
+                    continue
                 if sink.has("tsp", name, budget, "libga_tsp", seed):
                     continue
                 # LKH-3 first: libga then gets exactly the wall time LKH actually used.
@@ -126,11 +131,15 @@ def run_tsp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[st
                 t0 = time.perf_counter()
                 tour = _elkai.solve_problem(params, problem)
                 lkh_wall = time.perf_counter() - t0
-                lkh_len = tour_length_euc2d(pts, [v - 1 for v in tour])
-                for solver, length, wall in (("lkh3", lkh_len, lkh_wall),):
-                    sink.write(dict(track="tsp", problem=name, n=n, budget=budget, solver=solver, seed=seed,
-                                    score=length, gap_pct=100.0 * (length - TSP_OPT[name]) / TSP_OPT[name],
-                                    wall_s=wall))
+                if tour:
+                    lkh_len = tour_length_euc2d(pts, [v - 1 for v in tour])
+                    sink.write(dict(track="tsp", problem=name, n=n, budget=budget, solver="lkh3", seed=seed,
+                                    score=lkh_len, gap_pct=100.0 * (lkh_len - TSP_OPT[name]) / TSP_OPT[name],
+                                    wall_s=lkh_wall))
+                else:  # time limit reached before the first tour
+                    sink.write(dict(track="tsp", problem=name, n=n, budget=budget, solver="lkh3", seed=seed,
+                                    score=None, gap_pct=None, wall_s=lkh_wall, no_tour=True))
+                    lkh_wall = max(lkh_wall, budget)
                 t0 = time.perf_counter()
                 s = libga.TspSolver(pts, integer_distances=True, seed=seed)
                 build = time.perf_counter() - t0
