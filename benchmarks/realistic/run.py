@@ -605,7 +605,8 @@ CONS_SOLVERS = ("libga_cbo", "libga_clshade", "scipy_cobyqa", "optuna_tpe", "ran
 
 
 def run_cons(sink: Sink, seeds: Sequence[int], solvers: Sequence[str]) -> None:
-    from scipy.optimize import Bounds, NonlinearConstraint, minimize
+    if "scipy_cobyqa" in solvers:
+        from scipy.optimize import Bounds, NonlinearConstraint, minimize
     for name, (lo, hi, fn, best_known) in CONS.items():
         lo_a, hi_a = np.array(lo, float), np.array(hi, float)
         d = len(lo)
