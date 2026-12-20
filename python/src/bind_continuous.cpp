@@ -627,6 +627,8 @@ void bind_continuous(nb::module_& m) {
 
     nb::class_<ga::surrogate::SurrogateMoeadConfig>(m, "SurrogateMoeadConfig")
         .def(nb::init<>())
+        .def_static("compact_sbx", &ga::surrogate::SurrogateMoeadConfig::compact_sbx,
+                    "Favor convergence over front coverage on rugged, low-budget problems.")
         .def_rw("subproblems", &ga::surrogate::SurrogateMoeadConfig::subproblems)
         .def_rw("neighborhood", &ga::surrogate::SurrogateMoeadConfig::neighborhood)
         .def_rw("neighbor_mating_prob", &ga::surrogate::SurrogateMoeadConfig::neighbor_mating_prob)
@@ -641,6 +643,7 @@ void bind_continuous(nb::module_& m) {
         .def_rw("refit_interval", &ga::surrogate::SurrogateMoeadConfig::refit_interval)
         .def_rw("refit_on_improvement", &ga::surrogate::SurrogateMoeadConfig::refit_on_improvement)
         .def_rw("use_surrogate_screening", &ga::surrogate::SurrogateMoeadConfig::use_surrogate_screening)
+        .def_rw("sbx_single_mutation", &ga::surrogate::SurrogateMoeadConfig::sbx_single_mutation)
         .def_rw("sbx_only", &ga::surrogate::SurrogateMoeadConfig::sbx_only)
         .def_rw("ard_refit_interval", &ga::surrogate::SurrogateMoeadConfig::ard_refit_interval);
 

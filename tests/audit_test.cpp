@@ -1674,7 +1674,8 @@ static int audit_r2_cvrp() {
     ga::Random rng(202608);
 
     // R2-CVRP-01: Direct production SWAP* + Top-3 cache + 2-opt* + linked-list invariant verification via improve_observed()
-    {
+    for (bool pair : {false, true}) {
+        int in_place = 0;
         int observed_relocates = 0, observed_swap_stars = 0, observed_two_opt_stars = 0, observed_non_inplace = 0;
         int pairs = 0, swaps21 = 0;
         std::uint64_t total_pen_repairs = 0;
@@ -1683,7 +1684,9 @@ static int audit_r2_cvrp() {
             const int Q = 15 + int(rng.index(20));
             std::vector<problems::CvrpCustomer> cust(n);
             for (auto& c : cust) c = {rng.unit() * 200.0, rng.unit() * 200.0, int(rng.index(std::min(Q, 9) + 1))};
-            problems::Cvrp vrp(100.0, 100.0, cust, Q, (trial % 2 == 0));
+            problems::CvrpConfig cfg;
+            cfg.route_pair_swap_star = pair;
+            problems::Cvrp vrp(100.0, 100.0, cust, Q, (trial % 2 == 0), cfg);
             auto ws = vrp.make_workspace();
             std::vector<int> t(n);
             std::iota(t.begin(), t.end(), 1);
@@ -1738,7 +1741,7 @@ static int audit_r2_cvrp() {
                         const int vp = w.r_prev[v], vn = w.r_next[v];
                         double prod_best = vrp.distance_at(vp, u) + vrp.distance_at(u, vn) - vrp.distance_at(vp, vn);
                         int prod_after = vp;
-                        problems::Cvrp::lookup_top3_excluding(w, rv, v, prod_best, prod_after);
+                        problems::Cvrp::lookup_top3_excluding(w, pair ? u : rv, v, prod_best, prod_after);
                         if (std::abs(prod_best - bf_best) > 1e-8) invariant_ok = false;
                         // Exhaustively insert v into ru after deleting u, independently of the pruning bound.
                         int last = 0;
@@ -1751,6 +1754,12 @@ static int audit_r2_cvrp() {
                             last = next;
                         }
                         const int up = w.r_prev[u], un = w.r_next[u];
+                        if (pair) {
+                            double reverse = vrp.distance_at(up, v) + vrp.distance_at(v, un) - vrp.distance_at(up, un);
+                            int reverse_after = up;
+                            problems::Cvrp::lookup_top3_excluding(w, v, u, reverse, reverse_after);
+                            if (std::abs(reverse - reverse_best) > 1e-8) invariant_ok = false;
+                        }
                         const double saving = vrp.distance_at(up, u) + vrp.distance_at(u, un) - vrp.distance_at(up, un)
                                             + vrp.distance_at(vp, v) + vrp.distance_at(v, vn) - vrp.distance_at(vp, vn);
                         if (std::abs(gain - (saving - bf_best - reverse_best)) > 1e-7) invariant_ok = false;
@@ -1759,6 +1768,7 @@ static int audit_r2_cvrp() {
                     if (kind == problems::Cvrp::MoveKind::inter_relocate_pair) ++pairs;
                     if (kind == problems::Cvrp::MoveKind::inter_swap_21) ++swaps21;
                     if (kind == problems::Cvrp::MoveKind::inter_relocate) ++observed_relocates;
+                    if (kind == problems::Cvrp::MoveKind::inter_swap_11) ++in_place;
                     if (kind == problems::Cvrp::MoveKind::inter_swap_star) ++observed_swap_stars;
                     if (kind == problems::Cvrp::MoveKind::inter_two_opt_star) ++observed_two_opt_stars;
                     if (std::abs((cost_before_move - c) - gain) > 1e-7 || c >= cost_before_move)
@@ -1784,6 +1794,7 @@ static int audit_r2_cvrp() {
             double c2 = vrp.evaluate({t2.data(), std::size_t(n)}, ws);
             const double c2_0 = c2;
             // Reuse the workspace across interruption and counter rollover.
+            ws.cur_ins_stamp = std::numeric_limits<std::uint32_t>::max();
             ws.ls_tick = std::numeric_limits<std::uint32_t>::max();
             ga::Budget short_run(1 + trial);
             vrp.improve({t2.data(), std::size_t(n)}, c2, ws, rng, short_run);
@@ -1800,9 +1811,16 @@ static int audit_r2_cvrp() {
         }
         CHECK(pairs > 0 && swaps21 > 0);
         CHECK(observed_relocates > 50);
-        CHECK(observed_swap_stars > 50);
+        if (pair) {
+            CHECK(in_place > 50);
+            CHECK(observed_swap_stars > 0);
+            CHECK(observed_non_inplace > 0);
+        } else {
+            CHECK(in_place == 0);
+            CHECK(observed_swap_stars > 50);
+            CHECK(observed_non_inplace > 20);
+        }
         CHECK(observed_two_opt_stars > 20);
-        CHECK(observed_non_inplace > 20);
         CHECK(total_pen_repairs > 0);
     }
 

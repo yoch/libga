@@ -2427,7 +2427,7 @@ static void v9_0_algorithmic_tests() {
     }
 }
 
-static void surrogate_sbx_tests() {
+static void surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig cfg) {
     struct Dtlz1Scaled {
         double scale = 1.0;
         std::size_t size() const noexcept { return 8; }
@@ -2447,7 +2447,6 @@ static void surrogate_sbx_tests() {
         }
     };
     Dtlz1Scaled p_full{1.0}, p_chunk{1.0}, p_tiny{1e-60}, p_huge{1e60};
-    ga::surrogate::SurrogateMoeadConfig cfg;
     cfg.sbx_only = true;
     ga::surrogate::SurrogateMoeaD<Dtlz1Scaled> s_full(p_full, 9102, cfg), s_chunk(p_chunk, 9102, cfg);
     ga::Budget b_full(120);
@@ -2503,7 +2502,8 @@ int main() {
         v8_2_parallel_island_tests();
         v8_3_quality_tests();
         v9_0_algorithmic_tests();
-        surrogate_sbx_tests();
+        surrogate_sbx_tests({});
+        surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig::compact_sbx());
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';

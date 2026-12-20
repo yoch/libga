@@ -28,7 +28,21 @@ struct SurrogateMoeadConfig {
     bool refit_on_improvement = true;   // Also refit immediately when an ideal-point objective improves
     bool use_surrogate_screening = true;// true => GP LCB Tchebycheff screening; false => random pick among pre_candidates (E01 ablation)
     std::size_t ard_refit_interval = 8; // Hold ARD lengthscales up to K non-improving samples for O(M^2) incremental Cholesky
-    bool sbx_only = false;              // Two sampled parents, no DE or forced mutation coordinate
+    bool sbx_only = false;             // Sample both parents and skip DE.
+    bool sbx_single_mutation = false;  // After SBX, one Gaussian step (mut_sigma) instead of polynomial mutation.
+
+    // Favor convergence over front coverage on rugged problems with few evaluations.
+    static SurrogateMoeadConfig compact_sbx() noexcept {
+        SurrogateMoeadConfig cfg;
+        cfg.sbx_only = true;
+        cfg.subproblems = 6;
+        cfg.neighborhood = 4;
+        cfg.max_replacements = cfg.neighborhood;
+        cfg.lcb_kappa = 0.0; // Rank candidates by predicted means.
+        cfg.sbx_single_mutation = true;
+        cfg.mut_sigma = 0.025;
+        return cfg;
+    }
 };
 
 // Surrogate-Assisted MOEA/D (SA-MOEA/D): combines normalized MOEA/D Tchebycheff decomposition with M independent
@@ -317,7 +331,7 @@ public:
                     const double* x1 = pop_x_.data() + p1 * n_;
                     const double* x2 = pop_x_.data() + p2 * n_;
 
-                    const std::size_t j_rand = cfg_.sbx_only ? n_ : rng_.index(n_);
+                    const std::size_t j_rand = cfg_.sbx_only && !cfg_.sbx_single_mutation ? n_ : rng_.index(n_);
                     const bool use_de = !cfg_.sbx_only && ((n_trials == 1 ? evaluations : tc) & 1u) == 0u;
                     if (use_de) {
                         const double F = cfg_.de_f * (0.7 + 0.6 * rng_.unit());
@@ -356,7 +370,9 @@ public:
                                 const double c2 = 0.5 * ((1.0 - beta) * ui + (1.0 + beta) * u1);
                                 u_val = (rng_.unit() < 0.5) ? c1 : c2;
                             }
-                            if (d == j_rand || rng_.unit() < p_mut) {
+                            if (cfg_.sbx_single_mutation) {
+                                if (d == j_rand) u_val += cfg_.mut_sigma * rng_.normal();
+                            } else if (d == j_rand || rng_.unit() < p_mut) {
                                 const double u = rng_.unit();
                                 const double dq = (u < 0.5)
                                     ? (std::pow(2.0 * u, 1.0 / 21.0) - 1.0)

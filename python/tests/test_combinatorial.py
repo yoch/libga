@@ -85,7 +85,8 @@ def test_vrptw_solver_and_independent_route_verification():
     assert math.isclose(sol["distance"], tot_dist, rel_tol=1e-11, abs_tol=1e-11)
 
 
-def test_cvrp_solver_and_independent_verification():
+@pytest.mark.parametrize("pair", [False, True])
+def test_cvrp_solver_and_independent_verification(pair):
     rng = np.random.default_rng(77)
     n = 15
     customers = np.column_stack([
@@ -94,7 +95,10 @@ def test_cvrp_solver_and_independent_verification():
         rng.integers(5, 16, size=n).astype(np.float64),
     ])
     cap = 45
-    solver = libga.CvrpSolver(50.0, 50.0, customers, capacity=cap, seed=11)
+    cfg = libga.CvrpConfig()
+    assert not cfg.route_pair_swap_star
+    cfg.route_pair_swap_star = pair
+    solver = libga.CvrpSolver(50.0, 50.0, customers, capacity=cap, seed=11, config=cfg)
     solver.run(libga.Budget(3000))
     sol = solver.decoded_solution()
 
