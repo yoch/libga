@@ -23,6 +23,9 @@ struct TspConfig {
     int eax_brood = 2;
     bool eax_block2 = true;
     double mutation = 0.30;
+#ifndef GA_CODINGAME
+    bool sparse_alpha_candidates = false;
+#endif
 };
 struct TspStats {
     std::uint64_t opt_attempts = 0, opt_moves = 0, eax_cycles = 0, repairs = 0, repair_aborts = 0;
@@ -126,6 +129,8 @@ public:
         std::uint64_t dist_evals = 0;
         std::uint64_t sq_rejected = 0;
         std::uint64_t top_insertions = 0;
+        int hk_edges = 0;
+        double hk_1tree_bound = 0.0;
     };
 #endif
 
@@ -135,6 +140,8 @@ private:
     bool dense_ = true;
     bool integer_distances_ = false;
     bool all_coincident_ = false;
+    double hk_bound_ = 0.0;
+    bool hk_bound_valid_ = false; // True iff hk_bound_ comes from a 1-tree on the complete graph (dense Held-Karp)
     std::uint64_t instance_id_ = next_instance_id();
     SparseBuildStats sparse_stats_{};
 #endif
@@ -1073,6 +1080,458 @@ private:
         sparse_stats_.sq_rejected = tot_sq_rej;
         sparse_stats_.top_insertions = tot_ins;
     }
+
+    // Fast O(|E| log N) Sparse Quadrant-Bridged Held-Karp 1-Tree + Kruskal Union-by-Rank DSU Path-Max LCA.
+    // Populates hybrid LKH near_ and alpha_near_ without allocating an N^2 distance matrix.
+    void build_sparse_alpha_candidates(std::vector<Point> const& pts) {
+        if (n_ < 6 || ka_ <= 0 || k_ <= 0) return;
+        double min_x = pts[0].x, max_x = pts[0].x, min_y = pts[0].y, max_y = pts[0].y;
+        for (int i = 1; i < n_; ++i) {
+            min_x = std::min(min_x, pts[i].x); max_x = std::max(max_x, pts[i].x);
+            min_y = std::min(min_y, pts[i].y); max_y = std::max(max_y, pts[i].y);
+        }
+        if (min_x == max_x && min_y == max_y) return;
+
+        auto edge_dist = [&](int a, int b) noexcept -> double {
+            if (dense_) return dist_[std::size_t(a) * n_ + b];
+            const double d = euclid_distance(pts[a].x - pts[b].x, pts[a].y - pts[b].y);
+            return integer_distances_ ? std::floor(d + 0.5) : d;
+        };
+
+        struct HkEdge { int u, v; double d; unsigned char in_tree; };
+        std::vector<HkEdge> edges;
+        const int knn_take = k_;
+        edges.reserve(static_cast<std::size_t>(n_) * static_cast<std::size_t>(knn_take + 6));
+
+        auto push_edge = [&](int a, int b, double d) {
+            if (a == b || a < 0 || b < 0) return;
+            if (a > b) std::swap(a, b);
+            edges.push_back({a, b, d, 0});
+        };
+
+        // 1. Top Euclidean nearest-neighbor edges from near_
+        for (int i = 0; i < n_; ++i) {
+            const Neighbor* nb = near_.data() + std::size_t(i) * k_;
+            for (int q = 0; q < knn_take; ++q) push_edge(i, nb[q].city, nb[q].dist);
+        }
+
+        // 2. Dual-axis (x & y) quadrant bridge edges + spatial ring backbone (guarantees valid 1-tree)
+        std::vector<int> ord_x(static_cast<std::size_t>(n_)), ord_y(static_cast<std::size_t>(n_));
+        std::vector<int> pos_y(static_cast<std::size_t>(n_));
+        std::iota(ord_x.begin(), ord_x.end(), 0);
+        std::sort(ord_x.begin(), ord_x.end(), [&](int a, int b) {
+            return (pts[a].x != pts[b].x) ? (pts[a].x < pts[b].x)
+                                          : ((pts[a].y != pts[b].y) ? (pts[a].y < pts[b].y) : (a < b));
+        });
+        std::iota(ord_y.begin(), ord_y.end(), 0);
+        std::sort(ord_y.begin(), ord_y.end(), [&](int a, int b) {
+            return (pts[a].y != pts[b].y) ? (pts[a].y < pts[b].y)
+                                          : ((pts[a].x != pts[b].x) ? (pts[a].x < pts[b].x) : (a < b));
+        });
+        for (int idx = 0; idx < n_; ++idx) pos_y[static_cast<std::size_t>(ord_y[static_cast<std::size_t>(idx)])] = idx;
+
+        const int stride = std::max(1, n_ / 16);
+        for (int idx = 0; idx < n_; ++idx) {
+            const int u = ord_x[static_cast<std::size_t>(idx)];
+            const int nxt_u = ord_x[static_cast<std::size_t>((idx + 1) % n_)];
+            push_edge(u, nxt_u, edge_dist(u, nxt_u));
+            const int uy = ord_y[static_cast<std::size_t>(idx)];
+            const int nxt_uy = ord_y[static_cast<std::size_t>((idx + 1) % n_)];
+            push_edge(uy, nxt_uy, edge_dist(uy, nxt_uy));
+
+            int q_best[4] = {-1, -1, -1, -1};
+            double q_dist[4] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+            auto consider = [&](int v) noexcept {
+                if (v == u) return;
+                const double dx = pts[v].x - pts[u].x, dy = pts[v].y - pts[u].y;
+                const int qid = (dx < 0.0 ? 1 : 0) + (dy < 0.0 ? 2 : 0);
+                const double d = edge_dist(u, v);
+                if (d < q_dist[qid]) { q_dist[qid] = d; q_best[qid] = v; }
+            };
+            const int lo = std::max(0, idx - 40), hi = std::min(n_ - 1, idx + 40);
+            for (int t = lo; t <= hi; ++t) consider(ord_x[static_cast<std::size_t>(t)]);
+            const int py = pos_y[static_cast<std::size_t>(u)];
+            const int loy = std::max(0, py - 40), hiy = std::min(n_ - 1, py + 40);
+            for (int t = loy; t <= hiy; ++t) consider(ord_y[static_cast<std::size_t>(t)]);
+            for (int t = 0; t < n_; t += stride) consider(ord_x[static_cast<std::size_t>(t)]);
+            for (int qid = 0; qid < 4; ++qid) {
+                if (q_best[qid] >= 0) push_edge(u, q_best[qid], q_dist[qid]);
+            }
+        }
+        push_edge(0, ord_x[0], edge_dist(0, ord_x[0]));
+        push_edge(0, ord_x[static_cast<std::size_t>(n_ / 2)], edge_dist(0, ord_x[static_cast<std::size_t>(n_ / 2)]));
+
+        // 2b. Inter-cluster portal bridging (k-NN connected components + coarse spatial grid cells)
+        // Search small group pairs exhaustively and sample portals for larger pairs.
+        {
+            std::vector<int> cp(static_cast<std::size_t>(n_));
+            std::iota(cp.begin(), cp.end(), 0);
+            auto cfind = [&](int x) noexcept -> int {
+                while (cp[static_cast<std::size_t>(x)] != x) {
+                    cp[static_cast<std::size_t>(x)] = cp[static_cast<std::size_t>(cp[static_cast<std::size_t>(x)])];
+                    x = cp[static_cast<std::size_t>(x)];
+                }
+                return x;
+            };
+            const int k_cc = std::min(k_, 8);
+            for (int i = 0; i < n_; ++i) {
+                const Neighbor* nb = near_.data() + std::size_t(i) * k_;
+                int ri = cfind(i);
+                for (int q = 0; q < k_cc; ++q) {
+                    const int rj = cfind(nb[q].city);
+                    if (ri != rj) { cp[static_cast<std::size_t>(rj)] = ri; }
+                }
+            }
+            std::vector<int> cid(static_cast<std::size_t>(n_), -1);
+            int num_comp = 0;
+            for (int i = 0; i < n_; ++i) {
+                const int r = cfind(i);
+                if (cid[static_cast<std::size_t>(r)] < 0) cid[static_cast<std::size_t>(r)] = num_comp++;
+            }
+            for (int i = 0; i < n_; ++i) cid[static_cast<std::size_t>(i)] = cid[static_cast<std::size_t>(cfind(i))];
+
+            auto bridge_groups = [&](std::vector<int> const& gid, int ng, int max_nbrs, int top_bridges) {
+                if (ng < 2 || ng > 256) return;
+                std::vector<int> goff(static_cast<std::size_t>(ng) + 1, 0);
+                for (int i = 0; i < n_; ++i) ++goff[static_cast<std::size_t>(gid[static_cast<std::size_t>(i)]) + 1];
+                for (int g = 0; g < ng; ++g) goff[static_cast<std::size_t>(g) + 1] += goff[static_cast<std::size_t>(g)];
+                std::vector<int> gcur(goff.begin(), goff.begin() + ng);
+                std::vector<int> gmem(static_cast<std::size_t>(n_));
+                std::vector<double> gcx(static_cast<std::size_t>(ng), 0.0), gcy(static_cast<std::size_t>(ng), 0.0);
+                for (int i = 0; i < n_; ++i) {
+                    const int g = gid[static_cast<std::size_t>(i)];
+                    gmem[static_cast<std::size_t>(gcur[static_cast<std::size_t>(g)]++)] = i;
+                    gcx[static_cast<std::size_t>(g)] += pts[i].x;
+                    gcy[static_cast<std::size_t>(g)] += pts[i].y;
+                }
+                for (int g = 0; g < ng; ++g) {
+                    const int cnt = goff[static_cast<std::size_t>(g) + 1] - goff[static_cast<std::size_t>(g)];
+                    if (cnt > 0) { gcx[static_cast<std::size_t>(g)] /= cnt; gcy[static_cast<std::size_t>(g)] /= cnt; }
+                }
+                // Precompute up to 8 extreme/boundary portal cities per group for large groups
+                std::vector<int> portals(static_cast<std::size_t>(ng) * 8, -1);
+                std::vector<int> pcnt(static_cast<std::size_t>(ng), 0);
+                for (int g = 0; g < ng; ++g) {
+                    const int b = goff[static_cast<std::size_t>(g)], e = goff[static_cast<std::size_t>(g) + 1];
+                    if (b >= e) continue;
+                    int ext[8];
+                    for (int k = 0; k < 8; ++k) ext[k] = gmem[static_cast<std::size_t>(b)];
+                    for (int t = b + 1; t < e; ++t) {
+                        const int u = gmem[static_cast<std::size_t>(t)];
+                        const double ux = pts[u].x, uy = pts[u].y;
+                        if (ux < pts[ext[0]].x) ext[0] = u;
+                        if (ux > pts[ext[1]].x) ext[1] = u;
+                        if (uy < pts[ext[2]].y) ext[2] = u;
+                        if (uy > pts[ext[3]].y) ext[3] = u;
+                        if (ux + uy < pts[ext[4]].x + pts[ext[4]].y) ext[4] = u;
+                        if (ux + uy > pts[ext[5]].x + pts[ext[5]].y) ext[5] = u;
+                        if (ux - uy < pts[ext[6]].x - pts[ext[6]].y) ext[6] = u;
+                        if (ux - uy > pts[ext[7]].x - pts[ext[7]].y) ext[7] = u;
+                    }
+                    int m = 0;
+                    for (int k = 0; k < 8; ++k) {
+                        bool dup = false;
+                        for (int j = 0; j < m; ++j) if (portals[static_cast<std::size_t>(g) * 8 + j] == ext[k]) { dup = true; break; }
+                        if (!dup) portals[static_cast<std::size_t>(g) * 8 + m++] = ext[k];
+                    }
+                    pcnt[static_cast<std::size_t>(g)] = m;
+                }
+                std::vector<int> gorder(static_cast<std::size_t>(ng));
+                std::vector<double> gdist(static_cast<std::size_t>(ng));
+                for (int g = 0; g < ng; ++g) {
+                    const int b1 = goff[static_cast<std::size_t>(g)], e1 = goff[static_cast<std::size_t>(g) + 1];
+                    const int s1 = e1 - b1;
+                    if (s1 <= 0) continue;
+                    int ocnt = 0;
+                    for (int h = 0; h < ng; ++h) {
+                        if (h == g || goff[static_cast<std::size_t>(h) + 1] <= goff[static_cast<std::size_t>(h)]) continue;
+                        const double dx = gcx[static_cast<std::size_t>(h)] - gcx[static_cast<std::size_t>(g)];
+                        const double dy = gcy[static_cast<std::size_t>(h)] - gcy[static_cast<std::size_t>(g)];
+                        const double d2 = dx * dx + dy * dy;
+                        gdist[static_cast<std::size_t>(h)] = std::isfinite(d2) ? d2 : std::numeric_limits<double>::infinity();
+                        gorder[static_cast<std::size_t>(ocnt++)] = h;
+                    }
+                    const int take = std::min(max_nbrs, ocnt);
+                    std::partial_sort(gorder.begin(), gorder.begin() + take, gorder.begin() + ocnt,
+                        [&](int a, int b) {
+                            const double da = gdist[static_cast<std::size_t>(a)], db = gdist[static_cast<std::size_t>(b)];
+                            return (da != db) ? (da < db) : (a < b);
+                        });
+                    for (int ti = 0; ti < take; ++ti) {
+                        const int h = gorder[static_cast<std::size_t>(ti)];
+                        const int b2 = goff[static_cast<std::size_t>(h)], e2 = goff[static_cast<std::size_t>(h) + 1];
+                        const int s2 = e2 - b2;
+                        int bu[4] = {-1, -1, -1, -1}, bv[4] = {-1, -1, -1, -1};
+                        double bd[4] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                                        std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+                        const int nb_keep = std::min(4, top_bridges);
+                        auto try_pair = [&](int u, int v) noexcept {
+                            const double d = edge_dist(u, v);
+                            if (d >= bd[nb_keep - 1]) return;
+                            int ins = nb_keep - 1;
+                            while (ins > 0 && d < bd[ins - 1]) {
+                                bd[ins] = bd[ins - 1]; bu[ins] = bu[ins - 1]; bv[ins] = bv[ins - 1];
+                                --ins;
+                            }
+                            bd[ins] = d; bu[ins] = u; bv[ins] = v;
+                        };
+                        if (static_cast<std::size_t>(s1) * static_cast<std::size_t>(s2) <= 4096u) {
+                            for (int i1 = b1; i1 < e1; ++i1) {
+                                const int u = gmem[static_cast<std::size_t>(i1)];
+                                for (int i2 = b2; i2 < e2; ++i2) try_pair(u, gmem[static_cast<std::size_t>(i2)]);
+                            }
+                        } else {
+                            const int p1 = pcnt[static_cast<std::size_t>(g)], p2 = pcnt[static_cast<std::size_t>(h)];
+                            const int st1 = std::max(1, s1 / 24), st2 = std::max(1, s2 / 24);
+                            for (int k1 = 0; k1 < p1; ++k1) {
+                                const int u = portals[static_cast<std::size_t>(g) * 8 + k1];
+                                for (int k2 = 0; k2 < p2; ++k2) try_pair(u, portals[static_cast<std::size_t>(h) * 8 + k2]);
+                                for (int i2 = b2; i2 < e2; i2 += st2) try_pair(u, gmem[static_cast<std::size_t>(i2)]);
+                            }
+                            for (int i1 = b1; i1 < e1; i1 += st1) {
+                                const int u = gmem[static_cast<std::size_t>(i1)];
+                                for (int k2 = 0; k2 < p2; ++k2) try_pair(u, portals[static_cast<std::size_t>(h) * 8 + k2]);
+                            }
+                        }
+                        for (int k = 0; k < nb_keep; ++k) {
+                            if (bu[k] >= 0) push_edge(bu[k], bv[k], bd[k]);
+                        }
+                    }
+                }
+            };
+
+            if (num_comp >= 2 && num_comp <= 256) {
+                bridge_groups(cid, num_comp, 8, 4);
+            }
+            // Coarse spatial grid cell bridging (handles multi-scale clusters bridged by sparse background points)
+            const double dx_span = max_x - min_x;
+            const double dy_span = max_y - min_y;
+            if (std::isfinite(dx_span) && std::isfinite(dy_span) && (dx_span > 0.0 || dy_span > 0.0)) {
+                const int gside = std::max(4, std::min(12, static_cast<int>(std::sqrt(double(n_) / 16.0))));
+                const double inv_x = (dx_span > 0.0) ? (double(gside) / dx_span) : 0.0;
+                const double inv_y = (dy_span > 0.0) ? (double(gside) / dy_span) : 0.0;
+                std::vector<int> raw_cell(static_cast<std::size_t>(n_));
+                std::vector<int> cell_map(static_cast<std::size_t>(gside * gside), -1);
+                int num_cells = 0;
+                for (int i = 0; i < n_; ++i) {
+                    const double fx = (pts[i].x - min_x) * inv_x;
+                    const double fy = (pts[i].y - min_y) * inv_y;
+                    const int gx = std::isfinite(fx) ? std::max(0, std::min(gside - 1, static_cast<int>(fx))) : 0;
+                    const int gy = std::isfinite(fy) ? std::max(0, std::min(gside - 1, static_cast<int>(fy))) : 0;
+                    const int key = gy * gside + gx;
+                    if (cell_map[static_cast<std::size_t>(key)] < 0) cell_map[static_cast<std::size_t>(key)] = num_cells++;
+                    raw_cell[static_cast<std::size_t>(i)] = cell_map[static_cast<std::size_t>(key)];
+                }
+                if (num_cells >= 2 && num_cells <= 144) {
+                    bridge_groups(raw_cell, num_cells, 6, 2);
+                }
+            }
+        }
+
+        std::sort(edges.begin(), edges.end(), [](HkEdge const& a, HkEdge const& b) {
+            return (a.u != b.u) ? (a.u < b.u) : (a.v < b.v);
+        });
+        edges.erase(std::unique(edges.begin(), edges.end(), [](HkEdge const& a, HkEdge const& b) {
+            return a.u == b.u && a.v == b.v;
+        }), edges.end());
+        const std::size_t m_edges = edges.size();
+        if (m_edges < static_cast<std::size_t>(n_)) return;
+
+        // 3. Held-Karp 1-tree subgradient ascent with Kruskal Union-by-Rank DSU (no path compression)
+        std::vector<double> pi(static_cast<std::size_t>(n_), 0.0), best_pi(static_cast<std::size_t>(n_), 0.0);
+        std::vector<double> dsu_w(static_cast<std::size_t>(n_), 0.0), e_cost(m_edges, 0.0);
+        std::vector<int> deg(static_cast<std::size_t>(n_), 0), last_v(static_cast<std::size_t>(n_), 0);
+        std::vector<int> dsu_p(static_cast<std::size_t>(n_), 0), dsu_r(static_cast<std::size_t>(n_), 0);
+        std::vector<std::size_t> e_ord(m_edges);
+        std::iota(e_ord.begin(), e_ord.end(), std::size_t(0));
+        std::size_t spec_e2 = m_edges;
+
+        auto dsu_root = [&](int x) noexcept -> int {
+            while (dsu_p[static_cast<std::size_t>(x)] != x) x = dsu_p[static_cast<std::size_t>(x)];
+            return x;
+        };
+
+        auto eval_1tree = [&](std::vector<double> const& p, bool mark_edges) -> double {
+            for (std::size_t ei = 0; ei < m_edges; ++ei) {
+                e_cost[ei] = edges[ei].d + p[static_cast<std::size_t>(edges[ei].u)] + p[static_cast<std::size_t>(edges[ei].v)];
+                if (mark_edges) edges[ei].in_tree = 0;
+            }
+            std::sort(e_ord.begin(), e_ord.end(), [&](std::size_t a, std::size_t b) {
+                return (e_cost[a] != e_cost[b]) ? (e_cost[a] < e_cost[b]) : (a < b);
+            });
+            std::fill(deg.begin(), deg.end(), 0);
+            for (int i = 0; i < n_; ++i) {
+                dsu_p[static_cast<std::size_t>(i)] = i;
+                dsu_r[static_cast<std::size_t>(i)] = 0;
+                dsu_w[static_cast<std::size_t>(i)] = 0.0;
+            }
+            double total = 0.0;
+            int mst_cnt = 0, deg0 = 0;
+            spec_e2 = m_edges;
+            for (std::size_t ei : e_ord) {
+                const int u = edges[ei].u, v = edges[ei].v;
+                if (u == 0 || v == 0) {
+                    if (deg0 == 1) {
+                        if (spec_e2 == m_edges) spec_e2 = ei;
+                        if (mst_cnt == n_ - 1 && spec_e2 < m_edges) break;
+                        continue;
+                    }
+                    ++deg0;
+                }
+                int ru = dsu_root(u), rv = dsu_root(v);
+                if (ru != rv) {
+                    if (dsu_r[static_cast<std::size_t>(ru)] < dsu_r[static_cast<std::size_t>(rv)]) std::swap(ru, rv);
+                    dsu_p[static_cast<std::size_t>(rv)] = ru;
+                    dsu_w[static_cast<std::size_t>(rv)] = e_cost[ei];
+                    if (dsu_r[static_cast<std::size_t>(ru)] == dsu_r[static_cast<std::size_t>(rv)])
+                        ++dsu_r[static_cast<std::size_t>(ru)];
+                    total += e_cost[ei];
+                    ++deg[static_cast<std::size_t>(u)];
+                    ++deg[static_cast<std::size_t>(v)];
+                    if (mark_edges) edges[ei].in_tree = 1;
+                    if (++mst_cnt == n_ - 1 && spec_e2 < m_edges) break;
+                }
+            }
+            if (mst_cnt < n_ - 1 || spec_e2 == m_edges) return -std::numeric_limits<double>::infinity();
+            total += e_cost[spec_e2];
+            ++deg[static_cast<std::size_t>(edges[spec_e2].u)];
+            ++deg[static_cast<std::size_t>(edges[spec_e2].v)];
+            if (mark_edges) edges[spec_e2].in_tree = 1;
+            double sum_p = 0.0;
+            for (double x : p) sum_p += x;
+            const double w = total - 2.0 * sum_p;
+            return std::isfinite(w) ? w : -std::numeric_limits<double>::infinity();
+        };
+
+        const double W0 = eval_1tree(pi, false);
+        if (!std::isfinite(W0) || W0 <= 1e-12) return;
+        double best_W = W0, cur_W = W0;
+        const int max_it = (n_ > 4000) ? 6 : ((n_ > 1500) ? 10 : 18);
+        double step = W0 / (2.0 * double(n_));
+        for (int it = 0; it < max_it; ++it) {
+            // `deg` describes the 1-tree of the current `pi`: if it is already a tour, keep that exact `pi`
+            // (checked BEFORE the subgradient step, like the dense ascent).
+            bool all_two = true;
+            for (int i = 0; i < n_ && all_two; ++i) all_two = (deg[static_cast<std::size_t>(i)] == 2);
+            if (all_two) {
+                if (cur_W >= best_W) { best_W = cur_W; best_pi = pi; }
+                break;
+            }
+            double mean = 0.0;
+            for (int i = 0; i < n_; ++i) {
+                const int v = deg[static_cast<std::size_t>(i)] - 2;
+                pi[static_cast<std::size_t>(i)] += step * (0.7 * double(v) + 0.3 * double(last_v[static_cast<std::size_t>(i)]));
+                last_v[static_cast<std::size_t>(i)] = v;
+                mean += pi[static_cast<std::size_t>(i)];
+            }
+            mean /= double(n_);
+            for (double& x : pi) x -= mean;
+            const double W = eval_1tree(pi, false);
+            if (!std::isfinite(W)) break;
+            cur_W = W;
+            if (W > best_W) { best_W = W; best_pi = pi; }
+            if (it == max_it / 2 || it == (3 * max_it) / 4) step *= 0.5;
+        }
+        if (eval_1tree(best_pi, true) < W0) {
+            std::fill(best_pi.begin(), best_pi.end(), 0.0);
+            best_W = eval_1tree(best_pi, true);
+        }
+        hk_bound_ = best_W;
+        hk_bound_valid_ = false; // 1-tree restricted to the sparse candidate graph: NOT a proven lower bound
+        sparse_stats_.hk_edges = static_cast<int>(m_edges);
+        sparse_stats_.hk_1tree_bound = best_W;
+
+        // 4. Exact MST path-max query directly on the height <= log2(N) Kruskal DSU tree (16 lines, O(log N))
+        const double spec2_cost = (spec_e2 < m_edges) ? e_cost[spec_e2] : 0.0;
+        const double eps_snap = 1e-12 * std::max(1.0, W0 / double(n_));
+        auto dsu_path_max = [&](int u, int v) noexcept -> double {
+            int du = 0, dv = 0;
+            for (int x = u; dsu_p[static_cast<std::size_t>(x)] != x; x = dsu_p[static_cast<std::size_t>(x)]) ++du;
+            for (int x = v; dsu_p[static_cast<std::size_t>(x)] != x; x = dsu_p[static_cast<std::size_t>(x)]) ++dv;
+            double res = -std::numeric_limits<double>::infinity();
+            while (du > dv) { res = std::max(res, dsu_w[static_cast<std::size_t>(u)]); u = dsu_p[static_cast<std::size_t>(u)]; --du; }
+            while (dv > du) { res = std::max(res, dsu_w[static_cast<std::size_t>(v)]); v = dsu_p[static_cast<std::size_t>(v)]; --dv; }
+            while (u != v) {
+                res = std::max(res, std::max(dsu_w[static_cast<std::size_t>(u)], dsu_w[static_cast<std::size_t>(v)]));
+                u = dsu_p[static_cast<std::size_t>(u)];
+                v = dsu_p[static_cast<std::size_t>(v)];
+            }
+            return res;
+        };
+
+        struct AlphaEntry { double alpha, dist; int city; };
+        std::vector<int> bucket_off(static_cast<std::size_t>(n_) + 1, 0);
+        for (auto const& e : edges) {
+            ++bucket_off[static_cast<std::size_t>(e.u) + 1];
+            ++bucket_off[static_cast<std::size_t>(e.v) + 1];
+        }
+        for (int i = 0; i < n_; ++i)
+            bucket_off[static_cast<std::size_t>(i) + 1] += bucket_off[static_cast<std::size_t>(i)];
+        std::vector<int> cur_off(bucket_off.begin(), bucket_off.begin() + n_);
+        std::vector<AlphaEntry> entries(m_edges * 2);
+
+        for (std::size_t ei = 0; ei < m_edges; ++ei) {
+            const int u = edges[ei].u, v = edges[ei].v;
+            double a_val;
+            if (edges[ei].in_tree) {
+                a_val = -1.0;
+            } else {
+                const double beta = (u == 0 || v == 0) ? spec2_cost : dsu_path_max(u, v);
+                a_val = std::max(0.0, e_cost[ei] - beta);
+                if (a_val <= eps_snap) a_val = 0.0;
+            }
+            entries[static_cast<std::size_t>(cur_off[static_cast<std::size_t>(u)]++)] = {a_val, edges[ei].d, v};
+            entries[static_cast<std::size_t>(cur_off[static_cast<std::size_t>(v)]++)] = {a_val, edges[ei].d, u};
+        }
+
+        const int alpha_quota = std::min(k_, std::max(8, k_ / 2));
+        std::vector<Neighbor> merged(static_cast<std::size_t>(k_));
+        for (int i = 0; i < n_; ++i) {
+            const int beg = bucket_off[static_cast<std::size_t>(i)];
+            const int end = bucket_off[static_cast<std::size_t>(i) + 1];
+            const int len = end - beg;
+            const int sort_k = std::min(std::max(ka_, alpha_quota), len);
+            if (sort_k > 0) {
+                std::partial_sort(entries.begin() + beg, entries.begin() + beg + sort_k, entries.begin() + end,
+                    [](AlphaEntry const& a, AlphaEntry const& b) noexcept {
+                        if (a.alpha != b.alpha) return a.alpha < b.alpha;
+                        return (a.dist != b.dist) ? (a.dist < b.dist) : (a.city < b.city);
+                    });
+            }
+            Neighbor* adst = alpha_near_.data() + std::size_t(i) * ka_;
+            const int take_a = std::min(ka_, sort_k);
+            for (int t = 0; t < take_a; ++t) {
+                const auto& ent = entries[static_cast<std::size_t>(beg + t)];
+                adst[t] = {ent.city, ent.dist};
+            }
+            Neighbor* ndst = near_.data() + std::size_t(i) * k_;
+            if (take_a < ka_) {
+                int filled = take_a;
+                for (int q = 0; q < k_ && filled < ka_; ++q) {
+                    bool dup = false;
+                    for (int t = 0; t < filled; ++t) if (adst[t].city == ndst[q].city) { dup = true; break; }
+                    if (!dup) adst[filled++] = ndst[q];
+                }
+            }
+            // Hybrid LKH candidate list in near_: top alpha_quota 1-tree candidates + Euclidean fill, sorted by (dist, city)
+            int mcnt = 0;
+            const int take_q = std::min(alpha_quota, sort_k);
+            for (int t = 0; t < take_q; ++t) {
+                const auto& ent = entries[static_cast<std::size_t>(beg + t)];
+                merged[static_cast<std::size_t>(mcnt++)] = {ent.city, ent.dist};
+            }
+            for (int q = 0; q < k_ && mcnt < k_; ++q) {
+                bool dup = false;
+                for (int t = 0; t < mcnt; ++t) if (merged[static_cast<std::size_t>(t)].city == ndst[q].city) { dup = true; break; }
+                if (!dup) merged[static_cast<std::size_t>(mcnt++)] = ndst[q];
+            }
+            std::sort(merged.begin(), merged.begin() + mcnt, [](Neighbor const& a, Neighbor const& b) noexcept {
+                return (a.dist != b.dist) ? (a.dist < b.dist) : (a.city < b.city);
+            });
+            for (int j = 0; j < mcnt; ++j) ndst[j] = merged[static_cast<std::size_t>(j)];
+        }
+    }
 #endif
 
     void build_candidates() {
@@ -1084,7 +1543,11 @@ private:
         }
 #endif
         std::vector<int> cand(n_);
+#ifndef GA_CODINGAME
+        const bool use_alpha = config_.alpha_candidates && !config_.sparse_alpha_candidates && n_ > k_ + 1 && n_ >= 6 && n_ <= 1500;
+#else
         const bool use_alpha = config_.alpha_candidates && n_ > k_ + 1 && n_ >= 6 && n_ <= 1500;
+#endif
         if (!use_alpha) {
             for (int i = 0; i < n_; ++i) {
                 const double* row = dist_.data() + std::size_t(i) * n_;
@@ -1177,6 +1640,10 @@ private:
             }
         }
         if (one_tree(best_pi) < W0) { std::fill(best_pi.begin(), best_pi.end(), 0.0); one_tree(best_pi); }
+#ifndef GA_CODINGAME
+        hk_bound_ = std::max(W0, best_W);
+        hk_bound_valid_ = true;
+#endif
         std::vector<int> head(n_, -1), to(2 * n_), nxt(2 * n_);
         std::vector<double> wgt(2 * n_);
         int ec = 0;
@@ -1734,6 +2201,11 @@ public:
             }
         }
         build_candidates();
+#ifndef GA_CODINGAME
+        if (config_.alpha_candidates && config_.sparse_alpha_candidates && n_ > k_ + 1 && n_ >= 6) {
+            build_sparse_alpha_candidates(points);
+        }
+#endif
     }
 
     Workspace make_workspace() const { return Workspace(std::max(1, n_)); }
@@ -1743,6 +2215,12 @@ public:
     bool is_sparse() const noexcept { return !dense_; }
     std::uint64_t instance_id() const noexcept { return instance_id_; }
     SparseBuildStats const& sparse_build_stats() const noexcept { return sparse_stats_; }
+    // Weight of the best Held-Karp 1-tree found during candidate construction (0 if none was built).
+    // Dense mode: a proven lower bound on the optimal tour (one_tree_bound_valid() == true).
+    // Sparse mode (`sparse_alpha_candidates`): the 1-tree is restricted to the sparse candidate graph, so the value
+    // is only a quality estimate and may EXCEED the optimal tour (one_tree_bound_valid() == false).
+    double one_tree_bound() const noexcept { return hk_bound_; }
+    bool one_tree_bound_valid() const noexcept { return hk_bound_valid_; }
     int num_neighbours() const noexcept { return k_; }
     int num_alpha_neighbours() const noexcept { return ka_; }
     int neighbour_city(int u, int q) const noexcept { return near_[std::size_t(u) * k_ + q].city; }

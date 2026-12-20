@@ -5,7 +5,7 @@ A **header-only C++17** library for evolutionary, memetic, constrained, multi-ob
 Built for problems where speed, reproducibility, and numerical reliability matter:
 
 - **Zero dependencies, zero hot-loop allocations** — all scratch buffers are preallocated once at construction (automatically verified across all 11 CLI executables).
-- **Deterministic and resumable** — identical seed + work budget produces bit-identical trajectories, even when split across multiple `run()` calls or parallel worker threads (`BatchBayesOpt::run_parallel`).
+- **Reproducibility** — use a fixed seed, work budget and run schedule. Splitting a run may interrupt local search. Parallel islands depend on thread scheduling. See the engine-specific guarantees below.
 - **Thread-safe by design** — problem data stays immutable (`const Problem`) while each engine or thread operates on its own private `Workspace`.
 
 ---
@@ -51,10 +51,14 @@ ctest --test-dir build --output-on-failure
 | Use case | Recommended engine | Header |
 |---|---|---|
 | Custom combinatorial problem (permutations, routing, graphs, assignments) with local search | `ga::Engine` or `ga::IslandEngine` | [`include/ga/core.hpp`](include/ga/core.hpp) |
+| Same, using several CPU cores when bit-reproducibility is **not** required | `ga::ParallelIslandEngine` (V8.2, one thread per island) | [`include/ga/core.hpp`](include/ga/core.hpp) |
 | Discrete variables with strong epistatic interactions (linkage blocks, MAX-SAT) | `ga::linkage::LinkageTree` (GOMEA) | [`include/ga/linkage.hpp`](include/ga/linkage.hpp) |
 | Fast continuous black-box optimization (thousands of cheap evaluations) | `ga::real::LShade` or `ga::real::SepCmaEs` | [`include/ga/real.hpp`](include/ga/real.hpp) |
+| Same, on rotated / ill-conditioned (non-separable) landscapes | `ga::real::CovCmaEs` (V8.2, full covariance) | [`include/ga/real.hpp`](include/ga/real.hpp) |
+| Local refinement of a good continuous point (warm start from any engine) | `ga::real::PowellPolisher` (V8.2) | [`include/ga/real.hpp`](include/ga/real.hpp) |
 | Combinatorial optimization via a `[0, 1]^n` random-key decoder | `ga::real::BrkgaProblem` (+ `ga::Engine`) | [`include/ga/real.hpp`](include/ga/real.hpp) |
 | **Expensive** continuous black-box functions (tight budgets: 50–500 real evaluations) | `SurrogateSepCmaEs`, `SurrogateLShade`, or `BayesOpt` | [`include/ga/surrogate.hpp`](include/ga/surrogate.hpp) |
+| Same, with **noisy** measurements (simulation, experiments) | `BayesOpt` with `BayesOptConfig::noisy_observations = true` (V8.3) | [`include/ga/surrogate.hpp`](include/ga/surrogate.hpp) |
 | **Parallel** expensive black-box optimization (multi-core / Ask-Tell clusters) | `ga::surrogate::BatchBayesOpt` (`q`-BO) | [`include/ga/batch.hpp`](include/ga/batch.hpp) |
 | **Constrained** continuous black-box optimization ($g_k(x) \le 0$) | `ConstrainedBayesOpt` (SCBO) or `ConstrainedLShade` (Deb) | [`include/ga/constrained.hpp`](include/ga/constrained.hpp) |
 | Multiple competing objectives (cheap budgets: thousands of evals) | `ga::MoeaD` (MOEA/D-DE) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
@@ -252,9 +256,11 @@ All engines (`LShade`, `SepCmaEs`, `BayesOpt`, `SurrogateLShade`, `SurrogateSepC
 
 ### Reproduce the V8.1 reference campaign
 
-The reference run is macOS arm64 (Apple Silicon, AppleClang 21, CPython 3.12.16), from the repository root in an empty virtual environment. The requirements file pins direct dependencies. Timings vary by machine.
+The V8.1 report is frozen at `71f11d5`. The reference run is macOS arm64 (Apple Silicon, AppleClang 21, CPython 3.12.16), from the repository root in an empty virtual environment. The requirements file pins direct dependencies. Timings vary by machine.
 
 ```sh
+git worktree add --detach /tmp/libga-v81-src 71f11d5
+cd /tmp/libga-v81-src
 python3.12 -m venv /tmp/libga-v81
 . /tmp/libga-v81/bin/activate
 python -m pip install -r benchmarks/v8_1/requirements-macos.txt
@@ -265,7 +271,7 @@ python -O benchmarks/v8_1/report.py --check --check-md
 
 On Linux x86-64, `benchmarks/v8_1/requirements-linux.txt` (install the CPU build of torch first: `pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.16.0+cpu'`, then `export CC=gcc CXX=g++`) reproduces the external indicator run; its numbers are not the reference.
 
-`--run` builds the sdist and wheel using the environment's build tools, loads the wheel from a temporary directory and replaces the V8.1 results and report after verification. It leaves existing libga installations untouched. To verify committed results without rebuilding, run only the final command with standard-library Python. For exploratory runs, `pip install '.[bench]'` installs the benchmark and build dependencies without pinning reference versions.
+`--run` builds the sdist and wheel using the environment's build tools, loads the wheel from a temporary directory and replaces the V8.1 results and report after verification. It leaves existing libga installations untouched. To check all frozen reports from the current checkout, use `python3 -O tools/verify_frozen_reports.py` with full Git history. For exploratory runs, `pip install '.[bench]'` installs the benchmark and build dependencies without pinning reference versions.
 
 Full reproducible benchmark campaigns and integrity reports live in `docs/`:
 
@@ -294,13 +300,13 @@ Full reproducible benchmark campaigns and integrity reports live in `docs/`:
 - **Surrogate-Assisted Multi-Objective (`SurrogateMoeaD`)**: beats unassisted `MoeaD`, no-screening `sa-moead-rand`, `sa-moead-p1`, and `random` across **8/8** 2D benchmark×budget combinations (`zdt1`, `zdt2`, `zdt3`, `dtlz2` 10D at 150 & 250 real evaluations on comparable all-evaluated fronts), cuts `IGD+` by **2.1×–4.5×**, wins direct search-only equal-wall-clock break-even on strictly deadline-admissible fronts at **100 µs/eval**, and cuts 3-objective `dtlz2_3obj` `IGD+` nearly in half.
 - **Multi-Objective & Quality-Diversity (large budgets)**: `MoeaD` reaches **98.1%–99.3%** of analytical continuous Pareto Hypervolume on 10D ZDT1–ZDT3 & DTLZ2 (IGD+ `0.0038–0.0055`), and `MapElites` achieves **3.25×** higher QD-score than equal-budget random search on the 6-DOF planar arm.
 
-Detailed campaign reports: [V8.1](docs/REPORT-V8-1.md) · [V8.0b](docs/REPORT-V8-0b.md) · [V8.0a](docs/REPORT-V8-0a.md) · [V7](docs/REPORT-V7.md) · [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md). *(Historical proofs for V4 (`cd89a23`) and V5/V6–V8.0a (`4c87f96`) are cryptographically authenticated as immutable frozen snapshots against their merged Git commits via `tools/verify_frozen_reports.py`; `REPORT-V8-0b.md` and `REPORT-V8-1.md` are verified live against current `include/` and `python/` sources.)*
+Detailed campaign reports: [V8.1](docs/REPORT-V8-1.md) · [V8.0b](docs/REPORT-V8-0b.md) · [V8.0a](docs/REPORT-V8-0a.md) · [V7](docs/REPORT-V7.md) · [V6.2](docs/REPORT-V6-2.md) · [V6.1](docs/REPORT-V6-1.md) · [V5+V6](docs/REPORT-V5-V6.md) · [V4](docs/REPORT-V4.md) · [V3](docs/REPORT-V3.md) · [V2](docs/REPORT-V2.md) · [V1](docs/REPORT.md). *(Historical proofs for V4 (`cd89a23`), V5/V6–V8.0a (`4c87f96`) and V8.0b–V8.1 (`71f11d5`) are cryptographically authenticated as immutable frozen snapshots against their Git commits via `tools/verify_frozen_reports.py`.)*
 
 ---
 
 ## Testing, Sanitizers, and Verification
 
-CI runs 10 Linux jobs on every push and pull request under `-Werror`: 5 pure C++17 jobs — Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` multi-consumer smoke test compiling [`examples/async_coordinator.cpp`](examples/async_coordinator.cpp), `--verify-git-ref`, autonomous frozen historical authentication, live V8.0b & V8.1 report verification, and 255 integrity mutations + 17 positive tests), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast) — plus 5 isolated Linux Python jobs (Python 3.10, 3.12 & 3.13 GCC `-Werror` sdist + wheel provenance round-trip + `pytest`, a minimum-nanobind build, and a dedicated Python 3.12 `UBSan` `-fsanitize=undefined` fail-fast job). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
+CI runs 10 Linux jobs on every push and pull request under `-Werror`: 5 pure C++17 jobs — Linux GCC Release (including CLI validation, `cmake --install` + `find_package(libga 7.0)` multi-consumer smoke test compiling [`examples/async_coordinator.cpp`](examples/async_coordinator.cpp), `--verify-git-ref`, authentication of frozen V4 through V8.1 reports, and 257 integrity mutations + 17 positive tests), Linux Clang Release, Linux Clang Debug (assertions active), Linux Clang ASan+UBSan (fail-fast), and Linux Clang TSan (fail-fast) — plus 5 isolated Linux Python jobs (Python 3.10, 3.12 & 3.13 GCC `-Werror` sdist + wheel provenance round-trip + `pytest`, a minimum-nanobind build, and a dedicated Python 3.12 `UBSan` `-fsanitize=undefined` fail-fast job). An optional macOS AppleClang Release job is available via manual `workflow_dispatch`.
 
 ```sh
 # 1. Fail-fast AddressSanitizer + UndefinedBehaviorSanitizer build
@@ -309,12 +315,10 @@ cmake --build build-san -j4
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   ctest --test-dir build-san --output-on-failure
 
-# 2. Report & witness integrity checks (live V8.0b + V8.1, autonomous frozen historical V4..V8.0a)
-python3 -O benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md
-python3 -O benchmarks/v8_1/report.py --check --check-md
+# 2. Report & witness integrity checks (autonomous frozen historical V4..V8.1)
 python3 -O tools/verify_frozen_reports.py
 python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check
-python3 -O tests/test_report_integrity.py   # 255 tampering mutations rejected + 17 positive acceptance tests
+python3 -O tests/test_report_integrity.py   # 257 tampering mutations rejected + 17 positive acceptance tests
 ```
 
 ---
@@ -347,6 +351,8 @@ codingame/      Historical single-file TSP exports
 - **Evaluation accounting (`BRKGA-IPR` & `Engine`)**: for every positive work budget `W >= 1`, `BrkgaProblem` performs exactly `W` real decode calls (both standalone and inside `Engine`). At `W == 0`, `Engine::initialize()` intentionally produces 1 valid incumbent so `best()` is always defined.
 - **VRPTW**: optimizes distance plus penalized Time-Warp under hard vehicle capacity (`load <= capacity`). The Split DP is exact over all $2^{n-1}$ capacity-feasible partitions for this penalized objective (a finite penalty does not forbid a positive-TW route if cheaper than opening another vehicle); route feasibility is independently verified with 106-bit double-double arithmetic.
 - **MAX-SAT**: strict separation between exact 64-bit integer mode (`std::overflow_error` above `INT64_MAX`) and approximate floating-point Neumaier mode (`*_int()` throws `std::logic_error`).
+- **V8.2 additions**: `CovCmaEs` and `PowellPolisher` are bit-for-bit chunk-invariant across split `run()` calls under work budgets; a `PowellPolisher` round ends after `max_cycles` (`converged()`), and `seed_from()` starts a new one. `ParallelIslandEngine` is **not** reproducible for `islands > 1` (islands claim work slices and read migrants asynchronously); it is deterministic for `islands == 1`. `MaxSatConfig::px_exact_block_limit`, `QapConfig::bls_escapes` and `TspConfig::sparse_alpha_candidates` are opt-in. With `sparse_alpha_candidates`, `Tsp::one_tree_bound()` is computed on the sparse candidate graph and is only an estimate (`one_tree_bound_valid() == false`), not a proven lower bound. AVX2/FMA paths (`MaxSat::evaluate_batch256`, QAP delta update) are compiled only with `-mavx2` (`-mfma`); real-valued QAP deltas may then differ from scalar builds in the last bits.
+- **V8.3 additions**: `BayesOptConfig::noisy_observations` (default `false`, bit-identical to V8.2 when off) fits the GP with a larger nugget and reports the archived point of lowest GP posterior mean instead of the lowest observation; `best_score()` is then that point's observed (noisy) value, which may be worse than the best raw observation. `RankGpModel::best_posterior_mean()` / `best_posterior_point()` expose it. `sparse_alpha_candidates` adds y-sorted sweep edges and inter-cluster bridge edges to the sparse 1-tree graph (only when the option is on). The hard, quality-first benchmark suite is in [`benchmarks/v8_2_hard_quality/`](benchmarks/v8_2_hard_quality/README.md).
 - **GCP**: restricted to simple graphs (self-loops `u == v` and truncated edge lists are rejected).
 - **Adaptive timed budgets (`ga::Budget`) & interruptible GP refits**: non-timed `Budget(work)` calls perform zero clock reads (bit-exact trajectories); timed `Budget(start, seconds)` provides **cooperative deadlines** (not hard real-time guarantees against OS preemption or uninterruptible user evaluators) distinguishing fine combinatorial `tick()` polling (adaptive 1/1 to 1/1024) from `evaluation_tick()` (unconditional clock check immediately before `problem_.evaluate()` across all 5 continuous/surrogate engines, with zero phantom ticks on aborted surrogate steps). `RankGpModel::fit(&budget)` checks cancellation across all costly phases (sort/transform, ARD, scaling, Cholesky, triangular solves, pre-commit), preserving prior snapshots on pre-invalidation abort and clearing `ready()` / `active_nugget()` on post-invalidation abort (`M = 2048` aborts cleanly in `~1 ms` vs `~660 ms` full fit). Anti-starvation fallback operates at evaluation level on `BayesOpt` and `SurrogateLShade` (`refit_interval >= 1`), generation-start refit bypass on `SurrogateLShade` (`refit_interval == 0`), and generation level on `SurrogateSepCmaEs` (preserving `eff_chi`), assuming slices long enough for minimal preparation + 1 evaluation.
 - **Sparse TSP**: above 2,000 cities, `Tsp` builds exact k-NN candidate lists via an adaptive three-path builder — $O(N \cdot k)$ exact fast-path on all-coincident inputs (intentionally changing search trajectory while preserving optimal `0.0` length and exact `nb_fp`), contiguous uniform spatial grid with exact squared-distance rejection on balanced low-aspect point clouds, and a flat-array 2D KD-tree fallback (with sorted coincident-leaf early stopping and linear `hypot` fallback on extreme `1e-200`/`1e150` scales) on clustered, collinear, anisotropic, and outlier distributions. Non-coincident fixed-work 5-slice checkpoints, final state, and counters remain bit-identical to V6.1.

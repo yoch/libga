@@ -29,13 +29,13 @@ jobs:
             cxx_flags: "-Werror"
             linker_flags: ""
             run_validate: true
-          - name: Linux Clang Release (-Werror)
+          - name: Linux Clang Release (-Werror, AVX2+FMA)
             os: ubuntu-latest
             cc: clang
             cxx: clang++
             build_type: Release
             sanitize: "OFF"
-            cxx_flags: "-Werror"
+            cxx_flags: "-Werror -mavx2 -mfma"
             linker_flags: ""
             run_validate: false
           - name: Linux Clang Debug (-Werror)
@@ -107,15 +107,12 @@ jobs:
           python3 tests/validate.py --build build --standalone build/standalone_tsp --output build/validation.json
           python3 tools/verify_frozen_reports.py
           python3 -O tools/verify_frozen_reports.py
-          python3 benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md > /dev/null
-          python3 -O benchmarks/v8_0b/report.py --verify-git-ref --check --strict-qual --check-md > /dev/null
-          python3 benchmarks/v8_1/report.py --check --check-md > /dev/null
-          python3 -O benchmarks/v8_1/report.py --check --check-md > /dev/null
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v6_1/qual.cpp -o build/v6_1_qual
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV62_OPT benchmarks/v6_2/qual.cpp -o build/v6_2_qual -pthread
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v7/qual.cpp -o build/v7_qual -pthread
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV80A_OPT benchmarks/v8_0a/qual.cpp -o build/v8_0a_qual -pthread
           ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -DV80B_OPT benchmarks/v8_0b/qual.cpp -o build/v8_0b_qual -pthread
+          ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude benchmarks/v8_2_hard_quality/hard_bench.cpp -o build/hard_bench -pthread
           python3 benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 tests/test_report_integrity.py

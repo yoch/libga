@@ -17,6 +17,7 @@
 #include "problems/tsp.hpp"
 #include "problems/vrptw.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <numeric>
@@ -1589,6 +1590,743 @@ static void v7_tests() {
     }
 }
 
+
+void v8_2_maxsat_tests() {
+    // 1. sat_xor O(1) critical-literal flip oracle on wide clauses (both exact_int and float)
+    ga::Random rng(202601);
+    for (int mode = 0; mode < 2; ++mode) {
+        const int n = 24;
+        std::vector<problems::WeightedClause> cls;
+        for (int c = 0; c < 48; ++c) {
+            const int len = 3 + int(rng.index(7)); // wide 3..9-literal clauses stress sat_xor transitions
+            std::vector<int> lits;
+            for (int k = 0; k < len; ++k) {
+                const int v = 1 + int(rng.index(n));
+                lits.push_back((rng.next() & 1) ? v : -v);
+            }
+            if (c < 10) cls.push_back(problems::WeightedClause::make_hard(std::move(lits)));
+            else if (mode == 0) cls.push_back(problems::WeightedClause::make_soft_int(1 + int(rng.index(100)), std::move(lits)));
+            else cls.push_back(problems::WeightedClause::make_soft(0.25 + 3.5 * rng.unit(), std::move(lits)));
+        }
+        const problems::MaxSat ms(n, cls);
+        auto ws = ms.make_workspace();
+        auto fresh = ms.make_workspace();
+        std::vector<int> x(n);
+        for (int i = 0; i < n; ++i) x[i] = int(rng.next() & 1);
+        const auto a0 = ga::alloc::current();
+        CHECK(ms.init_local_state({x.data(), std::size_t(n)}, ws));
+        for (int step = 0; step < 200; ++step) {
+            const int v = int(rng.index(n));
+            ms.apply_flip({x.data(), std::size_t(n)}, v, ws);
+            const auto exact = ms.evaluate({x.data(), std::size_t(n)});
+            CHECK(ws.cur_cost.hard_unsat == exact.hard_unsat);
+            if (mode == 0) CHECK(ws.cur_cost.soft_unsat_int == exact.soft_unsat_int);
+            else CHECK(std::abs(ws.cur_cost.soft_unsat - exact.soft_unsat) <= 1e-11 * std::max(1.0, exact.soft_unsat));
+            // Incremental sat_count / sat_xor / flip gains must match a from-scratch local state (the O(1)
+            // sat_xor critical-literal recovery is what feeds these gains).
+            CHECK(ms.init_local_state({x.data(), std::size_t(n)}, fresh));
+            CHECK(ws.sat_count == fresh.sat_count && ws.sat_xor == fresh.sat_xor);
+            CHECK(ws.hard_gain == fresh.hard_gain);
+            if (mode == 0) CHECK(ws.soft_gain_int == fresh.soft_gain_int);
+            else for (int i = 0; i < n; ++i)
+                CHECK(std::abs(ws.soft_gain[std::size_t(i)] - fresh.soft_gain[std::size_t(i)]) <= 1e-10 * (1.0 + std::abs(fresh.soft_gain[std::size_t(i)])));
+        }
+        CHECK(ga::alloc::current() == a0);
+    }
+
+    // 1b. V8.1 positional aggregate initialization of MaxSatConfig stays source-compatible (new fields appended last).
+    {
+        const problems::MaxSatConfig legacy{false, 0.25, 7, 128, 0.05};
+        CHECK(!legacy.partition_crossover && legacy.walk_noise == 0.25 && legacy.tabu_tenure == 7 &&
+              legacy.max_flips == 128 && legacy.mutation == 0.05 && legacy.px_exact_block_limit == 0);
+    }
+
+    // 2. Opt-in px_exact_block_limit finds strictly better non-parent sub-block truth assignment with zero allocations
+    {
+        // Single coupled 3-var block where A = (0,0,0) has cost 10, B = (1,1,1) has cost 10,
+        // while exact optimum (1,0,1) satisfies all clauses (cost 0)!
+        std::vector<problems::WeightedClause> cls = {
+            problems::WeightedClause::make_soft_int(5, {1, 2}),      // unsat by A=(0,0,0)
+            problems::WeightedClause::make_soft_int(5, {2, 3}),      // unsat by A=(0,0,0)
+            problems::WeightedClause::make_soft_int(5, {-1, -2}),    // unsat by B=(1,1,1)
+            problems::WeightedClause::make_soft_int(5, {-2, -3}),    // unsat by B=(1,1,1)
+            problems::WeightedClause::make_soft_int(4, {1}),         // rewards x0=1
+            problems::WeightedClause::make_soft_int(4, {3}),         // rewards x2=1
+        };
+        problems::MaxSatConfig cfg_dp;
+        cfg_dp.px_exact_block_limit = 6;
+        const problems::MaxSat ms_dp(3, cls, cfg_dp);
+        auto ws = ms_dp.make_workspace();
+        const int a[3] = {0, 0, 0}, b[3] = {1, 1, 1};
+        int out[3] = {0, 0, 0};
+        const auto a0 = ga::alloc::current();
+        const auto r = ms_dp.partition_crossover_exact({a, 3}, {b, 3}, {out, 3}, ws);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(r.completed && r.distinct_from_parents && r.components == 1 && ws.px_block_solves == 1);
+        CHECK(out[0] == 1 && out[1] == 0 && out[2] == 1);
+        CHECK(ms_dp.evaluate({out, 3}).soft_unsat_int == 0);
+
+        auto plain = problems::MaxSat(3, cls).make_workspace();
+        CHECK(plain.px_lidx.empty() && plain.px_packed.empty());
+        bool rejected = false;
+        try {
+            ms_dp.partition_crossover_exact({a, 3}, {b, 3}, {out, 3}, plain);
+        } catch (std::invalid_argument const&) {
+            rejected = true;
+        }
+        CHECK(rejected);
+    }
+
+    // 3. Bit-parallel SoA evaluate_batch64 & AVX2 evaluate_batch256 exact parity (hard + soft int + float + empty clauses, 0 allocs)
+    for (int mode = 0; mode < 2; ++mode) {
+        const int n = 37;
+        std::vector<problems::WeightedClause> cls;
+        cls.push_back(problems::WeightedClause::make_hard({})); // empty hard clause
+        if (mode == 0) cls.push_back(problems::WeightedClause::make_soft_int(7, {}));
+        else cls.push_back(problems::WeightedClause::make_soft(1.75, {}));
+        for (int c = 0; c < 65; ++c) {
+            const int len = 1 + int(rng.index(5));
+            std::vector<int> lits;
+            for (int k = 0; k < len; ++k) {
+                const int v = 1 + int(rng.index(n));
+                lits.push_back((rng.next() & 1) ? v : -v);
+            }
+            if (c % 5 == 0) cls.push_back(problems::WeightedClause::make_hard(std::move(lits)));
+            else if (mode == 0) cls.push_back(problems::WeightedClause::make_soft_int(1 + int(rng.index(500)), std::move(lits)));
+            else cls.push_back(problems::WeightedClause::make_soft(0.1 + 10.0 * rng.unit(), std::move(lits)));
+        }
+        const problems::MaxSat ms(n, cls);
+        std::vector<int> pop(256 * n);
+        for (int& g : pop) g = int(rng.next() & 1);
+        std::vector<ga::View<const int>> views64(64);
+        for (int i = 0; i < 64; ++i) views64[i] = {pop.data() + i * n, std::size_t(n)};
+
+        std::vector<std::uint64_t> soa64(n), soa256(std::size_t(n) * 4, 0);
+        std::vector<problems::MaxSatCost> out64(64), out256(256);
+        for (int w = 0; w < 4; ++w) {
+            std::vector<ga::View<const int>> vw(64);
+            for (int i = 0; i < 64; ++i) vw[i] = {pop.data() + (w * 64 + i) * n, std::size_t(n)};
+            ms.pack_soa64(vw.data(), 64, {soa64.data(), std::size_t(n)});
+            for (int v = 0; v < n; ++v) soa256[std::size_t(v) * 4 + w] = soa64[v];
+        }
+        ms.pack_soa64(views64.data(), 64, {soa64.data(), std::size_t(n)});
+
+        const auto a0 = ga::alloc::current();
+        ms.evaluate_batch64({soa64.data(), std::size_t(n)}, {out64.data(), 64});
+        ms.evaluate_batch256({soa256.data(), std::size_t(n) * 4}, {out256.data(), 256});
+        CHECK(ga::alloc::current() == a0);
+
+        for (int i = 0; i < 256; ++i) {
+            const auto ref = ms.evaluate({pop.data() + i * n, std::size_t(n)});
+            CHECK(out256[i] == ref);
+            if (i < 64) CHECK(out64[i] == ref);
+        }
+    }
+}
+
+
+void v8_2_qap_tests() {
+    ga::Random rng(202602);
+    // 1. Branchless AVX2 update_delta_after_swap exact parity on n=37 (non-multiple of 4): symmetric integer,
+    //    asymmetric quarter-integer, and asymmetric real-valued matrices with non-zero diagonals (sym == 2).
+    for (int sym = 0; sym < 3; ++sym) {
+        const int n = 37;
+        std::vector<double> F(std::size_t(n) * n, 0.0), D(std::size_t(n) * n, 0.0);
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < n; ++j) {
+                if (sym == 2) {
+                    F[i * n + j] = 40.0 * rng.unit() - 10.0;
+                    D[i * n + j] = 25.0 * rng.unit() + (i == j ? 3.0 : 0.0);
+                } else if (sym) {
+                    if (i < j) {
+                        F[i * n + j] = F[j * n + i] = double(rng.index(40));
+                        D[i * n + j] = D[j * n + i] = double(1 + rng.index(50));
+                    }
+                } else {
+                    F[i * n + j] = double(int(rng.index(41)) - 15) * 0.5;
+                    D[i * n + j] = double(int(rng.index(41)) - 10) * 0.25;
+                }
+            }
+        }
+        const problems::Qap qap(n, F, D);
+        CHECK(qap.is_symmetric_zero_diag() == (sym == 1));
+        auto ws = qap.make_workspace();
+        std::vector<int> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        rng.shuffle(perm.data(), std::size_t(n));
+
+        ga::Budget bg(5000000);
+        const auto a0 = ga::alloc::current();
+        CHECK(qap.init_delta_matrix({perm.data(), std::size_t(n)}, ws, bg));
+        for (int step = 0; step < 30; ++step) {
+            const int u = int(rng.index(n));
+            const int v = (u + 1 + int(rng.index(n - 1))) % n;
+            const int a = std::min(u, v), b = std::max(u, v);
+            std::swap(perm[a], perm[b]);
+            CHECK(qap.update_delta_after_swap({perm.data(), std::size_t(n)}, a, b, ws, bg));
+            for (int i = 0; i < n; ++i) {
+                for (int j = i + 1; j < n; ++j) {
+                    const double exact = qap.swap_delta({perm.data(), std::size_t(n)}, i, j);
+                    CHECK(std::abs(ws.delta[std::size_t(i) * n + j] - exact) < 1e-8 * (1.0 + std::abs(exact)));
+                }
+            }
+        }
+        CHECK(ga::alloc::current() == a0);
+    }
+
+    // 2. Zero-allocation Breakout Local Search (BLS) improves strictly beyond first 2-opt local minimum & Engine integration
+    {
+        const int n = 36;
+        std::vector<double> F(std::size_t(n) * n, 0.0), D(std::size_t(n) * n, 0.0);
+        for (int i = 0; i < n; ++i) {
+            for (int j = i + 1; j < n; ++j) {
+                const int gx_i = i % 6, gy_i = i / 6, gx_j = j % 6, gy_j = j / 6;
+                D[i * n + j] = D[j * n + i] = double(std::abs(gx_i - gx_j) + std::abs(gy_i - gy_j));
+                F[i * n + j] = F[j * n + i] = ((i + j) % 3 == 0) ? double(5 + ((i * 7 + j * 13) % 29)) : 0.0;
+            }
+        }
+        problems::QapConfig cfg_bls;
+        cfg_bls.bls_escapes = 20;
+        const problems::Qap qap_bls(n, F, D, cfg_bls);
+        auto ws = qap_bls.make_workspace();
+        std::vector<int> x0(n), x1(n);
+        std::iota(x0.begin(), x0.end(), 0);
+        rng.shuffle(x0.data(), std::size_t(n));
+        x1 = x0;
+
+        double c0 = qap_bls.evaluate({x0.data(), std::size_t(n)});
+        double c1 = c0;
+        const auto a0 = ga::alloc::current();
+        ga::Budget b0(2000000), b1(2000000);
+        qap_bls.breakout_local_search({x0.data(), std::size_t(n)}, c0, ws, rng, b0, 0);  // pure 1st descent
+        qap_bls.breakout_local_search({x1.data(), std::size_t(n)}, c1, ws, rng, b1, 25); // 25 BLS escapes
+        CHECK(ga::alloc::current() == a0);
+        CHECK(qap_bls.valid({x1.data(), std::size_t(n)}, ws));
+        CHECK(std::abs(c1 - qap_bls.evaluate({x1.data(), std::size_t(n)})) < 1e-8);
+        CHECK(c1 <= c0 && ws.bls_escapes > 0);
+
+        ga::Config ec; ec.population = 6;
+        ga::Engine<problems::Qap> eng(const_cast<problems::Qap&>(qap_bls), 77, ec);
+        const auto a1 = ga::alloc::current();
+        ga::Budget be(400000);
+        eng.run(be);
+        CHECK(ga::alloc::current() == a1);
+        CHECK(qap_bls.valid(eng.best(), ws));
+    }
+}
+
+
+void v8_2_continuous_tests() {
+    // 1. CovCmaEs crushes SepCmaEs on rotated ill-conditioned Cigar (condition 10^6) with 0 heap allocations in run()
+    struct RotatedCigar12 {
+        std::size_t size() const noexcept { return 12; }
+        double lower(std::size_t) const noexcept { return -5.0; }
+        double upper(std::size_t) const noexcept { return 5.0; }
+        double evaluate(ga::View<const double> x) const noexcept {
+            // Non-separable 45-degree pairwise rotation + 10^6 conditioning around shifted optimum 0.5
+            double f = 0.0;
+            constexpr double inv_sqrt2 = 0.7071067811865475244;
+            for (std::size_t i = 0; i < x.size; i += 2) {
+                const double a = x[i] - 0.5, b = x[i + 1] - 0.5;
+                const double u = inv_sqrt2 * (a + b);
+                const double v = inv_sqrt2 * (a - b);
+                f += (i == 0 ? u * u : 1e6 * u * u) + 1e6 * v * v;
+            }
+            return f;
+        }
+    } rcig;
+    {
+        ga::real::CovCmaEs<RotatedCigar12> c0(rcig, 7);
+        ga::Budget b0(0);
+        c0.run(b0);
+        CHECK(c0.evaluations == 1 && c0.has_best());
+
+        ga::real::CovCmaEs<RotatedCigar12> cov1(rcig, 42), cov2(rcig, 42);
+        ga::real::SepCmaEs<RotatedCigar12> sep(rcig, 42);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bc(4800), bs(4800);
+        cov1.run(bc);
+        sep.run(bs);
+        for (int chunk = 0; chunk < 6; ++chunk) {
+            ga::Budget sub(800);
+            cov2.run(sub);
+        }
+        CHECK(ga::alloc::current() == a0);
+        CHECK(cov1.evaluations == 4800 && cov1.eigen_updates() > 0);
+        CHECK(cov1.best_score() == cov2.best_score()); // exact chunk-resume determinism!
+        CHECK(cov1.best_score() < 1e-4 && cov1.best_score() * 10000.0 < sep.best_score());
+    }
+
+    // 2. PowellPolisher scale invariance across [1e-4, 1e4] anisotropic bounds + degenerate lo == hi + LShade polish
+    struct AnisoRosen6 {
+        std::size_t size() const noexcept { return 6; }
+        double lower(std::size_t i) const noexcept {
+            if (i == 5) return 2.5; // degenerate fixed coordinate lo == hi
+            const double s = std::pow(10.0, double(int(i) - 2));
+            return -2.0 * s;
+        }
+        double upper(std::size_t i) const noexcept {
+            if (i == 5) return 2.5;
+            const double s = std::pow(10.0, double(int(i) - 2));
+            return 3.0 * s;
+        }
+        double evaluate(ga::View<const double> x) const noexcept {
+            double u[5];
+            for (std::size_t i = 0; i < 5; ++i) u[i] = x[i] / std::pow(10.0, double(int(i) - 2));
+            double s = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                const double d1 = u[i + 1] - u[i] * u[i];
+                const double d2 = 1.0 - u[i];
+                s += 100.0 * d1 * d1 + d2 * d2;
+            }
+            return s + std::abs(x[5] - 2.5);
+        }
+    } aros;
+    {
+        ga::real::LShade<AnisoRosen6> lsh(aros, 42), lsh_only(aros, 42);
+        ga::real::PowellPolisher<AnisoRosen6> pol(aros);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b_global(2400), b_local(1200), b_equal(3600);
+        lsh.run(b_global);
+        lsh_only.run(b_equal);
+        const double before_polish = lsh.best_score();
+        pol.seed_from(lsh.best(), before_polish);
+        pol.run(b_local);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(pol.has_best() && pol.best()[5] == 2.5);
+        CHECK(pol.best_score() < before_polish && pol.best_score() < 1e-12);
+        CHECK(pol.best_score() * 1e4 < lsh_only.best_score());
+    }
+
+    // 3. PowellPolisher is resumable: a work budget split across many run() calls (including slices of 1, which
+    //    interrupt every line search) yields a bit-identical trajectory, evaluation count and best point.
+    {
+        ga::real::PowellPolisher<AnisoRosen6> single(aros);
+        ga::Budget b_single(900);
+        single.run(b_single);
+        for (std::uint64_t chunk : {1ULL, 3ULL, 7ULL, 50ULL, 333ULL}) {
+            ga::real::PowellPolisher<AnisoRosen6> split(aros);
+            const auto a0 = ga::alloc::current();
+            ga::Budget total(900);
+            while (!total.stopped()) {
+                ga::Budget part = total.slice(chunk);
+                split.run(part);
+                total.absorb(part);
+                if (split.converged()) break;
+            }
+            CHECK(ga::alloc::current() == a0);
+            CHECK(split.evaluations == single.evaluations);
+            CHECK(split.best_score() == single.best_score());
+            for (std::size_t i = 0; i < 6; ++i) CHECK(split.best()[i] == single.best()[i]);
+        }
+        // A finished round consumes no further budget until seed_from() starts a new one.
+        ga::real::PowellPolisher<AnisoRosen6> conv(aros);
+        ga::Budget big(1000000);
+        conv.run(big);
+        CHECK(conv.converged() && big.work < 1000000);
+        const std::uint64_t used = conv.evaluations;
+        ga::Budget again(1000);
+        conv.run(again);
+        CHECK(conv.evaluations == used && again.work == 0);
+        conv.seed_from(conv.best(), conv.best_score());
+        CHECK(!conv.converged());
+    }
+}
+
+
+void v8_2_sparse_alpha_tsp_tests() {
+    ga::Random rng(202604);
+    // 1. Dense N=400 with sparse_alpha_candidates=true: tight 1-tree bound, high overlap with exact dense alpha_near_,
+    //    strictly sorted (dist, city) monotonicity on near_, and zero-alloc Engine run
+    {
+        const int n = 400;
+        std::vector<problems::Point> pts(n);
+        for (int i = 0; i < n; ++i) pts[i] = {rng.unit() * 1000.0, rng.unit() * 1000.0};
+        problems::TspConfig cfg_ref, cfg_fast;
+        cfg_ref.neighbours = 16;
+        cfg_fast.neighbours = 16;
+        cfg_fast.sparse_alpha_candidates = true;
+
+        const problems::Tsp tsp_ref(pts, false, cfg_ref);
+        const problems::Tsp tsp_fast(pts, false, cfg_fast);
+        CHECK(tsp_fast.one_tree_bound() > 0.0);
+        CHECK(tsp_ref.one_tree_bound_valid());   // dense Held-Karp 1-tree on the complete graph: proven lower bound
+        CHECK(!tsp_fast.one_tree_bound_valid()); // sparse candidate-graph 1-tree: estimate only
+        CHECK(std::abs(tsp_fast.one_tree_bound() - tsp_ref.one_tree_bound()) <= 0.025 * tsp_ref.one_tree_bound());
+
+        int top1_matches = 0;
+        for (int u = 0; u < n; ++u) {
+            if (tsp_fast.alpha_neighbour_city(u, 0) == tsp_ref.alpha_neighbour_city(u, 0)) ++top1_matches;
+            for (int q = 0; q + 1 < 16; ++q) {
+                const double d0 = tsp_fast.neighbour_dist(u, q), d1 = tsp_fast.neighbour_dist(u, q + 1);
+                const int c0 = tsp_fast.neighbour_city(u, q), c1 = tsp_fast.neighbour_city(u, q + 1);
+                CHECK(c0 != u && c1 != u && c0 != c1);
+                CHECK(d0 < d1 || (d0 == d1 && c0 < c1));
+            }
+        }
+        CHECK(top1_matches > n / 2);
+
+        ga::Engine<const problems::Tsp> e_chk(tsp_fast, 1);
+        const auto a0 = ga::alloc::current();
+        ga::Budget b_chk(50000);
+        e_chk.run(b_chk);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(tsp_ref.one_tree_bound() <= e_chk.best_score());
+    }
+
+    // 2. Truly sparse N=2100 (> DENSE_LIMIT=2000) multi-cluster cloud with sparse_alpha_candidates=true:
+    //    computes quadrant-bridged Held-Karp 1-tree candidates without N^2 dist_ allocation and runs zero-alloc Engine
+    {
+        const int n = 2100;
+        std::vector<problems::Point> pts(n);
+        for (int i = 0; i < n; ++i) {
+            const double cx = 2500.0 * double(i % 6), cy = 2500.0 * double((i / 6) % 4);
+            pts[i] = {cx + rng.normal() * 80.0, cy + rng.normal() * 80.0};
+        }
+        problems::TspConfig scfg;
+        scfg.neighbours = 14;
+        scfg.sparse_alpha_candidates = true;
+        problems::Tsp stsp(pts, true, scfg);
+        CHECK(stsp.is_sparse());
+        CHECK(stsp.sparse_build_stats().hk_edges >= n && stsp.one_tree_bound() > 0.0);
+
+        for (int u : {0, 333, 1050, 2099}) {
+            for (int q = 0; q + 1 < 14; ++q) {
+                const double d0 = stsp.neighbour_dist(u, q), d1 = stsp.neighbour_dist(u, q + 1);
+                const int c0 = stsp.neighbour_city(u, q), c1 = stsp.neighbour_city(u, q + 1);
+                CHECK(d0 < d1 || (d0 == d1 && c0 < c1));
+            }
+        }
+
+        ga::Config ec; ec.population = 4;
+        ga::Engine<problems::Tsp> eng(stsp, 19, ec);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bg(15000);
+        eng.run(bg);
+        CHECK(ga::alloc::current() == a0);
+        CHECK(stsp.valid(eng.best()) && !stsp.one_tree_bound_valid());
+    }
+}
+
+
+void v8_2_parallel_island_tests() {
+    ga::Random rng(202605);
+    // 1. ParallelIslandEngine on MaxSat: zero-budget safety, work-bounded exact cap, real ring migrations, and timed run
+    const int n = 48;
+    std::vector<problems::WeightedClause> cls;
+    for (int c = 0; c < 140; ++c) {
+        std::vector<int> lits;
+        for (int k = 0; k < 3; ++k) {
+            const int v = 1 + int(rng.index(n));
+            lits.push_back((rng.next() & 1) ? v : -v);
+        }
+        if (c < 15) cls.push_back(problems::WeightedClause::make_hard(std::move(lits)));
+        else cls.push_back(problems::WeightedClause::make_soft_int(1 + int(rng.index(25)), std::move(lits)));
+    }
+    const problems::MaxSat ms(n, cls);
+
+    {
+        ga::ParallelIslandConfig pcfg0;
+        pcfg0.islands = 3;
+        ga::ParallelIslandEngine<problems::MaxSat> pe0(ms, 7, pcfg0);
+        ga::Budget b0(0);
+        pe0.run(b0);
+        CHECK(pe0.has_best() && ms.valid(pe0.best()));
+        CHECK(pe0.best_score() == ms.evaluate(pe0.best()));
+    }
+
+    {
+        ga::ParallelIslandConfig pcfg;
+        pcfg.islands = 4;
+        pcfg.migration_work = 4000;
+        pcfg.base.population = 12;
+        ga::ParallelIslandEngine<problems::MaxSat> pe(ms, 42, pcfg);
+        ga::Budget bw(120000);
+        pe.run(bw);
+        CHECK(pe.has_best() && ms.valid(pe.best()));
+        CHECK(pe.best_score() == ms.evaluate(pe.best()));
+        CHECK(bw.work == 120000 && bw.stopped());
+        CHECK(pe.stats.children > 0);
+
+        // Timed parallel run across 4 concurrent Tsp islands
+        std::vector<problems::Point> pts(60);
+        for (int i = 0; i < 60; ++i) pts[i] = {rng.unit() * 500.0, rng.unit() * 500.0};
+        const problems::Tsp tsp(pts);
+        ga::ParallelIslandConfig tcfg;
+        tcfg.islands = 4;
+        tcfg.migration_work = 8192;
+        tcfg.migration_seconds = 0.005;
+        tcfg.base.population = 10;
+        ga::ParallelIslandEngine<problems::Tsp> ptsp(tsp, 123, tcfg);
+        ga::Budget bt(ga::Budget::Clock::now(), 0.030);
+        ptsp.run(bt);
+        auto tws = tsp.make_workspace();
+        CHECK(ptsp.has_best() && tsp.valid(ptsp.best(), tws));
+        CHECK(std::abs(ptsp.best_score() - tsp.evaluate(ptsp.best())) < 1e-8);
+        CHECK(bt.work > 0);
+    }
+
+    // 2. islands == 1 is deterministic under a fixed work Budget (documented contract; islands > 1 is not).
+    {
+        ga::ParallelIslandConfig c1;
+        c1.islands = 1;
+        c1.migration_work = 3000;
+        c1.base.population = 12;
+        ga::ParallelIslandEngine<problems::MaxSat> a(ms, 5, c1), b(ms, 5, c1);
+        ga::Budget ba(40000), bb(40000);
+        a.run(ba);
+        b.run(bb);
+        CHECK(ba.work == bb.work && a.stats.children == b.stats.children);
+        CHECK(a.best_score() == b.best_score());
+        for (std::size_t i = 0; i < a.best().size; ++i) CHECK(a.best()[i] == b.best()[i]);
+    }
+
+    // 2b. Mixed timed + work-capped budget smaller than M * migration_work still distributes work across islands.
+    {
+        ga::ParallelIslandConfig cmix;
+        cmix.islands = 4;
+        cmix.migration_work = 400000;
+        cmix.migration_seconds = 0.050;
+        cmix.base.population = 10;
+        ga::ParallelIslandEngine<problems::MaxSat> pmix(ms, 777, cmix);
+        ga::Budget base_t(ga::Budget::Clock::now(), 5.0);
+        ga::Budget capped = base_t.slice(120000);
+        pmix.run(capped);
+        CHECK(pmix.has_best());
+        int active_islands = 0;
+        for (std::size_t m = 0; m < pmix.island_count(); ++m) {
+            if (pmix.island(m).has_best()) ++active_islands;
+        }
+        CHECK(active_islands >= 2);
+        for (unsigned cap : {2u, 4u}) {
+            ga::ParallelIslandEngine<problems::MaxSat> tiny(ms, 777, cmix);
+            ga::Budget b(cap);
+            tiny.run(b);
+            CHECK(b.work == cap);
+            for (std::size_t m = 0; m < tiny.island_count(); ++m)
+                CHECK(tiny.island(m).has_best() == (m < cap));
+        }
+    }
+
+    // 2c. Invalid configurations are rejected before any allocation (0 islands, > max_islands, zero slice).
+    {
+        auto rejects = [&](ga::ParallelIslandConfig c) {
+            try {
+                ga::ParallelIslandEngine<problems::MaxSat> bad(ms, 1, c);
+            } catch (std::invalid_argument const&) {
+                return true;
+            }
+            return false;
+        };
+        ga::ParallelIslandConfig c0, cbig, cw;
+        c0.islands = 0;
+        cbig.islands = ga::ParallelIslandEngine<problems::MaxSat>::max_islands + 1;
+        cw.migration_work = 0;
+        CHECK(rejects(c0) && rejects(cbig) && rejects(cw));
+    }
+
+    // 3. An exception thrown inside a worker island propagates to the caller after every thread has joined.
+    {
+        struct ThrowingProblem {
+            long fail_at = 5000;
+            mutable std::atomic<long> calls{0};
+            std::size_t size() const noexcept { return 16; }
+            void initialize(ga::View<int> x, ga::Random& r, std::size_t) const { for (auto& g : x) g = int(r.next() & 1); }
+            double evaluate(ga::View<const int> x) const {
+                if (++calls == fail_at) throw std::runtime_error("v8.2 island failure");
+                double s = 0.0;
+                for (int g : x) s += g;
+                return s;
+            }
+            void crossover(ga::View<const int> p, ga::View<const int> q, ga::View<int> out, ga::Random& r, ga::Budget&) const {
+                for (std::size_t i = 0; i < out.size; ++i) out[i] = (r.next() & 1) ? p[i] : q[i];
+            }
+            void mutate(ga::View<int> out, ga::Random& r) const { out[r.index(out.size)] ^= 1; }
+        } thrower;
+        ga::ParallelIslandConfig ce;
+        ce.islands = 4;
+        ce.migration_work = 500;
+        ce.base.population = 8;
+        ga::ParallelIslandEngine<ThrowingProblem> pe(thrower, 3, ce);
+        ga::Budget be(1000000);
+        bool caught = false;
+        try {
+            pe.run(be);
+        } catch (std::runtime_error const& e) {
+            caught = std::string(e.what()) == "v8.2 island failure";
+        }
+        CHECK(caught);
+
+        // Each worker can start exactly one evaluation, including the one that throws.
+        thrower.calls = 0;
+        thrower.fail_at = 1;
+        ga::ParallelIslandEngine<ThrowingProblem> first(thrower, 3, ce);
+        ga::Budget tiny(4);
+        caught = false;
+        try {
+            first.run(tiny);
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        CHECK(caught && tiny.work == static_cast<std::uint64_t>(thrower.calls.load()));
+    }
+}
+
+static void v8_3_quality_tests() {
+    // 1. RankGpModel::best_posterior_mean() / best_posterior_point() algebraic identity & cancellation invariance
+    {
+        struct Box3 {
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+        } box;
+        ga::surrogate::SurrogateConfig scfg{};
+        scfg.max_archive = 32;
+        scfg.nugget = 0.15;
+        ga::surrogate::RankGpModel gp(3, scfg);
+        gp.reset(box);
+        std::vector<double> dummy(3, 0.0);
+        CHECK(!gp.best_posterior_point({dummy.data(), 3}));
+        CHECK(gp.best_posterior_mean() == 0.0);
+
+        ga::Random rng(202601);
+        std::vector<std::vector<double>> xs;
+        for (int i = 0; i < 18; ++i) {
+            std::vector<double> x = {(-2.0 + 4.0 * rng.unit()), (-2.0 + 4.0 * rng.unit()), (-2.0 + 4.0 * rng.unit())};
+            double y = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+            xs.push_back(x);
+            gp.add_sample({x.data(), 3}, y);
+        }
+        CHECK(gp.fit());
+        CHECK(gp.best_posterior_point({dummy.data(), 3}));
+        double mu_pred = 0.0, sd_pred = 0.0;
+        gp.predict({dummy.data(), 3}, mu_pred, sd_pred);
+        CHECK(std::abs(mu_pred - gp.best_posterior_mean()) < 1e-9);
+        // Verify best_posterior_mean() is <= predict(x_i) for every fitted point
+        for (auto const& x : xs) {
+            double mi = 0.0, si = 0.0;
+            gp.predict({x.data(), 3}, mi, si);
+            CHECK(gp.best_posterior_mean() <= mi + 1e-9);
+        }
+        // Incremental append commit also preserves exact algebraic identity
+        std::vector<double> x_new = {0.01, -0.02, 0.01};
+        gp.add_sample({x_new.data(), 3}, 0.0006);
+        const auto previous = dummy;
+        const double mean = gp.best_posterior_mean();
+        CHECK(gp.fit_with_cancel([]() noexcept { return true; }) == ga::surrogate::FitStatus::cancelled);
+        CHECK(gp.best_posterior_point({dummy.data(), 3}));
+        CHECK(dummy == previous && gp.best_posterior_mean() == mean);
+        CHECK(gp.fit());
+        CHECK(gp.best_posterior_point({dummy.data(), 3}));
+        gp.predict({dummy.data(), 3}, mu_pred, sd_pred);
+        CHECK(std::abs(mu_pred - gp.best_posterior_mean()) < 1e-9);
+    }
+
+    // 2. BayesOptConfig::noisy_observations: chunk-split determinism, maximize support, and noise robustness
+    {
+        struct NoisySphere4 {
+            double sigma;
+            ga::Random nrng;
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return -3.0; }
+            double upper(std::size_t) const noexcept { return 3.0; }
+            double true_eval(ga::View<const double> x) const noexcept {
+                double s = 0.0;
+                for (std::size_t i = 0; i < 4; ++i) { const double d = x[i] - 0.5; s += d * d; }
+                return s;
+            }
+            double evaluate(ga::View<const double> x) noexcept {
+                return true_eval(x) + sigma * nrng.normal();
+            }
+        };
+        ga::surrogate::BayesOptConfig cfg{};
+        cfg.noisy_observations = true;
+        cfg.refit_interval = 2;
+        NoisySphere4 p1{0.35, ga::Random(777)}, p2{0.35, ga::Random(777)};
+        ga::surrogate::BayesOpt<NoisySphere4> o1(p1, 42, cfg), o2(p2, 42, cfg);
+        const auto a0 = ga::alloc::current();
+        ga::Budget bfull(48);
+        o1.run(bfull);
+        CHECK(ga::alloc::current() == a0);
+        ga::Budget b1(24), b2(24);
+        o2.run(b1);
+        o2.run(b2);
+        CHECK(o1.evaluations == 48 && o2.evaluations == 48);
+        CHECK(o1.best_score() == o2.best_score());
+        for (std::size_t d = 0; d < 4; ++d) CHECK(o1.best()[d] == o2.best()[d]);
+        CHECK(p1.true_eval(o1.best()) < 1.5);
+
+        // The last scheduled fit must be visible even without another evaluation.
+        auto every = cfg;
+        every.init_samples = 8;
+        every.refit_interval = 1;
+        NoisySphere4 p3{0.35, ga::Random(777)};
+        ga::surrogate::BayesOpt<NoisySphere4> split(p3, 42, every);
+        ga::Budget init(8), last(1), empty(0);
+        split.run(init);
+        CHECK(split.gp_fitted_size() == 8);
+        split.run(last);
+        split.run(empty);
+        CHECK(split.evaluations == 9 && split.gp_fits == 2);
+        CHECK(split.gp_fitted_size() == 9 && split.samples_since_fit() == 0);
+
+        // Maximize objective direction
+        struct NoisyNegSphere {
+            ga::Random nrng{888};
+            std::size_t size() const noexcept { return 3; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+            double evaluate(ga::View<const double> x) noexcept {
+                double s = 0.0;
+                for (std::size_t i = 0; i < 3; ++i) s += x[i] * x[i];
+                return -s + 0.1 * nrng.normal();
+            }
+        } pmax;
+        ga::surrogate::BayesOpt<NoisyNegSphere, ga::Objective::maximize> omax(pmax, 11, cfg);
+        ga::Budget bmax(40);
+        omax.run(bmax);
+        CHECK(omax.has_best() && std::isfinite(omax.best_score()));
+    }
+
+    // 3. Tsp::build_sparse_alpha_candidates inter-cluster portal bridging & extreme coordinate safety
+    {
+        ga::Random rng(99123);
+        std::vector<problems::Point> pts;
+        const int n_clusters = 8, per_cluster = 25;
+        for (int c = 0; c < n_clusters; ++c) {
+            const double cx = (c % 4) * 5000.0;
+            const double cy = (c / 4) * 5000.0;
+            for (int k = 0; k < per_cluster; ++k) {
+                pts.push_back({cx + rng.normal() * 40.0, cy + rng.normal() * 40.0});
+            }
+        }
+        problems::TspConfig tcfg{};
+        tcfg.alpha_candidates = true;
+        tcfg.sparse_alpha_candidates = true;
+        tcfg.neighbours = 16;
+        problems::Tsp tsp(pts, false, tcfg);
+        CHECK(tsp.sparse_build_stats().hk_edges >= int(pts.size()));
+        // Verify inter-cluster edges exist in candidate lists and all candidates are valid/unique
+        int inter_edges = 0;
+        const int n = static_cast<int>(pts.size());
+        for (int i = 0; i < n; ++i) {
+            for (int a = 0; a < tcfg.neighbours; ++a) {
+                const int ca = tsp.neighbour_city(i, a);
+                CHECK(ca >= 0 && ca < n && ca != i);
+                if (ca / per_cluster != i / per_cluster) ++inter_edges;
+                for (int b = a + 1; b < tcfg.neighbours; ++b) CHECK(ca != tsp.neighbour_city(i, b));
+            }
+        }
+        CHECK(inter_edges >= n_clusters * 4);
+
+        // Extreme coordinates (collinear + large scale) must not produce NaN/UB
+        std::vector<problems::Point> extreme;
+        for (int i = 0; i < 40; ++i) extreme.push_back({double(i) * 1e140, 0.0});
+        problems::Tsp tsp_ext(extreme, false, tcfg);
+        CHECK(tsp_ext.size() == 40);
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -1606,6 +2344,12 @@ int main() {
         sparse_tsp_tests();
         surrogate_tests();
         v7_tests();
+        v8_2_maxsat_tests();
+        v8_2_qap_tests();
+        v8_2_continuous_tests();
+        v8_2_sparse_alpha_tsp_tests();
+        v8_2_parallel_island_tests();
+        v8_3_quality_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
