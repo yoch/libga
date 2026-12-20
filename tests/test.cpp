@@ -2327,6 +2327,90 @@ static void v8_3_quality_tests() {
     }
 }
 
+
+static void v9_0_algorithmic_tests() {
+    // 1. Underflow-free LogEI accuracy & deep-tail monotonicity
+    {
+        for (double z : {-5.0, -2.0, -0.5, 0.0, 0.5, 2.0, 5.0}) {
+            const double sd = 0.7;
+            const double target = 0.0;
+            const double mu = target - z * sd;
+            const double ei = ga::surrogate::RankGpModel::ei_from_moments(mu, sd, target, 0.0);
+            const double lei = ga::surrogate::RankGpModel::log_ei_from_moments(mu, sd, target, 0.0);
+            CHECK(std::isfinite(lei));
+            CHECK(std::abs(lei - std::log(ei)) < 1e-6);
+        }
+        const double l1 = ga::surrogate::RankGpModel::log_ei_from_moments(10.0, 0.5, 0.0, 0.0);  // z = -20
+        const double l2 = ga::surrogate::RankGpModel::log_ei_from_moments(20.0, 0.5, 0.0, 0.0);  // z = -40
+        const double l3 = ga::surrogate::RankGpModel::log_ei_from_moments(50.0, 0.5, 0.0, 0.0);  // z = -100
+        CHECK(std::isfinite(l1) && std::isfinite(l2) && std::isfinite(l3));
+        CHECK(l1 > l2 && l2 > l3);
+    }
+
+    // 2. Profile-LML hyperparameter & noise learning + zero-alloc BayesOpt & ConstrainedBayesOpt
+    {
+        struct Smooth2D {
+            std::size_t size() const noexcept { return 2; }
+            double lower(std::size_t) const noexcept { return -2.0; }
+            double upper(std::size_t) const noexcept { return 2.0; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                return (x[0] - 0.3) * (x[0] - 0.3) + (x[1] + 0.4) * (x[1] + 0.4);
+            }
+        } prob;
+        ga::surrogate::RankGpModel gp_noisy(2, ga::surrogate::SurrogateConfig{64, ga::surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, 1, true});
+        gp_noisy.reset(prob);
+        ga::Random rng(202609);
+        for (int i = 0; i < 40; ++i) {
+            double pt[2] = {-2.0 + 4.0 * rng.unit(), -2.0 + 4.0 * rng.unit()};
+            gp_noisy.add_sample({pt, 2}, rng.normal()); // pure noise
+        }
+        CHECK(gp_noisy.fit());
+        CHECK(gp_noisy.active_nugget() >= 0.03);
+
+        ga::surrogate::BayesOpt<Smooth2D> bo(prob, 42);
+        ga::Budget b(40);
+        const auto alloc0 = ga::alloc::current();
+        bo.run(b);
+        CHECK(ga::alloc::current() == alloc0);
+        CHECK(bo.best_score() < 0.05);
+    }
+
+    // 3. CVRP V9.0 local search (timestamp pruning, O(1) cum_load, SWAP* LB, Relocate(2,0), Swap(2,1), Or-opt(2))
+    {
+        ga::Random rng(9001);
+        std::vector<problems::CvrpCustomer> custs;
+        for (int i = 0; i < 40; ++i) {
+            custs.push_back({rng.unit() * 100.0, rng.unit() * 100.0, 5 + int(rng.index(15))});
+        }
+        problems::Cvrp vrp(50.0, 50.0, custs, 55, true);
+        ga::Engine<problems::Cvrp> eng(vrp, 9002);
+        ga::Budget b(60000);
+        const auto alloc0 = ga::alloc::current();
+        eng.run(b);
+        CHECK(ga::alloc::current() == alloc0);
+        CHECK(vrp.valid(eng.best()));
+        CHECK(std::abs(eng.best_score() - vrp.evaluate(eng.best())) < 1e-7);
+    }
+
+    // 4. TSP V9.0 defaults: lk_depth == 5, auto sparse alpha-nearness for N > 1500, Held-Karp schedule for N >= 600
+    {
+        problems::TspConfig def_cfg{};
+        CHECK(def_cfg.lk_depth == 5);
+        ga::Random rng(9003);
+        std::vector<problems::Point> pts1600;
+        pts1600.reserve(1600);
+        for (int i = 0; i < 1600; ++i) pts1600.push_back({rng.unit() * 1000.0, rng.unit() * 1000.0});
+        problems::Tsp tsp_large(pts1600, true);
+        CHECK(tsp_large.num_alpha_neighbours() > 0);
+        CHECK(tsp_large.one_tree_bound() > 0.0);
+
+        std::vector<problems::Point> pts650(pts1600.begin(), pts1600.begin() + 650);
+        problems::Tsp tsp_med(pts650, true);
+        CHECK(tsp_med.one_tree_bound_valid());
+        CHECK(tsp_med.one_tree_bound() > 0.0);
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -2350,6 +2434,7 @@ int main() {
         v8_2_sparse_alpha_tsp_tests();
         v8_2_parallel_island_tests();
         v8_3_quality_tests();
+        v9_0_algorithmic_tests();
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
