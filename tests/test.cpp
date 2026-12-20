@@ -2375,6 +2375,34 @@ static void v9_0_algorithmic_tests() {
         CHECK(bo.best_score() < 0.05);
     }
 
+    // 2b. Deterministic contract: best_score() is the best observed value, with or without hyperparameter learning
+    {
+        struct Rastrigin5 {
+            mutable double min_seen = std::numeric_limits<double>::infinity();
+            std::size_t size() const noexcept { return 5; }
+            double lower(std::size_t) const noexcept { return -5.12; }
+            double upper(std::size_t) const noexcept { return 5.12; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 50.0;
+                for (std::size_t i = 0; i < 5; ++i) s += x[i] * x[i] - 10.0 * std::cos(6.283185307179586 * x[i]);
+                min_seen = std::min(min_seen, s);
+                return s;
+            }
+        };
+        for (bool learn : {false, true}) {
+            for (std::uint64_t seed : {1u, 2u, 3u}) {
+                Rastrigin5 prob;
+                ga::surrogate::BayesOptConfig cfg;
+                cfg.learn_hyperparameters = learn;
+                ga::surrogate::BayesOpt<Rastrigin5> bo(prob, seed, cfg);
+                ga::Budget b(120);
+                bo.run(b);
+                CHECK(bo.best_score() == prob.min_seen);
+                CHECK(bo.best_score() == prob.evaluate(bo.best()));
+            }
+        }
+    }
+
     // 3. CVRP V9.0 local search (timestamp pruning, O(1) cum_load, SWAP* LB, Relocate(2,0), Swap(2,1), Or-opt(2))
     {
         ga::Random rng(9001);

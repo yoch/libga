@@ -1503,6 +1503,8 @@ struct BayesOptConfig {
     bool refit_on_improvement = true;   // When refit_interval > 1, also refit immediately after a new incumbent
     std::size_t ard_refit_interval = 8; // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
     bool noisy_observations = false;    // Opt-in: GP-denoised incumbent, trust-region center & plug-in noisy EI
+    bool learn_hyperparameters = false; // Opt-in: profile-LML grid over a global lengthscale factor and the nugget (V9.0;
+                                        // helps some low-dimensional problems, hurts rugged or higher-dimensional ones)
 };
 
 // Lightweight Trust-Region Bayesian Optimizer (TuRBO / DYCORS + Rank-Warped Matérn-5/2 GP).
@@ -1555,7 +1557,7 @@ public:
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
         gp_(std::max<std::size_t>(1, problem.size()),
             SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0,
-                            cfg.noisy_observations ? 0.15 : 1e-5, true, cfg.ard_refit_interval, true}),
+                            cfg.noisy_observations ? 0.15 : 1e-5, true, cfg.ard_refit_interval, cfg.learn_hyperparameters}),
         block_q_(gp_.make_block_scratch()),
         tr_radius_(cfg.init_trust_radius) {
         if (!n_ || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 || cfg.refit_interval < 1 ||
@@ -1617,7 +1619,7 @@ public:
             // A scheduled fit costs no evaluations. Commit it at a fixed-work boundary
             // so the last observation can affect the reported noisy incumbent.
             const bool finished = budget.stopped();
-            if (finished && ((!cfg_.noisy_observations && !(gp_.ready() && gp_.active_nugget() >= 0.04)) || budget.is_timed())) return;
+            if (finished && (!cfg_.noisy_observations || budget.is_timed())) return;
             const bool bypass_surr = fallback_next_step_;
             if (!bypass_surr && gp_.size() >= 4 &&
                 (!gp_.ready() || gp_.samples_since_fit() >= cfg_.refit_interval ||
@@ -1627,8 +1629,7 @@ public:
                 if (fst == FitStatus::success) {
                     ++gp_fits;
                     improved_since_fit_ = false;
-                    if ((cfg_.noisy_observations || gp_.active_nugget() >= 0.04) &&
-                        gp_.best_posterior_point({best_.data(), n_})) {
+                    if (cfg_.noisy_observations && gp_.best_posterior_point({best_.data(), n_})) {
                         const double oy = gp_.best_posterior_oriented_y();
                         best_score_ = orient(oy);
                         has_best_ = true;
@@ -1656,8 +1657,7 @@ public:
 
             const std::size_t n_cand = bypass_surr ? 1 : cfg_.candidates_per_step;
             const std::size_t tile_cap = RankGpModel::adaptive_tile_cap(gp_.fitted_size(), budget.is_timed());
-            const bool auto_noisy = cfg_.noisy_observations || (gp_.ready() && gp_.active_nugget() >= 0.04);
-            const double y_min_w = auto_noisy ? gp_.best_posterior_mean() : gp_.y_min_warped();
+            const double y_min_w = cfg_.noisy_observations ? gp_.best_posterior_mean() : gp_.y_min_warped();
             auto gen_cand = [&](std::size_t c, double* dst) {
                 const bool local_tr = (c < (cfg_.candidates_per_step * 3) / 4);
                 if (local_tr) {
@@ -1720,7 +1720,7 @@ public:
                     }
                 }
                 // Zero-allocation batched local acquisition polish around the best screened candidate (2 x 16 points).
-                if (have_win && gp_.ready() && !auto_noisy) {
+                if (have_win && gp_.ready() && !cfg_.noisy_observations) {
                     static constexpr double polish_scales[2] = {0.12, 0.035};
                     const double pol_prob = std::min(1.0, 4.0 / double(n_));
                     for (double p_scale : polish_scales) {
@@ -1780,7 +1780,7 @@ public:
             gp_.add_sample({win_cand_.data(), n_}, orient(sc));
 
             if (!has_best_ || better(sc, best_score_)) {
-                if (!auto_noisy || !gp_.ready()) {
+                if (!cfg_.noisy_observations || !gp_.ready()) {
                     best_score_ = sc;
                     copy(View<const double>{win_cand_.data(), n_}, View<double>{best_.data(), n_});
                     has_best_ = true;

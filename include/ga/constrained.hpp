@@ -403,6 +403,7 @@ struct ConstrainedBayesOptConfig {
     bool use_bilog_constraints = true;    // true => scale-invariant bilog_standardized; false => plain standardized (ablation)
     std::size_t ard_refit_interval = 4;   // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
     bool mixed_plateau_weighting = true;  // true => weight plateau sd by non-plateau log-PoF; false => pure plateau sd (E01 ablation)
+    bool learn_hyperparameters = false;   // Opt-in profile-LML tuning of the objective GP (see BayesOptConfig, V9.0)
 };
 
 // Constrained Trust-Region Bayesian Optimizer (SCBO / Gardner-style Constrained EI with Rank-Warped Objective GP
@@ -483,7 +484,7 @@ public:
         init_n_(cfg.init_samples ? cfg.init_samples
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 4))),
         gp_obj_(std::max<std::size_t>(1, problem.size()),
-                surrogate::SurrogateConfig{cfg.max_archive, surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval, true}),
+                surrogate::SurrogateConfig{cfg.max_archive, surrogate::TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval, cfg.learn_hyperparameters}),
         block_q_(gp_obj_.make_block_scratch()),
         tr_radius_(cfg.init_trust_radius) {
         if (!n_ || !k_cons_ || k_cons_ > 64 || init_n_ > (std::size_t(1) << 24) || cfg.candidates_per_step < 8 ||
