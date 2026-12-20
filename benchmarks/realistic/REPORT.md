@@ -2,56 +2,58 @@
 
 > Reference run: macOS-27.2.1-arm64-arm-64bit, Python 3.12.16, harness at `bf0488b`. Packages: botorch 0.18.1, cma 4.6.0, elkai 2.0.1, gpytorch 1.15.2, greenlet 3.5.6, libga 8.1.0, nevergrad 1.0.12, numpy 2.5.5, optuna 5.1.0, pymoo 0.6.2, pyvrp 0.14.1, scikit-learn 1.10.0, scipy 1.18.1, torch 2.16.0.
 
-Each library runs with its default settings. Every returned solution is re-evaluated independently by the harness. Routing tracks run at **equal wall-clock time on one thread**: the competitor runs first, and libga gets exactly the time the competitor actually used. Continuous tracks use a **fixed number of evaluations**; the recommended point is the best observed point for every solver, scored on the true (noise-free) objective. See [README.md](README.md) for the method and its limits.
+Historical exception — 21 constrained runs used 146–149 distinct evaluations.
+
+Settings and exceptions are documented in the runner. Routing solutions are checked by the harness. Routing tracks run at **equal wall-clock time on one thread**: the competitor runs first, and libga targets the time the competitor actually used. Continuous tracks use a **fixed budget of evaluations**; the recommended point is the best observed point for every solver, scored on the true (noise-free) objective. See [README.md](README.md) for the method and its limits.
 
 ## Track 1 — TSP vs LKH-3 (TSPLIB, 442–13,509 cities)
 
-| Instance | n | Time (s) | lkh3 median gap | libga_tsp median gap | libga_tsp best gap | libga_tsp W/T/L vs lkh3 | Seeds |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `pcb442` | 442 | 0.5 | +0.00% | +0.06% | +0.00% | 0/2/3 | 5 |
-| `pcb442` | 442 | 2 | +0.00% | +0.00% | +0.00% | 0/5/0 | 5 |
-| `rat783` | 783 | 0.5 | +0.00% | +0.43% | +0.14% | 0/0/5 | 5 |
-| `rat783` | 783 | 2 | +0.00% | +0.24% | +0.22% | 0/0/5 | 5 |
-| `pr1002` | 1,002 | 2 | +0.00% | +0.14% | +0.00% | 0/1/4 | 5 |
-| `pr1002` | 1,002 | 10 | +0.00% | +0.00% | +0.00% | 0/4/1 | 5 |
-| `pcb1173` | 1,173 | 2 | +0.01% | +0.38% | +0.04% | 0/0/5 | 5 |
-| `pcb1173` | 1,173 | 10 | +0.00% | +0.01% | +0.00% | 0/1/4 | 5 |
-| `d1291` | 1,291 | 2 | +0.10% | +0.00% | +0.00% | 4/1/0 | 5 |
-| `d1291` | 1,291 | 10 | +0.00% | +0.00% | +0.00% | 0/3/2 | 5 |
-| `fl1577` | 1,577 | 2 | +0.13% | +0.84% | +0.06% | 2/0/3 | 5 |
-| `fl1577` | 1,577 | 10 | +0.06% | +0.02% | +0.00% | 3/0/2 | 5 |
-| `pr2392` | 2,392 | 5 | +0.00% | +0.73% | +0.52% | 0/0/5 | 5 |
-| `pr2392` | 2,392 | 20 | +0.00% | +0.40% | +0.14% | 0/0/5 | 5 |
-| `rl5915` | 5,915 | 30 | +0.03% | +0.35% | +0.33% | 0/0/3 | 3 |
-| `rl5915` | 5,915 | 120 | +0.01% | +0.16% | +0.07% | 0/0/3 | 3 |
-| `usa13509` | 13,509 | 120 | +0.02% | +0.72% | +0.63% | 0/0/3 | 3 |
+| Instance | n | Time (s) | lkh3 median gap | libga_tsp median gap | libga_tsp best gap | libga_tsp W/T/L vs lkh3 | Seeds | No tour |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `pcb442` | 442 | 0.5 | +0.00% | +0.06% | +0.00% | 0/2/3 | 5 | 0 |
+| `pcb442` | 442 | 2 | +0.00% | +0.00% | +0.00% | 0/5/0 | 5 | 0 |
+| `rat783` | 783 | 0.5 | +0.00% | +0.43% | +0.14% | 0/0/5 | 5 | 0 |
+| `rat783` | 783 | 2 | +0.00% | +0.24% | +0.22% | 0/0/5 | 5 | 0 |
+| `pr1002` | 1,002 | 2 | +0.00% | +0.14% | +0.00% | 0/1/4 | 5 | 0 |
+| `pr1002` | 1,002 | 10 | +0.00% | +0.00% | +0.00% | 0/4/1 | 5 | 0 |
+| `pcb1173` | 1,173 | 2 | +0.01% | +0.38% | +0.04% | 0/0/5 | 5 | 0 |
+| `pcb1173` | 1,173 | 10 | +0.00% | +0.01% | +0.00% | 0/1/4 | 5 | 0 |
+| `d1291` | 1,291 | 2 | +0.10% | +0.00% | +0.00% | 4/1/0 | 5 | 0 |
+| `d1291` | 1,291 | 10 | +0.00% | +0.00% | +0.00% | 0/3/2 | 5 | 0 |
+| `fl1577` | 1,577 | 2 | +0.13% | +0.84% | +0.06% | 2/0/3 | 5 | 0 |
+| `fl1577` | 1,577 | 10 | +0.06% | +0.02% | +0.00% | 3/0/2 | 5 | 0 |
+| `pr2392` | 2,392 | 5 | +0.00% | +0.73% | +0.52% | 0/0/5 | 5 | 0 |
+| `pr2392` | 2,392 | 20 | +0.00% | +0.40% | +0.14% | 0/0/5 | 5 | 0 |
+| `rl5915` | 5,915 | 30 | +0.03% | +0.35% | +0.33% | 0/0/3 | 3 | 0 |
+| `rl5915` | 5,915 | 120 | +0.01% | +0.16% | +0.07% | 0/0/3 | 3 | 0 |
+| `usa13509` | 13,509 | 120 | +0.02% | +0.72% | +0.63% | 0/0/3 | 3 | 0 |
 
 Gap to the proven optimum. W/T/L: paired seeds where libga_tsp is better / equal / worse. Overall: **9 wins, 17 ties, 53 losses**.
 
-## Track 2 — CVRP vs PyVRP / HGS (CVRPLIB set X, 147–1,000 customers)
+## Track 2 — CVRP vs PyVRP / ILS (CVRPLIB set X, 147–1,000 customers)
 
-| Instance | n | Time (s) | pyvrp_hgs median gap | libga_cvrp median gap | libga_cvrp best gap | libga_cvrp W/T/L vs pyvrp_hgs | Seeds |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `X-n148-k46` | 147 | 5 | +0.26% | +0.00% | +0.00% | 2/0/1 | 3 |
-| `X-n148-k46` | 147 | 30 | +0.26% | +0.00% | +0.00% | 2/0/1 | 3 |
-| `X-n195-k51` | 194 | 5 | +0.33% | +0.44% | +0.13% | 1/0/2 | 3 |
-| `X-n195-k51` | 194 | 30 | +0.28% | +0.10% | +0.03% | 3/0/0 | 3 |
-| `X-n242-k48` | 241 | 5 | +0.49% | +0.73% | +0.57% | 0/0/3 | 3 |
-| `X-n242-k48` | 241 | 30 | +0.21% | +0.51% | +0.45% | 0/0/3 | 3 |
-| `X-n289-k60` | 288 | 5 | +1.02% | +1.31% | +0.96% | 1/0/2 | 3 |
-| `X-n289-k60` | 288 | 30 | +0.65% | +1.05% | +0.77% | 0/0/3 | 3 |
-| `X-n336-k84` | 335 | 5 | +1.23% | +1.66% | +1.55% | 0/0/3 | 3 |
-| `X-n336-k84` | 335 | 30 | +0.55% | +1.54% | +0.95% | 0/0/3 | 3 |
-| `X-n420-k130` | 419 | 5 | +0.43% | +0.91% | +0.60% | 0/0/3 | 3 |
-| `X-n420-k130` | 419 | 30 | +0.10% | +0.66% | +0.65% | 0/0/3 | 3 |
-| `X-n524-k153` | 523 | 5 | +1.74% | +1.96% | +1.90% | 0/0/3 | 3 |
-| `X-n524-k153` | 523 | 30 | +0.93% | +1.37% | +1.03% | 0/0/3 | 3 |
-| `X-n655-k131` | 654 | 5 | +0.20% | +0.22% | +0.19% | 2/0/1 | 3 |
-| `X-n655-k131` | 654 | 30 | +0.09% | +0.07% | +0.07% | 2/0/1 | 3 |
-| `X-n819-k171` | 818 | 5 | +2.13% | +1.90% | +1.89% | 3/0/0 | 3 |
-| `X-n819-k171` | 818 | 30 | +0.72% | +1.51% | +1.46% | 0/0/3 | 3 |
-| `X-n1001-k43` | 1,000 | 5 | +2.91% | +4.24% | +4.12% | 0/0/3 | 3 |
-| `X-n1001-k43` | 1,000 | 30 | +1.37% | +3.20% | +2.97% | 0/0/3 | 3 |
+| Instance | n | Time (s) | pyvrp_ils median gap | libga_cvrp median gap | libga_cvrp best gap | libga_cvrp W/T/L vs pyvrp_ils | Seeds | No tour |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `X-n148-k46` | 147 | 5 | +0.26% | +0.00% | +0.00% | 2/0/1 | 3 | 0 |
+| `X-n148-k46` | 147 | 30 | +0.26% | +0.00% | +0.00% | 2/0/1 | 3 | 0 |
+| `X-n195-k51` | 194 | 5 | +0.33% | +0.44% | +0.13% | 1/0/2 | 3 | 0 |
+| `X-n195-k51` | 194 | 30 | +0.28% | +0.10% | +0.03% | 3/0/0 | 3 | 0 |
+| `X-n242-k48` | 241 | 5 | +0.49% | +0.73% | +0.57% | 0/0/3 | 3 | 0 |
+| `X-n242-k48` | 241 | 30 | +0.21% | +0.51% | +0.45% | 0/0/3 | 3 | 0 |
+| `X-n289-k60` | 288 | 5 | +1.02% | +1.31% | +0.96% | 1/0/2 | 3 | 0 |
+| `X-n289-k60` | 288 | 30 | +0.65% | +1.05% | +0.77% | 0/0/3 | 3 | 0 |
+| `X-n336-k84` | 335 | 5 | +1.23% | +1.66% | +1.55% | 0/0/3 | 3 | 0 |
+| `X-n336-k84` | 335 | 30 | +0.55% | +1.54% | +0.95% | 0/0/3 | 3 | 0 |
+| `X-n420-k130` | 419 | 5 | +0.43% | +0.91% | +0.60% | 0/0/3 | 3 | 0 |
+| `X-n420-k130` | 419 | 30 | +0.10% | +0.66% | +0.65% | 0/0/3 | 3 | 0 |
+| `X-n524-k153` | 523 | 5 | +1.74% | +1.96% | +1.90% | 0/0/3 | 3 | 0 |
+| `X-n524-k153` | 523 | 30 | +0.93% | +1.37% | +1.03% | 0/0/3 | 3 | 0 |
+| `X-n655-k131` | 654 | 5 | +0.20% | +0.22% | +0.19% | 2/0/1 | 3 | 0 |
+| `X-n655-k131` | 654 | 30 | +0.09% | +0.07% | +0.07% | 2/0/1 | 3 | 0 |
+| `X-n819-k171` | 818 | 5 | +2.13% | +1.90% | +1.89% | 3/0/0 | 3 | 0 |
+| `X-n819-k171` | 818 | 30 | +0.72% | +1.51% | +1.46% | 0/0/3 | 3 | 0 |
+| `X-n1001-k43` | 1,000 | 5 | +2.91% | +4.24% | +4.12% | 0/0/3 | 3 | 0 |
+| `X-n1001-k43` | 1,000 | 30 | +1.37% | +3.20% | +2.97% | 0/0/3 | 3 | 0 |
 
 Gap to the best known solution (BKS). W/T/L: paired seeds where libga_cvrp is better / equal / worse. Overall: **16 wins, 0 ties, 44 losses**.
 

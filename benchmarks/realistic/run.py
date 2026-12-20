@@ -3,7 +3,7 @@
 
 Tracks (see README.md):
   tsp   TSPLIB 442-13,509 cities vs LKH-3 (elkai), equal wall-clock time.
-  cvrp  CVRPLIB X 148-1,001 customers vs PyVRP (HGS), equal wall-clock time.
+  cvrp  CVRPLIB X 147-1,000 customers vs PyVRP (ILS), equal wall-clock time.
   bbo   Expensive black-box (fixed evaluations) vs BoTorch, Optuna, pycma, Nevergrad,
         including a real hyperparameter-tuning objective (~0.1-0.3 s per evaluation).
   cons  Constrained engineering design (fixed evaluations) vs SciPy COBYQA and Optuna TPE.
@@ -18,10 +18,11 @@ from __future__ import annotations
 import os
 
 for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-    os.environ.setdefault(_v, "1")
+    os.environ[_v] = "1"
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import platform
@@ -51,12 +52,18 @@ class BudgetExhausted(Exception):
 class Sink:
     def __init__(self, path: Path):
         self.path = path
-        self.done = set()
+        self.done = {}
+        self.header = None
         if path.exists():
             for line in path.read_text().splitlines():
                 if line.strip():
                     r = json.loads(line)
-                    self.done.add(self.key(r))
+                    if r["track"] == "provenance":
+                        self.header = r
+                    elif self.key(r) in self.done:
+                        raise ValueError(f"duplicate run {self.key(r)}")
+                    else:
+                        self.done[self.key(r)] = r
 
     @staticmethod
     def key(r: Dict[str, Any]) -> Tuple:
@@ -66,9 +73,15 @@ class Sink:
         return (track, problem, budget, solver, seed) in self.done
 
     def write(self, r: Dict[str, Any]) -> None:
+        if r["track"] == "provenance" and self.path.exists() and self.path.stat().st_size:
+            if not self.header or any(self.header.get(k) != v for k, v in r.items() if k != "time"):
+                raise ValueError("different provenance, start a new results file")
+            return
+        if self.key(r) in self.done:
+            raise ValueError(f"duplicate run {self.key(r)}")
         with self.path.open("a") as f:
-            f.write(json.dumps(r, sort_keys=True) + "\n")
-        self.done.add(self.key(r))
+            f.write(json.dumps(r, sort_keys=True, allow_nan=False) + "\n")
+        self.done[self.key(r)] = r
         extra = {k: r[k] for k in ("score", "gap_pct", "hv", "feasible", "wall_s") if k in r}
         print(f"[{r['track']}] {r['problem']} b={r.get('budget')} {r['solver']} s={r['seed']} {extra}", flush=True)
 
@@ -92,7 +105,8 @@ TSP_MAX_SEEDS = {"rl5915": 3, "usa13509": 3}
 def read_tsplib(path: Path) -> np.ndarray:
     text = gzip.open(path, "rt").read()
     lines = text.splitlines()
-    assert any("EDGE_WEIGHT_TYPE" in l and "EUC_2D" in l for l in lines[:12]), path
+    if not any("EDGE_WEIGHT_TYPE" in l and "EUC_2D" in l for l in lines[:12]):
+        raise ValueError(path)
     start = next(i for i, l in enumerate(lines) if l.strip().startswith("NODE_COORD_SECTION")) + 1
     pts = []
     for l in lines[start:]:
@@ -126,20 +140,23 @@ def run_tsp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[st
                 if sink.has("tsp", name, budget, "libga_tsp", seed):
                     continue
                 # LKH-3 first: libga then gets exactly the wall time LKH actually used.
-                params = (f"RUNS = 1\nMAX_TRIALS = 1000000000\nSEED = {seed}\n"
-                          f"TOTAL_TIME_LIMIT = {budget}\nTRACE_LEVEL = 0\nPROBLEM_FILE = :stdin:\n")
-                t0 = time.perf_counter()
-                tour = _elkai.solve_problem(params, problem)
-                lkh_wall = time.perf_counter() - t0
-                if tour:
-                    lkh_len = tour_length_euc2d(pts, [v - 1 for v in tour])
-                    sink.write(dict(track="tsp", problem=name, n=n, budget=budget, solver="lkh3", seed=seed,
-                                    score=lkh_len, gap_pct=100.0 * (lkh_len - TSP_OPT[name]) / TSP_OPT[name],
-                                    wall_s=lkh_wall))
-                else:  # time limit reached before the first tour
-                    sink.write(dict(track="tsp", problem=name, n=n, budget=budget, solver="lkh3", seed=seed,
-                                    score=None, gap_pct=None, wall_s=lkh_wall, no_tour=True))
-                    lkh_wall = max(lkh_wall, budget)
+                prior = sink.done.get(("tsp", name, budget, "lkh3", seed))
+                if prior:
+                    lkh_wall = prior["wall_s"]
+                else:
+                    params = (f"RUNS = 1\nMAX_TRIALS = 1000000000\nSEED = {seed}\n"
+                              f"TOTAL_TIME_LIMIT = {budget}\nTRACE_LEVEL = 0\nPROBLEM_FILE = :stdin:\n")
+                    t0 = time.perf_counter()
+                    tour = _elkai.solve_problem(params, problem)
+                    lkh_wall = time.perf_counter() - t0
+                    if tour:
+                        lkh_len = tour_length_euc2d(pts, [v - 1 for v in tour])
+                        sink.write(dict(track="tsp", problem=name, n=n, budget=budget, solver="lkh3", seed=seed,
+                                        score=lkh_len, gap_pct=100.0 * (lkh_len - TSP_OPT[name]) / TSP_OPT[name],
+                                        wall_s=lkh_wall))
+                    else:  # time limit reached before the first tour
+                        sink.write(dict(track="tsp", problem=name, n=n, budget=budget, solver="lkh3", seed=seed,
+                                        score=None, gap_pct=None, wall_s=lkh_wall, no_tour=True))
                 t0 = time.perf_counter()
                 s = libga.TspSolver(pts, integer_distances=True, seed=seed)
                 build = time.perf_counter() - t0
@@ -154,7 +171,7 @@ def run_tsp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[st
 
 
 # ----------------------------------------------------------------------------------------
-# Track: CVRP vs PyVRP (HGS)
+# Track: CVRP vs PyVRP (ILS) or HGS-CVRP
 # ----------------------------------------------------------------------------------------
 
 CVRP_BKS = {
@@ -169,14 +186,16 @@ def read_cvrplib(path: Path) -> Tuple[np.ndarray, np.ndarray, int]:
     text = path.read_text()
     cap = int(re.search(r"CAPACITY\s*:\s*(\d+)", text).group(1))
     dim = int(re.search(r"DIMENSION\s*:\s*(\d+)", text).group(1))
-    assert re.search(r"EDGE_WEIGHT_TYPE\s*:\s*EUC_2D", text)
+    if not re.search(r"EDGE_WEIGHT_TYPE\s*:\s*EUC_2D", text):
+        raise ValueError(path)
     lines = text.splitlines()
     i = next(k for k, l in enumerate(lines) if l.strip().startswith("NODE_COORD_SECTION")) + 1
     coords = np.array([[float(v) for v in lines[i + k].split()[1:3]] for k in range(dim)])
     j = next(k for k, l in enumerate(lines) if l.strip().startswith("DEMAND_SECTION")) + 1
     dem = np.array([int(lines[j + k].split()[1]) for k in range(dim)], dtype=np.int64)
     d = next(k for k, l in enumerate(lines) if l.strip().startswith("DEPOT_SECTION")) + 1
-    assert int(lines[d].split()[0]) == 1, "depot must be node 1"
+    if int(lines[d].split()[0]) != 1:
+        raise ValueError("depot must be node 1")
     return coords, dem, cap
 
 
@@ -197,29 +216,51 @@ def cvrp_cost(coords: np.ndarray, dem: np.ndarray, cap: int, routes: Sequence[Se
     return total
 
 
-def run_cvrp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[str]) -> None:
-    from pyvrp import read, solve
-    from pyvrp.stop import MaxRuntime
+def run_cvrp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[str], track="cvrp") -> None:
+    hgs = track == "hgs"
+    if hgs:
+        import hygese
+    else:
+        from pyvrp import read, solve
+        from pyvrp.stop import MaxRuntime
+    solver = "hgs_cvrp" if hgs else "pyvrp_ils"
     for name in instances:
         path = data / "cvrplib" / f"{name}.vrp"
         coords, dem, cap = read_cvrplib(path)
-        pdata = read(path, round_func="round")
+        if hgs:
+            pdata = dict(x_coordinates=coords[:, 0].copy(), y_coordinates=coords[:, 1].copy(),
+                         demands=dem, vehicle_capacity=cap)
+        else:
+            pdata = read(path, round_func="round")
         custs = np.column_stack([coords[1:], dem[1:].astype(np.float64)])
         bks = CVRP_BKS[name]
         for budget in CVRP_BUDGETS:
             for seed in seeds:
-                if sink.has("cvrp", name, budget, "libga_cvrp", seed):
+                if sink.has(track, name, budget, "libga_cvrp", seed):
                     continue
-                t0 = time.perf_counter()
-                res = solve(pdata, stop=MaxRuntime(budget), seed=seed, display=False, collect_stats=False)
-                pv_wall = time.perf_counter() - t0
-                routes = [[a.idx + 1 for a in r if a.is_client()] for r in res.best.routes()]  # client idx is 0-based
-                pv_cost = cvrp_cost(coords, dem, cap, routes)
-                if not res.best.is_feasible() or pv_cost != res.best.distance():
-                    raise RuntimeError(f"PyVRP solution check failed {pv_cost} vs {res.best.distance()}")
-                sink.write(dict(track="cvrp", problem=name, n=len(coords) - 1, budget=budget, solver="pyvrp_hgs",
-                                seed=seed, score=pv_cost, gap_pct=100.0 * (pv_cost - bks) / bks, wall_s=pv_wall,
-                                routes=len(routes)))
+                prior = sink.done.get((track, name, budget, solver, seed))
+                if prior:
+                    pv_wall = prior["wall_s"]
+                else:
+                    t0 = time.perf_counter()
+                    if hgs:
+                        params = hygese.AlgorithmParameters(seed=seed, timeLimit=budget)
+                        res = hygese.Solver(params, verbose=False).solve_cvrp(pdata, rounding=True)
+                        pv_wall = time.perf_counter() - t0
+                        routes, reported = res.routes, res.cost
+                    else:
+                        res = solve(pdata, stop=MaxRuntime(budget), seed=seed, display=False, collect_stats=False)
+                        pv_wall = time.perf_counter() - t0
+                        if not res.best.is_feasible():
+                            raise RuntimeError("infeasible PyVRP result")
+                        routes = [[a.idx + 1 for a in r if a.is_client()] for r in res.best.routes()]
+                        reported = res.best.distance()
+                    pv_cost = cvrp_cost(coords, dem, cap, routes)
+                    if pv_cost != reported:
+                        raise RuntimeError(f"{solver} solution check failed {pv_cost} vs {reported}")
+                    sink.write(dict(track=track, problem=name, n=len(coords) - 1, budget=budget, solver=solver,
+                                    seed=seed, score=pv_cost, gap_pct=100.0 * (pv_cost - bks) / bks,
+                                    wall_s=pv_wall, routes=len(routes)))
                 t0 = time.perf_counter()
                 s = libga.CvrpSolver(float(coords[0, 0]), float(coords[0, 1]), custs, cap,
                                      integer_distances=True, seed=seed)
@@ -231,7 +272,7 @@ def run_cvrp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[s
                 cost = cvrp_cost(coords, dem, cap, lroutes)
                 if abs(cost - float(sol["cost"])) > 0.5:
                     raise RuntimeError(f"libga CVRP score mismatch {cost} vs {sol['cost']}")
-                sink.write(dict(track="cvrp", problem=name, n=len(coords) - 1, budget=budget, solver="libga_cvrp",
+                sink.write(dict(track=track, problem=name, n=len(coords) - 1, budget=budget, solver="libga_cvrp",
                                 seed=seed, score=cost, gap_pct=100.0 * (cost - bks) / bks, wall_s=wall,
                                 target_wall_s=pv_wall, routes=len(lroutes)))
 
@@ -566,7 +607,11 @@ def run_cons(sink: Sink, seeds: Sequence[int], solvers: Sequence[str]) -> None:
                 cache: Dict[Tuple[float, ...], Tuple[float, List[float]]] = {}
                 order: List[Tuple[float, ...]] = []
 
+                calls = 0
+
                 def joint(x):
+                    nonlocal calls
+                    calls += 1
                     key = tuple(float(v) for v in np.clip(np.asarray(x, float), lo_a, hi_a))
                     if key not in cache:
                         if len(order) >= CONS_BUDGET:
@@ -577,12 +622,11 @@ def run_cons(sink: Sink, seeds: Sequence[int], solvers: Sequence[str]) -> None:
 
                 t0 = time.perf_counter()
                 try:
-                    if solver == "libga_cbo":
-                        libga.ConstrainedBayesOpt(joint, lo_a, hi_a, num_constraints=len(fn(lo)[1]),
-                                                  seed=seed).run(libga.Budget(CONS_BUDGET))
-                    elif solver == "libga_clshade":
-                        libga.ConstrainedLShade(joint, lo_a, hi_a, num_constraints=len(fn(lo)[1]),
-                                                seed=seed).run(libga.Budget(CONS_BUDGET))
+                    if solver in ("libga_cbo", "libga_clshade"):
+                        cls = libga.ConstrainedBayesOpt if solver == "libga_cbo" else libga.ConstrainedLShade
+                        opt = cls(joint, lo_a, hi_a, num_constraints=len(fn(lo)[1]), seed=seed)
+                        while len(order) < CONS_BUDGET and calls < 10 * CONS_BUDGET:
+                            opt.run(libga.Budget(CONS_BUDGET - len(order)))
                     elif solver == "scipy_cobyqa":
                         # Restarted from a new random point until the budget is used up.
                         rng = np.random.default_rng(seed)
@@ -613,10 +657,12 @@ def run_cons(sink: Sink, seeds: Sequence[int], solvers: Sequence[str]) -> None:
                 except BudgetExhausted:
                     pass
                 wall = time.perf_counter() - t0
+                if len(order) != CONS_BUDGET:
+                    raise RuntimeError(f"{solver}: {len(order)} distinct evaluations in {calls} calls")
                 feas = [cache[k][0] for k in order if max(cache[k][1]) <= 0.0]
                 best = min(feas) if feas else None
                 sink.write(dict(track="cons", problem=name, budget=CONS_BUDGET, solver=solver, seed=seed,
-                                evaluations=len(order), feasible=best is not None, score=best,
+                                evaluations=len(order), calls=calls, feasible=best is not None, score=best,
                                 gap_pct=None if best is None else 100.0 * (best - best_known) / abs(best_known),
                                 wall_s=wall))
 
@@ -698,7 +744,9 @@ def run_mo(sink: Sink, seeds: Sequence[int]) -> None:
                     except BudgetExhausted:
                         pass
                     wall = time.perf_counter() - t0
-                    A = np.array(F)
+                    if len(F) != B:
+                        raise RuntimeError(f"{solver}: {len(F)} evaluations, expected {B}")
+                    A = np.unique(F, axis=0)
                     nd = A[find_non_dominated(A)]
                     sink.write(dict(track="mo", problem=pname, budget=B, solver=solver, seed=seed,
                                     evaluations=len(F), hv=float(HV(ref_point=np.array(ref))(nd)),
@@ -710,7 +758,7 @@ def run_mo(sink: Sink, seeds: Sequence[int]) -> None:
 def provenance() -> Dict[str, Any]:
     import importlib.metadata as md
     pk = {}
-    for p in ("libga", "numpy", "scipy", "elkai", "pyvrp", "botorch", "gpytorch", "torch", "optuna", "cma",
+    for p in ("libga", "numpy", "scipy", "elkai", "pyvrp", "hygese", "botorch", "gpytorch", "torch", "optuna", "cma",
               "nevergrad", "pymoo", "scikit-learn", "greenlet"):
         try:
             pk[p] = md.version(p)
@@ -718,12 +766,13 @@ def provenance() -> Dict[str, Any]:
             pk[p] = None
     return dict(track="provenance", problem="-", solver="-", seed=0, budget=None, python=sys.version.split()[0],
                 platform=platform.platform(), machine=platform.machine(), packages=pk,
+                runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                 libga_build=getattr(libga, "__build_info__", None), time=time.strftime("%Y-%m-%dT%H:%M:%S"))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--track", choices=("tsp", "cvrp", "bbo", "cons", "mo"), action="append", required=True)
+    ap.add_argument("--track", choices=("tsp", "cvrp", "hgs", "bbo", "cons", "mo"), action="append", required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--data", type=Path, default=DEFAULT_DATA)
     ap.add_argument("--seeds", type=int, default=None, help="number of seeds (default depends on the track)")
@@ -737,8 +786,8 @@ def main() -> None:
     for track in a.track:
         if track == "tsp":
             run_tsp(sink, a.data, range(1, (a.seeds or 5) + 1), a.instances or list(TSP_OPT))
-        elif track == "cvrp":
-            run_cvrp(sink, a.data, range(1, (a.seeds or 3) + 1), a.instances or list(CVRP_BKS))
+        elif track in ("cvrp", "hgs"):
+            run_cvrp(sink, a.data, range(1, (a.seeds or 3) + 1), a.instances or list(CVRP_BKS), track)
         elif track == "bbo":
             run_bbo(sink, range(1, (a.seeds or 10) + 1), a.instances, a.solvers or BBO_SOLVERS)
         elif track == "cons":
