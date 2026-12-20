@@ -1186,7 +1186,7 @@ public:
 };
 
 struct ParallelIslandConfig {
-    std::size_t islands = 4;              // Number of concurrent worker islands (>= 1)
+    std::size_t islands = 4;              // Number of concurrent worker islands (1 .. 4096)
     std::uint64_t migration_work = 400000; // Work slice per island between asynchronous ring mailbox polls
                                            // (same default as IslandConfig: small slices truncate local search)
     double migration_seconds = 0.010;     // Wall-clock slice cap (seconds) for timed Budgets
@@ -1218,6 +1218,19 @@ template<class Problem, Objective Direction = Objective::minimize> class Paralle
         Score score;
         Mailbox() : score(detail::ScoreTraits<Score>::template worst<Direction>()) {}
     };
+
+public:
+    static constexpr std::size_t max_islands = 4096; // one std::thread per island
+
+private:
+    // Validated before any allocation; the bound also lets compilers prove the Mailbox[] size cannot overflow
+    // (GCC 16 -Walloc-size-larger-than otherwise reports the new[] overflow path of an unbounded count).
+    static ParallelIslandConfig validated(ParallelIslandConfig const& cfg) {
+        if (cfg.islands < 1 || cfg.islands > max_islands || cfg.migration_work < 1 ||
+            !std::isfinite(cfg.migration_seconds) || cfg.migration_seconds <= 0.0)
+            throw std::invalid_argument("1 <= islands <= 4096, migration_work >= 1 and finite migration_seconds > 0 required");
+        return cfg;
+    }
 
     ConstProblem& problem_;
     ParallelIslandConfig cfg_;
@@ -1262,8 +1275,8 @@ public:
     Stats stats;
 
     ParallelIslandEngine(ConstProblem& problem, std::uint64_t seed, ParallelIslandConfig cfg = {}) :
-        problem_(problem), cfg_(cfg), n_(problem.size()),
-        mailboxes_(cfg.islands >= 1 ? std::make_unique<Mailbox[]>(cfg.islands) : nullptr),
+        problem_(problem), cfg_(validated(cfg)), n_(problem.size()),
+        mailboxes_(std::make_unique<Mailbox[]>(std::min(cfg_.islands, max_islands))),
         best_(n_),
         incoming_buf_(Engine<ConstProblem, Direction>::checked_mul(std::max<std::size_t>(1, cfg.islands), n_)),
         seen_ver_(cfg.islands, 0),
@@ -1271,9 +1284,6 @@ public:
         published_score_(cfg.islands, detail::ScoreTraits<Score>::template worst<Direction>()),
         has_published_(cfg.islands, 0),
         best_score_(detail::ScoreTraits<Score>::template worst<Direction>()) {
-        if (cfg.islands < 1 || cfg.migration_work < 1 ||
-            !std::isfinite(cfg.migration_seconds) || cfg.migration_seconds <= 0.0)
-            throw std::invalid_argument("islands >= 1, migration_work >= 1 and finite migration_seconds > 0 required");
         islands_.reserve(cfg.islands);
         for (std::size_t m = 0; m < cfg.islands; ++m) {
             mailboxes_[m].genes.resize(n_);

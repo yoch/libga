@@ -2090,6 +2090,23 @@ void v8_2_parallel_island_tests() {
         CHECK(active_islands >= 2);
     }
 
+    // 2c. Invalid configurations are rejected before any allocation (0 islands, > max_islands, zero slice).
+    {
+        auto rejects = [&](ga::ParallelIslandConfig c) {
+            try {
+                ga::ParallelIslandEngine<problems::MaxSat> bad(ms, 1, c);
+            } catch (std::invalid_argument const&) {
+                return true;
+            }
+            return false;
+        };
+        ga::ParallelIslandConfig c0, cbig, cw;
+        c0.islands = 0;
+        cbig.islands = ga::ParallelIslandEngine<problems::MaxSat>::max_islands + 1;
+        cw.migration_work = 0;
+        CHECK(rejects(c0) && rejects(cbig) && rejects(cw));
+    }
+
     // 3. An exception thrown inside a worker island propagates to the caller after every thread has joined.
     {
         struct ThrowingProblem {

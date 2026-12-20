@@ -16,20 +16,11 @@
 #include <stdexcept>
 #include <vector>
 
-#ifdef COUNT_ALLOCS
-static std::atomic<std::uint64_t> g_allocs{0};
-void* operator new(std::size_t sz) {
-    g_allocs.fetch_add(1, std::memory_order_relaxed);
-    void* p = std::malloc(sz ? sz : 1);
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-static std::uint64_t cur_allocs() { return g_allocs.load(std::memory_order_relaxed); }
-#else
-static std::uint64_t cur_allocs() { return 0; }
-#endif
+#define GA_ALLOC_TRACKER_IMPLEMENTATION
+#include "ga/alloc_tracker.hpp"
+// Global heap-allocation counter from the library's tracker (counts 0 under ThreadSanitizer, whose runtime owns
+// operator new/delete).
+static std::uint64_t cur_allocs() { return ga::alloc::current(); }
 
 #include "ga/core.hpp"
 #include "ga/real.hpp"
