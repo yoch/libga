@@ -17,7 +17,11 @@ struct TspConfig {
     bool relocation = true;
     int three_opt = 0;
     bool alpha_candidates = true;
+#ifndef GA_CODINGAME
+    int lk_depth = 5;
+#else
     int lk_depth = 4;
+#endif
     bool nonseq_four_opt = true;
     bool incremental_dlb = true;
     int eax_brood = 2;
@@ -1514,6 +1518,7 @@ private:
                     if (!dup) adst[filled++] = ndst[q];
                 }
             }
+            if (!config_.sparse_alpha_candidates) continue;
             // Hybrid LKH candidate list in near_: top alpha_quota 1-tree candidates + Euclidean fill, sorted by (dist, city)
             int mcnt = 0;
             const int take_q = std::min(alpha_quota, sort_k);
@@ -1612,7 +1617,11 @@ private:
         if (std::isfinite(W0) && W0 > 1e-12) {
             const int max_iters = std::min(72, std::max(12, 24000 / n_));
             double step = W0 / (2.0 * n_);
+#ifndef GA_CODINGAME
+            int period = std::max(4, max_iters / 3);
+#else
             int period = std::min(std::max(10, n_ / 2), 40);
+#endif
             int total_iters = 0;
             while (period > 0 && step > 1e-9 * W0 / n_ && total_iters < max_iters) {
                 for (int it = 0; it < period && total_iters < max_iters; ++it, ++total_iters) {
@@ -2202,7 +2211,7 @@ public:
         }
         build_candidates();
 #ifndef GA_CODINGAME
-        if (config_.alpha_candidates && config_.sparse_alpha_candidates && n_ > k_ + 1 && n_ >= 6) {
+        if (config_.alpha_candidates && (config_.sparse_alpha_candidates || (dense_ && n_ > 1500)) && n_ > k_ + 1 && n_ >= 6) {
             build_sparse_alpha_candidates(points);
         }
 #endif
