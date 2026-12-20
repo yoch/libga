@@ -126,8 +126,17 @@ def tour_length_euc2d(pts: np.ndarray, tour: Sequence[int]) -> int:
     return int(np.floor(np.sqrt((d * d).sum(axis=1)) + 0.5).sum())
 
 
-def run_tsp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[str]) -> None:
+def solve_lkh(params, problem):
     from elkai import _elkai
+    t0 = time.perf_counter()
+    tour = _elkai.solve_problem(params, problem)
+    return tour, time.perf_counter() - t0
+
+
+def run_tsp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[str]) -> None:
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
     for name in instances:
         pts = read_tsplib(data / "tsplib" / f"{name}.tsp.gz")
         n = len(pts)
@@ -146,9 +155,9 @@ def run_tsp(sink: Sink, data: Path, seeds: Sequence[int], instances: Sequence[st
                 else:
                     params = (f"RUNS = 1\nMAX_TRIALS = 1000000000\nSEED = {seed}\n"
                               f"TOTAL_TIME_LIMIT = {budget}\nTRACE_LEVEL = 0\nPROBLEM_FILE = :stdin:\n")
-                    t0 = time.perf_counter()
-                    tour = _elkai.solve_problem(params, problem)
-                    lkh_wall = time.perf_counter() - t0
+                    # LKH has process-global state. Exclude interpreter startup and IPC from both budgets.
+                    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+                        tour, lkh_wall = pool.submit(solve_lkh, params, problem).result()
                     if tour:
                         lkh_len = tour_length_euc2d(pts, [v - 1 for v in tour])
                         sink.write(dict(track="tsp", problem=name, n=n, budget=budget, solver="lkh3", seed=seed,
@@ -671,9 +680,16 @@ def run_cons(sink: Sink, seeds: Sequence[int], solvers: Sequence[str]) -> None:
 # Track: multi-objective (fixed evaluations)
 # ----------------------------------------------------------------------------------------
 
-def mo_problems(level: str):
+def mo_problems(level: str, holdout=False):
     """Low budget (expensive objectives): 8 variables. High budget (cheap objectives): standard sizes."""
     from pymoo.problems import get_problem
+    if holdout:
+        return {
+            "WFG4-8D": (get_problem("wfg4", n_var=8, n_obj=2, k=4), [2.2, 4.4]),
+            "WFG9-8D": (get_problem("wfg9", n_var=8, n_obj=2, k=4), [2.2, 4.4]),
+            "DTLZ1-8D-3obj": (get_problem("dtlz1", n_var=8, n_obj=3), [0.55] * 3),
+            "DTLZ3-8D-3obj": (get_problem("dtlz3", n_var=8, n_obj=3), [1.1] * 3),
+        }
     n_zdt, n_dtlz = (8, 8) if level == "low" else (30, 12)
     return {
         f"ZDT1-{n_zdt}D": (get_problem("zdt1", n_var=n_zdt), [1.1, 1.1]),
@@ -689,7 +705,7 @@ MO_SOLVERS = {"low": ("libga_sa_moead", "libga_moead", "pymoo_nsga2", "pymoo_moe
               "high": ("libga_moead", "pymoo_nsga2", "pymoo_moead")}
 
 
-def run_mo(sink: Sink, seeds: Sequence[int]) -> None:
+def run_mo(sink: Sink, seeds: Sequence[int], holdout=False) -> None:
     from pymoo.indicators.hv import HV
     from pymoo.indicators.igd_plus import IGDPlus
     from pymoo.optimize import minimize as pmin
@@ -700,11 +716,19 @@ def run_mo(sink: Sink, seeds: Sequence[int]) -> None:
     from pymoo.util.ref_dirs import get_reference_directions
 
     for level, B in MO_BUDGETS.items():
-        for pname, (pp, ref) in mo_problems(level).items():
+        if holdout and level != "low":
+            continue
+        for pname, (pp, ref) in mo_problems(level, holdout).items():
             lo, hi = np.asarray(pp.xl, float), np.asarray(pp.xu, float)
             m = pp.n_obj
-            pf = (pp.pareto_front() if m == 2
-                  else pp.pareto_front(get_reference_directions("das-dennis", 3, n_partitions=30)))
+            if pname.startswith("WFG"):
+                # Two-objective concave WFG4/9 front, scaled by (2,4). No random front sampling.
+                theta = np.linspace(0.0, np.pi / 2, 501)
+                pf = np.column_stack((2 * np.sin(theta), 4 * np.cos(theta)))
+            elif m == 2:
+                pf = pp.pareto_front()
+            else:
+                pf = pp.pareto_front(get_reference_directions("das-dennis", 3, n_partitions=30))
             for seed in seeds:
                 for solver in MO_SOLVERS[level]:
                     if sink.has("mo", pname, B, solver, seed):
@@ -772,7 +796,7 @@ def provenance() -> Dict[str, Any]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--track", choices=("tsp", "cvrp", "hgs", "bbo", "cons", "mo"), action="append", required=True)
+    ap.add_argument("--track", choices=("tsp", "cvrp", "hgs", "bbo", "cons", "mo", "holdout"), action="append", required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--data", type=Path, default=DEFAULT_DATA)
     ap.add_argument("--seeds", type=int, default=None, help="number of seeds (default depends on the track)")
@@ -792,8 +816,8 @@ def main() -> None:
             run_bbo(sink, range(1, (a.seeds or 10) + 1), a.instances, a.solvers or BBO_SOLVERS)
         elif track == "cons":
             run_cons(sink, range(1, (a.seeds or 10) + 1), a.solvers or CONS_SOLVERS)
-        elif track == "mo":
-            run_mo(sink, range(1, (a.seeds or 10) + 1))
+        elif track in ("mo", "holdout"):
+            run_mo(sink, range(1, (a.seeds or 10) + 1), track == "holdout")
 
 
 if __name__ == "__main__":

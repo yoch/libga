@@ -1,11 +1,11 @@
 # Realistic comparison against specialised solvers
 
-The earlier campaigns compared libga with general-purpose libraries (SciPy, Optuna, OR-Tools) on small problems whose objectives evaluate in microseconds. This suite compares libga with **the reference solver of each field**, on **standard instances of realistic size** and, for black-box optimization, on **objectives with a real cost**.
+The earlier campaigns compared libga with general-purpose libraries (SciPy, Optuna, OR-Tools) on small problems whose objectives evaluate in microseconds. This suite compares libga with specialised solvers, on **standard instances of realistic size** and, for black-box optimization, on **objectives with a real cost**.
 
 | Track | Problems | Competitors | Budget |
 |---|---|---|---|
 | 1. TSP | 9 TSPLIB instances, 442–13,509 cities (proven optima) | LKH-3 (3.0.8, via `elkai`) | Equal wall-clock time, 0.5–120 s |
-| 2. CVRP | 10 CVRPLIB set X instances, 147–1,000 customers (best known solutions) | PyVRP (hybrid genetic search, HGS) | Equal wall-clock time, 5 and 30 s |
+| 2. CVRP | 10 CVRPLIB set X instances, 147–1,000 customers (best known solutions) | PyVRP 0.14 (iterated local search, ILS), optional HGS-CVRP via hygese | Equal wall-clock time, 5 and 30 s |
 | 3. Expensive black-box | ODE parameter identification (8D), noisy Hartmann6, rotated Rosenbrock 10D, **gradient-boosting hyperparameter tuning on California Housing** (6D, 0.1–0.4 s per evaluation) | BoTorch (GP + LogEI), Optuna GP and TPE, pycma, Nevergrad NGOpt, random search | 100–150 evaluations |
 | 4. Constrained design | Spring, pressure vessel, welded beam, g08 | SciPy COBYQA (restarted until the budget is spent), Optuna TPE with constraints, random search | 150 evaluations |
 | 5. Multi-objective | ZDT1–3, DTLZ2 (3 objectives) | pymoo NSGA-II and MOEA/D | 200 evaluations (8 variables) and 10,000 evaluations (standard sizes) |
@@ -16,27 +16,34 @@ Full tables: [REPORT.md](REPORT.md). libga built from `main` at `2c5d37c` (V8.3 
 
 | Track | Result for libga |
 |---|---|
-| TSP vs LKH-3 | LKH-3 is better: 9 wins, 17 ties, 52 losses over 78 paired runs. Up to ~1,600 cities libga's median stays within 0.84% of the optimum and beats LKH-3 on `d1291` (2 s) and `fl1577` (10 s). From 2,392 cities on, LKH-3 wins every run (libga +0.16% to +0.74%, LKH-3 ≤ +0.03%). |
+| TSP vs LKH-3 | LKH-3 is better: 9 wins, 17 ties, 53 losses over 79 paired runs. Up to ~1,600 cities libga's median stays within 0.84% of the optimum and beats LKH-3 on `d1291` (2 s) and `fl1577` (10 s). From 2,392 cities on, LKH-3 wins every run (libga +0.16% to +0.73%, LKH-3 ≤ +0.03%). |
 | CVRP vs PyVRP | PyVRP is better: 16 wins, 0 ties, 44 losses over 60 paired runs. libga wins on `X-n148`, `X-n195` (30 s), `X-n655` and `X-n819` (5 s). The gap grows with size (`X-n1001`, 30 s: +3.20% vs +1.37%). |
 | Expensive black-box | BoTorch has the best mean rank (2.25), then libga `SurrogateSepCmaEs` and Optuna GP (3.5). On the real tuning problem the medians are within 0.2% (0.4580 vs 0.4571), but BoTorch adds 13 s of optimizer time per 100 evaluations against 0.001–0.008 s for libga. Nevergrad wins rotated Rosenbrock (1.1); libga `BayesOpt` is second (98), far ahead of BoTorch (1,855). |
 | Constrained design | `ConstrainedBayesOpt` is best on spring, vessel and welded beam (median gap +4.4%, +5.7%, +1.5%), 10/10 feasible. On `g08`, Optuna TPE and `ConstrainedLShade` are better. |
-| Multi-objective vs pymoo | libga is best on 8/8 problems: `SurrogateMoeaD` at 200 evaluations (IGD+ 1.2–4.3× lower than the best pymoo algorithm), `MoeaD` at 10,000 evaluations (IGD+ 1.2–9× lower, 1.5–15× faster). |
+| Multi-objective vs pymoo | libga leads on median IGD+ and HV in eight configurations of four problems: `SurrogateMoeaD` at 200 evaluations (IGD+ 1.2–4.3× lower than the best pymoo algorithm), `MoeaD` at 10,000 evaluations (IGD+ 1.2–9× lower, 1.5–15× faster). |
 
 ## Rules
 
-- **Default settings everywhere.** No library is tuned, libga included. The only choices are those any user must make (population size for pymoo, a starting point for COBYQA and pycma, the initial design of BoTorch: 2·d Sobol points).
+- **Settings.** The runner fixes pymoo populations and neighbourhoods, enables multivariate TPE, restarts COBYQA, and uses a Sobol initial design for BoTorch.
 - **Independent verification.** Every TSP tour, CVRP solution and objective value is recomputed by the harness. A mismatch stops the run.
-- **Equal time on one thread for the routing tracks.** The competitor runs first. libga then gets exactly the wall time the competitor actually used, including its preprocessing. Both run on one thread.
+- **Equal time on one thread for the routing tracks.** The competitor runs first. libga then targets the wall time the competitor actually used, including its preprocessing. Both run on one thread.
 - **Equal evaluations for the continuous tracks.** The harness counts evaluations and stops any solver that tries to exceed the budget. The recommended point is the best observed point for every solver. On the noisy problem it is scored on the noise-free function.
 - **Seeds.** 5 seeds per TSP cell (3 on rl5915 and usa13509), 3 per CVRP cell, 10 for the continuous problems (5 for the tuning problem).
 - **Single-threaded numerics.** `OMP_NUM_THREADS=1` and `torch.set_num_threads(1)` for all libraries.
+
+### Interpreting new runs
+
+- Keep the Mac JSONL immutable. The analyzer maps its legacy `pyvrp_hgs` label to `pyvrp_ils` for PyVRP 0.14.1. The separate `hgs` track uses HGS-CVRP (`pip install hygese==0.1.0`). Each routing comparison has its own measured wall budget. LKH runs in a fresh process per seed. Process startup is excluded. A missing tour counts as a loss and is excluded from gap medians. Invalid permutations stop the campaign.
+- In 21 historical constrained trials the cache saw only 146–149 distinct points. New runs continue libga until 150 unique joint evaluations are recorded. `calls` includes cache hits and separate objective and constraint queries. The analyzer rejects budget shortfalls, duplicate records, unpaired seeds and mixed builds. Compare different builds in separate reports.
+- Use `--track holdout` for WFG4, WFG9, DTLZ1 and DTLZ3 at 200 evaluations. Freeze solver choices before inspecting these results. Use IGD+ when no points dominate the HV reference. On historical ZDT2-8D the median HV of 0.11 can be achieved with just the extreme point (0, 1). It gives little evidence of front coverage.
+- Seeds on the same instance are repeated observations. Report per-instance medians and paired outcomes. Avoid generalizing from pooled seed wins or selecting a parameter on its validation data.
 
 ## Limits
 
 - LKH-3 is called through `elkai` (LKH-3.0.8 with its I/O adapted for a library call); the search code is the original. It uses `RUNS = 1`, unlimited trials and `TOTAL_TIME_LIMIT`, its standard time-limited mode.
 - The routing budgets are short (0.5–120 s). Published CVRP results use much longer runs (often `n × 2.4 s`).
 - libga's V8.2/V8.3 engines (`ParallelIslandEngine`, `CovCmaEs`, `PowellPolisher`, noisy `BayesOpt`) are not exposed in Python yet, so they are not in this suite.
-- Nevergrad `NGOpt` starts at the centre of the domain and, at these budgets, is deterministic: its results do not change with the seed.
+- Nevergrad `NGOpt` starts at the centre of the domain and, at these budgets, repeats its deterministic trajectories: its results on deterministic objectives did not change across seeds.
 - LKH-3 needs a preprocessing phase before its first tour (2.3 s on pr2392, 15 s on rl5915, 90 s on usa13509 on the reference machine). The TSP budgets of these instances leave it that time; with less, LKH returns no tour while libga already has one.
 - "Best observed point" penalises model-based methods on the noisy problem; BoTorch and libga `BayesOpt` would normally recommend the point of best posterior mean.
 - Up to three campaign processes (TSP, CVRP, continuous tracks) ran concurrently, each on one core, on a 15-core machine (Apple M5 Pro).
@@ -50,7 +57,9 @@ pip install .                                      # libga Python bindings
 python benchmarks/realistic/fetch_instances.py     # TSPLIB + CVRPLIB, SHA-256 checked
 python benchmarks/realistic/run.py --track tsp --track cvrp --out comb.jsonl
 python benchmarks/realistic/run.py --track bbo --track cons --track mo --out cont.jsonl
-python benchmarks/realistic/analyze.py REPORT.md comb.jsonl cont.jsonl
+python benchmarks/realistic/analyze.py local-report.md comb.jsonl cont.jsonl
+python benchmarks/realistic/run.py --track holdout --out holdout.jsonl
+python -O benchmarks/realistic/test_realistic.py
 ```
 
 `run.py` appends one JSON line per run and skips runs already in the file, so an interrupted campaign resumes where it stopped. [REPORT.md](REPORT.md) and [results.jsonl](results.jsonl) are the reference run on Apple Silicon. During that run only the TSP budgets of pr2392, rl5915 and usa13509 changed (commits `33f40cb` → `bf0488b`); all other code was identical.

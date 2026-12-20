@@ -37,6 +37,9 @@ def load(paths):
             key = (r["track"], r["problem"], r["budget"], r["solver"], r["seed"])
             if key in rows:
                 raise ValueError(f"duplicate run {key}")
+            if r["track"] in ("tsp", "cvrp", "hgs") and (
+                    not math.isfinite(r["wall_s"]) or r["wall_s"] <= 0):
+                raise ValueError(f"invalid elapsed time {key}")
             if r.get("no_tour"):
                 if r["solver"] != "lkh3" or r["score"] is not None:
                     raise ValueError(f"invalid no-tour record {key}")
@@ -127,6 +130,10 @@ def section_routing(rows, track, ours, theirs, ref_name, out):
                 raise ValueError(f"missing solver for {p} at {b}")
             gaps = [r["gap_pct"] for r in c if not r.get("no_tour")]
             gap = f"{med(gaps):+.2f}%" if gaps else "—"
+            targets = {r["seed"]: r["wall_s"] for r in c}
+            for r in a:
+                if r.get("target_wall_s") != targets.get(r["seed"]):
+                    raise ValueError(f"unmatched wall budget for {p} at {b}")
             wtl = paired(a, c)
             for i, v in enumerate(wtl.split("/")):
                 tot[i] += int(v)

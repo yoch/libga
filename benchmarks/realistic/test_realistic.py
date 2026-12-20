@@ -17,7 +17,7 @@ class Protocol(unittest.TestCase):
         self.header = run.provenance()
         self.header["libga_build"] = {"headers_digest": "a"}
         self.row = dict(track="tsp", problem="tiny", n=4, budget=1, seed=1,
-                        solver="libga_tsp", score=10, gap_pct=0.0, wall_s=1.0)
+                        solver="libga_tsp", score=10, gap_pct=0.0, wall_s=1.0, target_wall_s=1.0)
 
     def load(self, *rows):
         self.path.write_text("\n".join(map(json.dumps, rows)))
@@ -54,6 +54,13 @@ class Protocol(unittest.TestCase):
         out = []
         analyze.section_routing(rows, "tsp", "libga_tsp", "lkh3", "optimum", out)
         self.assertIn("1/0/0 | 1 | 1", "\n".join(out))
+
+    def test_wall_target_and_tour(self):
+        with self.assertRaises(ValueError):
+            analyze.section_routing([self.row, dict(self.row, solver="lkh3", wall_s=2.0)],
+                                    "tsp", "libga_tsp", "lkh3", "optimum", [])
+        with self.assertRaises(ValueError):
+            run.tour_length_euc2d(run.np.zeros((3, 2)), [0, 1, 1])
 
     def test_distinct_budget(self):
         # Real callbacks and repeated points must still give the full evaluation budget.
