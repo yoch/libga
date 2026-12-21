@@ -5,7 +5,7 @@ A **header-only C++17** optimization library with **no external dependencies**. 
 - **No allocations in hot loops.** Scratch buffers are allocated once, at construction. This is checked automatically on all 11 CLI solvers.
 - **Reproducible.** A fixed seed, work budget and run schedule give the same result. Splitting a run may interrupt local search, and parallel islands depend on thread scheduling ([details](docs/CONTRACTS.md)).
 - **Thread-safe by design.** Problem data is immutable (`const Problem`); each engine or thread works in its own private `Workspace`.
-- **Verified.** Every push runs 10 CI jobs under `-Werror`, including AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
+- **Verified.** Every pull request and every push to `main` runs 12 Linux CI jobs under `-Werror`, including AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
 
 **Contents:** [Quick start](#quick-start) · [Choosing an engine](#choosing-an-engine) · [CLI solvers](#cli-solvers) · [C++ usage](#using-libga-in-c) · [Python](#python-bindings) · [Performance](#performance) · [Testing](#testing-and-verification) · [Documentation](#documentation)
 
@@ -286,6 +286,27 @@ The V8.2 and V8.3 engines (`ParallelIslandEngine`, `CovCmaEs`, `PowellPolisher`,
 
 ## Performance
 
+### Against specialised solvers (realistic suite)
+
+Standard instances of realistic size against the reference solver of each field. Reference run on Apple Silicon with libga at `2c5d37c` (V8.3, before the V9.0 routing changes). Full tables and method: [benchmarks/realistic](benchmarks/realistic/README.md).
+
+| Track | Competitors | Result for libga |
+|---|---|---|
+| TSP, TSPLIB 442–13,509 cities, equal time | LKH-3 | **LKH-3 is better**: 9 wins, 17 ties, 53 losses. libga stays within 0.84% of the optimum up to ~1,600 cities and beats LKH-3 on `d1291` (2 s) and `fl1577` (10 s); from 2,392 cities on, LKH-3 wins every run. |
+| CVRP, CVRPLIB X 147–1,000 customers, equal time | PyVRP 0.14 (ILS) | **PyVRP is better**: 16 wins, 0 ties, 44 losses. The gap grows with size (`X-n1001`, 30 s: +3.20% vs +1.37% from the best known solution). |
+| Expensive black-box, incl. real gradient-boosting tuning | BoTorch, Optuna GP/TPE, pycma, Nevergrad | BoTorch has the best mean rank (2.25), then libga `SurrogateSepCmaEs` and Optuna GP (3.5). libga's optimizer time is 3–4 orders of magnitude lower. |
+| Constrained design, 150 evaluations | SciPy COBYQA, Optuna TPE | `ConstrainedBayesOpt` is best on spring, vessel and welded beam; Optuna TPE and `ConstrainedLShade` are better on `g08`. |
+| Multi-objective | pymoo NSGA-II and MOEA/D | libga leads on median IGD+ and hypervolume in 8 configurations of 4 problems, at 200 and at 10,000 evaluations. |
+
+### V9.0 and V9.1 changes
+
+- **CVRP (V9.0):** per-route timestamps, O(1) cumulative loads, an exact SWAP\* lower bound and three new moves. At equal time on `X-n1001-k43` (30 s), the gap to the best known solution drops from 3.36% to 2.57% (25 wins, 4 ties, 6 losses against V8.3 over 6 instances).
+- **TSP (V9.0):** a fixed Held-Karp step schedule and alpha-nearness candidates for every dense instance. `rat783` at 0.5 s: 0.40% → 0.22% from the optimum; `fl1577` at 2 s: 0.69% → 0.17%.
+- **ConstrainedBayesOpt (V9.0):** local acquisition polish and an exact LogEI.
+- **Opt-in modes (V9.1):** compact SBX for surrogate MOEA/D and route-pair SWAP\* for CVRP ([when to try them](#when-to-try-the-optional-search-modes)).
+
+Reviews and ablations: [V9.0](benchmarks/v9_0/README.md), [V9.1](benchmarks/v9_1/README.md).
+
 ### Python bindings against SciPy, Optuna and OR-Tools (V8.1)
 
 Reference run on Apple Silicon (macOS arm64, AppleClang 21, CPython 3.12.16), 10 seeds per cell (5 runs for routing). Full tables: [V8.1 report](docs/REPORT-V8-1.md).
@@ -317,9 +338,10 @@ All campaign details, reproduction commands and earlier reports: [docs/BENCHMARK
 
 ## Testing and verification
 
-CI runs 10 Linux jobs under `-Werror` on every push and pull request:
+CI runs 12 Linux jobs under `-Werror` on every pull request and every push to `main`:
 
-- **C++ (5 jobs):** GCC Release, Clang Release (AVX2+FMA), Clang Debug, Clang ASan+UBSan, Clang TSan. The GCC job also validates the CLI solvers, tests `cmake --install` + `find_package`, authenticates the frozen reports V4 to V8.1, and runs 257 integrity mutations.
+- **C++ (5 jobs):** GCC Release, Clang Release (AVX2+FMA), Clang Debug, Clang ASan+UBSan, Clang TSan. The GCC job also validates the CLI solvers, tests `cmake --install` + `find_package` and authenticates the frozen reports V4 to V8.1.
+- **Report integrity (2 jobs):** 257 tampering mutations of the frozen and live reports, under `python3` and `python3 -O`.
 - **Python (5 jobs):** Python 3.10, 3.12 and 3.13 (sdist + wheel round-trip and `pytest`), a minimum-nanobind build and a UBSan build.
 
 An optional macOS AppleClang job can be started manually.
@@ -349,7 +371,7 @@ python/         Opt-in nanobind C++17 Python bindings, CMakeLists.txt, libga pac
 apps/           11 CLI executables
 examples/       Self-contained compiled usage examples (e.g., async_coordinator.cpp)
 tests/          C++ suites (correctness, audit oracles, multi-TU), CLI validator, and integrity mutation tests
-benchmarks/     Frozen corpora, evaluation/reporting scripts, and V1–V8.1 artifacts
+benchmarks/     Frozen corpora, evaluation/reporting scripts, V1–V9.1 artifacts, and the realistic comparison suite
 docs/           Detailed benchmark reports (V1–V8.1)
 tools/          Single-file C++ bundle export & frozen historical report authenticator
 codingame/      Historical single-file TSP exports
@@ -362,4 +384,6 @@ codingame/      Historical single-file TSP exports
 - [docs/CONTRACTS.md](docs/CONTRACTS.md): exact guarantees of each engine, known limits and the migration guide.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): all benchmark results and how to reproduce them.
 - [benchmarks/v8_2_hard_quality/](benchmarks/v8_2_hard_quality/README.md): the hard, quality-first benchmark suite.
+- [benchmarks/realistic/](benchmarks/realistic/README.md): comparison against specialised solvers (LKH-3, PyVRP, BoTorch, pymoo, …).
+- [benchmarks/v9_0/](benchmarks/v9_0/README.md) and [benchmarks/v9_1/](benchmarks/v9_1/README.md): reviews and ablations of the V9 changes.
 - `docs/REPORT-*.md`: one detailed report per version (V1 to V8.1).
