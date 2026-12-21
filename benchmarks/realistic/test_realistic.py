@@ -80,6 +80,11 @@ class Protocol(unittest.TestCase):
         self.assertEqual(len(rows), 1073)
         self.assertEqual(sum(r["solver"] == "pyvrp_ils" for r in rows), 60)
         self.assertEqual(sum(r["solver"] == "lkh3" for r in rows), 79)
+        rows, _ = analyze.load([root / "results-v9.1.jsonl"])
+        self.assertEqual(len(rows), 1353)
+        self.assertEqual(sum(r["solver"] == "pyvrp_ils" for r in rows), 60)
+        self.assertEqual(sum(r["solver"] == "hgs_cvrp" for r in rows), 60)
+        self.assertEqual(sum(r["solver"] == "lkh3" for r in rows), 79)
 
 
 if __name__ == "__main__":
