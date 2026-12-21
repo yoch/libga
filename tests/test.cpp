@@ -2327,6 +2327,193 @@ static void v8_3_quality_tests() {
     }
 }
 
+
+static void v9_0_algorithmic_tests() {
+    // 1. Underflow-free LogEI accuracy & deep-tail monotonicity
+    {
+        for (double z : {-5.0, -2.0, -0.5, 0.0, 0.5, 2.0, 5.0}) {
+            const double sd = 0.7;
+            const double target = 0.0;
+            const double mu = target - z * sd;
+            const double ei = ga::surrogate::RankGpModel::ei_from_moments(mu, sd, target, 0.0);
+            const double lei = ga::surrogate::RankGpModel::log_ei_from_moments(mu, sd, target, 0.0);
+            CHECK(std::isfinite(lei));
+            CHECK(std::abs(lei - std::log(ei)) < 1e-6);
+        }
+        const double l1 = ga::surrogate::RankGpModel::log_ei_from_moments(10.0, 0.5, 0.0, 0.0);  // z = -20
+        const double l2 = ga::surrogate::RankGpModel::log_ei_from_moments(20.0, 0.5, 0.0, 0.0);  // z = -40
+        const double l3 = ga::surrogate::RankGpModel::log_ei_from_moments(50.0, 0.5, 0.0, 0.0);  // z = -100
+        CHECK(std::isfinite(l1) && std::isfinite(l2) && std::isfinite(l3));
+        CHECK(l1 > l2 && l2 > l3);
+    }
+
+    // A positive standard deviation is never a deterministic prediction.
+    {
+        using GP = ga::surrogate::RankGpModel;
+        for (double sd : {1e-10, 1e-12, 1e-16, 1e-300}) {
+            CHECK(std::abs(GP::log_ei_from_moments(0, sd, 0) - (std::log(sd) - 0.9189385332046727)) < 1e-12);
+        }
+        CHECK(GP::log_ei_from_moments(0, 0, 0) == -std::numeric_limits<double>::infinity());
+        CHECK(GP::log_ei_from_moments(0, 0, 2) == std::log(2.0));
+        CHECK(GP::log_ei_from_moments(0, 1e-310, 2) == std::log(2.0));
+    }
+
+    // 2. Deterministic BayesOpt returns the best observed value.
+    {
+        struct Rastrigin5 {
+            mutable double min_seen = std::numeric_limits<double>::infinity();
+            std::size_t size() const noexcept { return 5; }
+            double lower(std::size_t) const noexcept { return -5.12; }
+            double upper(std::size_t) const noexcept { return 5.12; }
+            double evaluate(ga::View<const double> x) const noexcept {
+                double s = 50.0;
+                for (std::size_t i = 0; i < 5; ++i) s += x[i] * x[i] - 10.0 * std::cos(6.283185307179586 * x[i]);
+                min_seen = std::min(min_seen, s);
+                return s;
+            }
+        };
+        for (std::uint64_t seed : {1u, 2u, 3u}) {
+            Rastrigin5 prob;
+            ga::surrogate::BayesOpt<Rastrigin5> bo(prob, seed);
+            ga::Budget b(120);
+            const auto alloc0 = ga::alloc::current();
+            bo.run(b);
+            CHECK(ga::alloc::current() == alloc0);
+            CHECK(bo.best_score() == prob.min_seen);
+            CHECK(bo.best_score() == prob.evaluate(bo.best()));
+        }
+    }
+
+    // 3. CVRP V9.0 local search (timestamp pruning, O(1) cum_load, SWAP* LB, Relocate(2,0), Swap(2,1), Or-opt(2))
+    {
+        ga::Random rng(9001);
+        std::vector<problems::CvrpCustomer> custs;
+        for (int i = 0; i < 40; ++i) {
+            custs.push_back({rng.unit() * 100.0, rng.unit() * 100.0, 5 + int(rng.index(15))});
+        }
+        problems::Cvrp vrp(50.0, 50.0, custs, 55, true);
+        ga::Engine<problems::Cvrp> eng(vrp, 9002);
+        ga::Budget b(60000);
+        const auto alloc0 = ga::alloc::current();
+        eng.run(b);
+        CHECK(ga::alloc::current() == alloc0);
+        CHECK(vrp.valid(eng.best()));
+        CHECK(std::abs(eng.best_score() - vrp.evaluate(eng.best())) < 1e-7);
+    }
+
+    // 4. TSP V9.0: sparse alpha-nearness for dense N > 1500, Held-Karp schedule for N >= 600
+    {
+        ga::Random rng(9003);
+        std::vector<problems::Point> pts1600;
+        pts1600.reserve(1600);
+        for (int i = 0; i < 1600; ++i) pts1600.push_back({rng.unit() * 1000.0, rng.unit() * 1000.0});
+        problems::Tsp tsp_large(pts1600, true);
+        CHECK(!tsp_large.is_sparse());
+        CHECK(tsp_large.num_alpha_neighbours() > 0);
+        CHECK(tsp_large.one_tree_bound() > 0.0);
+        CHECK(!tsp_large.one_tree_bound_valid()); // sparse 1-tree: estimate, not a proven bound
+        int alpha_differs = 0;
+        for (int u = 0; u < 1600; ++u) {
+            for (int q = 0; q < tsp_large.num_alpha_neighbours(); ++q) {
+                if (tsp_large.alpha_neighbour_city(u, q) != tsp_large.neighbour_city(u, q)) { ++alpha_differs; break; }
+            }
+        }
+        CHECK(alpha_differs > 0); // alpha-nearness, not a copy of the Euclidean list
+
+        std::vector<problems::Point> pts650(pts1600.begin(), pts1600.begin() + 650);
+        problems::Tsp tsp_med(pts650, true);
+        CHECK(tsp_med.one_tree_bound_valid());
+        CHECK(tsp_med.one_tree_bound() > 0.0);
+    }
+}
+
+static_assert(ga::surrogate::SurrogateMoeadConfig{}.variation == ga::surrogate::MoeadVariation::mixed);
+static_assert(problems::CvrpConfig{}.swap_star);
+static_assert(!problems::CvrpConfig{}.route_pair_swap_star);
+
+static void cvrp_pair_pruning_tests() {
+    // The third exchange revisits a pair affected late in the previous pass.
+    // An end-of-pass timestamp misses it and returns 362 instead of 361.
+    for (bool rollover : {false, true}) {
+        ga::Random rng(1813);
+        std::vector<problems::CvrpCustomer> customers(10);
+        for (auto& c : customers) c = {double(rng.index(100)), double(rng.index(100)), 1};
+        problems::CvrpConfig cfg;
+        cfg.neighbours = 1;
+        cfg.penalty_search = false;
+        cfg.route_pair_swap_star = true;
+        problems::Cvrp vrp(50, 50, customers, 3, true, cfg);
+        auto ws = vrp.make_workspace();
+        std::vector<int> tour(10);
+        std::iota(tour.begin(), tour.end(), 1);
+        double cost = vrp.evaluate({tour.data(), tour.size()}, ws);
+        ga::Budget budget(1000);
+        bool wrapped = false;
+        auto observe = [&](problems::Cvrp::MoveKind kind, bool after, double, int, int, int, int,
+                           const problems::Cvrp::Workspace&) {
+            if (rollover && !wrapped && !after && kind == problems::Cvrp::MoveKind::inter_swap_star) {
+                ws.ls_tick = std::numeric_limits<std::uint32_t>::max();
+                wrapped = true;
+            }
+        };
+        vrp.improve_observed({tour.data(), tour.size()}, cost, ws, rng, budget, observe);
+        CHECK(wrapped == rollover);
+        CHECK(cost == 361 && vrp.evaluate({tour.data(), tour.size()}, ws) == cost);
+        if (!rollover) CHECK(budget.work < 232); // unpruned scan used 232 ticks
+    }
+}
+
+static void surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig cfg) {
+    struct Dtlz1Scaled {
+        double scale = 1.0;
+        std::size_t size() const noexcept { return 8; }
+        std::size_t num_objectives() const noexcept { return 3; }
+        double lower(std::size_t) const noexcept { return 0.0; }
+        double upper(std::size_t) const noexcept { return 1.0; }
+        void evaluate_multi(ga::View<const double> x, ga::View<double> out) const noexcept {
+            double g = 0.0;
+            for (std::size_t i = 2; i < 8; ++i) {
+                const double d = x[i] - 0.5;
+                g += d * d - std::cos(20.0 * 3.14159265358979323846 * d);
+            }
+            g = 100.0 * (6.0 + g);
+            out[0] = scale * 0.5 * (1.0 + g) * x[0] * x[1];
+            out[1] = scale * 0.5 * (1.0 + g) * x[0] * (1.0 - x[1]);
+            out[2] = scale * 0.5 * (1.0 + g) * (1.0 - x[0]);
+        }
+    };
+    Dtlz1Scaled p_full{1.0}, p_chunk{1.0}, p_tiny{1e-60}, p_huge{1e60};
+
+    ga::surrogate::SurrogateMoeaD<Dtlz1Scaled> s_full(p_full, 9102, cfg), s_chunk(p_chunk, 9102, cfg);
+    ga::Budget b_full(120);
+    const auto a0 = ga::alloc::current();
+    s_full.run(b_full);
+    CHECK(ga::alloc::current() == a0);
+    ga::Budget b1(17), b2(42), b3(61);
+    s_chunk.run(b1); s_chunk.run(b2); s_chunk.run(b3);
+    CHECK(s_full.evaluations == 120 && s_chunk.evaluations == 120);
+    for (std::size_t j = 0; j < 3; ++j)
+        CHECK(s_full.ideal()[j] == s_chunk.ideal()[j]);
+
+    CHECK(s_full.population_size() == s_chunk.population_size());
+    for (std::size_t i = 0; i < s_full.population_size(); ++i) {
+        for (std::size_t d = 0; d < 8; ++d)
+            CHECK(s_full.individual(i)[d] == s_chunk.individual(i)[d]);
+        for (std::size_t j = 0; j < 3; ++j)
+            CHECK(s_full.objectives(i)[j] == s_chunk.objectives(i)[j]);
+    }
+
+    ga::surrogate::SurrogateMoeaD<Dtlz1Scaled> s_tiny(p_tiny, 9103, cfg), s_huge(p_huge, 9103, cfg);
+    ga::Budget bt(80), bh(80);
+    s_tiny.run(bt); s_huge.run(bh);
+    for (std::size_t j = 0; j < 3; ++j) {
+        const double r_tiny = s_tiny.ideal()[j] / 1e-60;
+        const double r_huge = s_huge.ideal()[j] / 1e60;
+        CHECK(std::isfinite(r_tiny) && std::isfinite(r_huge));
+        CHECK(std::abs(r_tiny - r_huge) <= 1e-9 * std::max(1.0, std::abs(r_tiny)));
+    }
+}
+
 int main() {
     try {
         tsp_properties();
@@ -2350,6 +2537,12 @@ int main() {
         v8_2_sparse_alpha_tsp_tests();
         v8_2_parallel_island_tests();
         v8_3_quality_tests();
+        v9_0_algorithmic_tests();
+        cvrp_pair_pruning_tests();
+        ga::surrogate::SurrogateMoeadConfig sbx;
+        sbx.variation = ga::surrogate::MoeadVariation::sbx;
+        surrogate_sbx_tests(sbx);
+        surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig::compact_sbx());
         std::cout << "All V7 property, exact, GPX2, Sparse-Grid, Zobrist, Island, L-SHADE, sep-CMA-ES, BRKGA, GOMEA, MAP-Elites, MOEA/D, Rank-GP/TuRBO/SAEA, Constrained, Batch-BO, SA-MOEA/D, CVRP, VRPTW, PFSP, GCP, MAX-SAT, QAP, Ranking and Surrogate checks passed.\n";
     } catch (std::exception const& e) {
         std::cerr << e.what() << '\n';

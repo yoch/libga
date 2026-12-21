@@ -486,6 +486,7 @@ void bind_combinatorial(nb::module_& m) {
         .def(nb::init<>())
         .def_rw("neighbours", &problems::CvrpConfig::neighbours)
         .def_rw("swap_star", &problems::CvrpConfig::swap_star)
+        .def_rw("route_pair_swap_star", &problems::CvrpConfig::route_pair_swap_star)
         .def_rw("mutation", &problems::CvrpConfig::mutation)
         .def_rw("penalty_search", &problems::CvrpConfig::penalty_search);
 

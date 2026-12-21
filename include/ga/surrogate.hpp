@@ -1159,6 +1159,29 @@ public:
         return std::max(0.0, imp * detail::norm_cdf(z) + sd * detail::norm_pdf(z));
     }
 
+    // Underflow-free Log Expected Improvement (Ament et al., NeurIPS 2023):
+    // returns log(sd * (z * Phi(z) + phi(z))) with truncated asymptotic Mills-ratio expansion for z <= -8.
+    static double log_ei_from_moments(double mu, double sd, double target_warped, double xi = 0.0) noexcept {
+        const double imp = target_warped - mu - xi;
+        if (sd <= 0.0)
+            return imp > 0.0 ? std::log(imp) : -std::numeric_limits<double>::infinity();
+        // At large positive z the correction is below machine precision. Avoid imp/sd overflow.
+        if (imp > 0.0 && imp >= 10.0 * sd) return std::log(imp);
+        const double z = imp / sd;
+        double log_h = 0.0;
+        if (z > -8.0) {
+            const double h = z * detail::norm_cdf(z) + detail::norm_pdf(z);
+            log_h = std::log(std::max(1e-300, h));
+        } else {
+            const double u = -z;
+            if (u > 1.8e154) return -std::numeric_limits<double>::max();
+            const double inv_u2 = 1.0 / (u * u);
+            const double series = 1.0 - inv_u2 * (3.0 - inv_u2 * (15.0 - 105.0 * inv_u2));
+            log_h = -0.5 * u * u - 0.91893853320467274178 - 2.0 * std::log(u) + std::log(std::max(1e-300, series));
+        }
+        return std::log(sd) + log_h;
+    }
+
     static double lcb_from_moments(double mu, double sd, double kappa) noexcept {
         return mu - kappa * sd;
     }

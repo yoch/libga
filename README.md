@@ -70,6 +70,33 @@ All engines live in `include/ga/`.
 
 > **Practical rule of thumb for Rank-GP surrogates**: on 150-evaluation benchmarks, total surrogate overhead is roughly **1.1 ms** for `SurrogateSepCmaEs`, **2.1–2.2 ms** for `SurrogateLShade` (amortized refit every 4 evaluations), and **42–44 ms** for `BayesOpt`. Both trace-based break-even estimates and direct wall-clock timed validation (`T = 150 × eval_cost`, calibrated busy-wait objective) show surrogates outperforming non-surrogate baselines across **4/4** benchmarks starting at **100 µs/evaluation** (and on 3/3 tested benchmarks in direct timing even at **10 µs/evaluation**; see [V6.1 Report](docs/REPORT-V6-1.md)).
 
+### When to try the optional search modes
+
+Both modes are **off by default**. Pass a configuration explicitly in C++ or Python.
+
+| Mode | When to try it | When to keep the default |
+|---|---|---|
+| [Compact SBX](benchmarks/v9_1/generalization/README.md) for surrogate MOEA/D | A small evaluation budget on a rugged problem resembling DTLZ1 or DTLZ3. Compare against mixed DE/SBX on your own objectives. | Unknown problem structure or broad front coverage. Mixed DE/SBX had lower median IGD+ in 19 of 20 tests on six other problems. |
+| [Route-pair SWAP*](benchmarks/v9_1/README.md#cvrp-route-pair-swap) for CVRP | Granular search stalls and nearby routes overlap around the depot. Compare route costs at equal wall time. | Short or variable deadlines, or little overlap. Scanning route pairs consumes time that the default spends on granular search. |
+
+```python
+import libga
+
+mo = libga.SurrogateMoeadConfig.compact_sbx()  # pass config=mo to SurrogateMoeaD
+vrp = libga.CvrpConfig()
+vrp.route_pair_swap_star = True                # pass config=vrp to CvrpSolver
+```
+
+```cpp
+auto mo = ga::surrogate::SurrogateMoeadConfig::compact_sbx();
+problems::CvrpConfig vrp;
+vrp.route_pair_swap_star = true;
+```
+
+The existing CVRP `swap_star` switch defaults to true and must remain enabled for
+route-pair search. Creating a fresh default configuration restores the original
+behavior for either solver.
+
 ---
 
 ## CLI solvers
