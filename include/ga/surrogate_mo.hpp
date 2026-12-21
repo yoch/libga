@@ -12,6 +12,12 @@
 
 namespace ga::surrogate {
 
+enum class MoeadVariation {
+    mixed,                 // Alternate DE and SBX with polynomial mutation.
+    sbx,                   // Two sampled parents, polynomial mutation.
+    sbx_single_mutation    // Two sampled parents, one Gaussian step using mut_sigma.
+};
+
 struct SurrogateMoeadConfig {
     std::size_t subproblems = 24;       // Compact decomposition grid suited to expensive 100-300 eval budgets
     std::size_t neighborhood = 6;
@@ -28,6 +34,19 @@ struct SurrogateMoeadConfig {
     bool refit_on_improvement = true;   // Also refit immediately when an ideal-point objective improves
     bool use_surrogate_screening = true;// true => GP LCB Tchebycheff screening; false => random pick among pre_candidates (E01 ablation)
     std::size_t ard_refit_interval = 8; // Hold ARD lengthscales up to K non-improving samples for O(M^2) incremental Cholesky
+    MoeadVariation variation = MoeadVariation::mixed;
+
+    // Favor convergence over front coverage on rugged problems with few evaluations.
+    static SurrogateMoeadConfig compact_sbx() noexcept {
+        SurrogateMoeadConfig cfg;
+        cfg.variation = MoeadVariation::sbx_single_mutation;
+        cfg.subproblems = 6;
+        cfg.neighborhood = 4;
+        cfg.max_replacements = cfg.neighborhood;
+        cfg.lcb_kappa = 0.0; // Rank candidates by predicted means.
+        cfg.mut_sigma = 0.025;
+        return cfg;
+    }
 };
 
 // Surrogate-Assisted MOEA/D (SA-MOEA/D): combines normalized MOEA/D Tchebycheff decomposition with M independent
@@ -143,6 +162,9 @@ public:
         n_(problem.size()), m_(problem.num_objectives()),
         pop_(cfg.subproblems), T_(std::min(cfg.subproblems, std::max<std::size_t>(2, cfg.neighborhood))),
         block_q_(1, 1) {
+        if (cfg.variation != MoeadVariation::mixed && cfg.variation != MoeadVariation::sbx &&
+            cfg.variation != MoeadVariation::sbx_single_mutation)
+            throw std::invalid_argument("Invalid SurrogateMoeadConfig variation");
         if (!n_ || m_ < 2 || m_ > 16 || pop_ < 4 || cfg.max_replacements < 1 || cfg.pre_candidates < 1 ||
             cfg.refit_interval < 1 || cfg.ard_refit_interval < 1 ||
             !std::isfinite(cfg.neighbor_mating_prob) || cfg.neighbor_mating_prob < 0.0 || cfg.neighbor_mating_prob > 1.0 ||
@@ -316,8 +338,9 @@ public:
                     const double* x1 = pop_x_.data() + p1 * n_;
                     const double* x2 = pop_x_.data() + p2 * n_;
 
-                    const std::size_t j_rand = rng_.index(n_);
-                    const bool use_de = (n_trials == 1) ? ((evaluations & 1u) == 0u) : ((tc & 1u) == 0u);
+                    const bool mixed = cfg_.variation == MoeadVariation::mixed;
+                    const std::size_t j_rand = cfg_.variation == MoeadVariation::sbx ? n_ : rng_.index(n_);
+                    const bool use_de = mixed && ((n_trials == 1 ? evaluations : tc) & 1u) == 0u;
                     if (use_de) {
                         const double F = cfg_.de_f * (0.7 + 0.6 * rng_.unit());
                         for (std::size_t d = 0; d < n_; ++d) {
@@ -336,14 +359,17 @@ public:
                             dst[d] = real::safe_lerp(lo, hi, real::clamp_box(u_val, 0.0, 1.0));
                         }
                     } else {
+                        const double* parent_a = mixed ? xi : x1;
+                        const double* parent_b = mixed ? x1 : x2;
+                        const double crossover = mixed ? 0.9 : 0.5;
                         const double p_mut = std::max(cfg_.mut_prob, 1.0 / double(n_));
                         for (std::size_t d = 0; d < n_; ++d) {
                             const double lo = problem_.lower(d), hi = problem_.upper(d);
                             const double span = hi - lo;
-                            const double ui = real::clamp_box((xi[d] - lo) / span, 0.0, 1.0);
-                            const double u1 = real::clamp_box((x1[d] - lo) / span, 0.0, 1.0);
+                            const double ui = real::clamp_box((parent_a[d] - lo) / span, 0.0, 1.0);
+                            const double u1 = real::clamp_box((parent_b[d] - lo) / span, 0.0, 1.0);
                             double u_val = ui;
-                            if (rng_.unit() < 0.9) {
+                            if (rng_.unit() < crossover) {
                                 const double u = rng_.unit();
                                 const double beta = (u <= 0.5)
                                     ? std::pow(2.0 * u, 1.0 / 16.0)
@@ -352,7 +378,9 @@ public:
                                 const double c2 = 0.5 * ((1.0 - beta) * ui + (1.0 + beta) * u1);
                                 u_val = (rng_.unit() < 0.5) ? c1 : c2;
                             }
-                            if (d == j_rand || rng_.unit() < p_mut) {
+                            if (cfg_.variation == MoeadVariation::sbx_single_mutation) {
+                                if (d == j_rand) u_val += cfg_.mut_sigma * rng_.normal();
+                            } else if (d == j_rand || rng_.unit() < p_mut) {
                                 const double u = rng_.unit();
                                 const double dq = (u < 0.5)
                                     ? (std::pow(2.0 * u, 1.0 / 21.0) - 1.0)

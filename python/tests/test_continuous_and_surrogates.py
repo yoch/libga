@@ -226,3 +226,65 @@ def test_map_elites_qd_archive():
     )
     me_max.run(libga.Budget(50))
     assert me_max.has_best and me_max.best_score <= 0.0
+
+
+def test_sbx_disables_de_and_preserves_initial_design():
+    cfg = libga.SurrogateMoeadConfig()
+    assert cfg.variation == libga.MoeadVariation.mixed
+    with pytest.raises(TypeError):
+        cfg.variation = True
+    cfg.pre_candidates = 1
+    cfg.max_replacements = 1
+
+    def trace(sbx, factor):
+        cfg.variation = libga.MoeadVariation.sbx if sbx else libga.MoeadVariation.mixed
+        cfg.de_f = factor
+        points = []
+
+        def objective(x):
+            points.append(np.array(x, copy=True))
+            return [x[0], x[1], np.sum((x - 0.5) ** 2)]
+
+        solver = libga.SurrogateMoeaD(objective, np.zeros(8), np.ones(8),
+                                     num_objectives=3, seed=91, config=cfg)
+        solver.run(libga.Budget(48))
+        return np.asarray(points)
+
+    default = trace(False, 0.5)
+    sbx = trace(True, 0.5)
+    np.testing.assert_array_equal(sbx[:cfg.subproblems], default[:cfg.subproblems])
+    assert not np.array_equal(sbx, default)
+    np.testing.assert_array_equal(sbx, trace(True, 0.9))
+
+
+def test_compact_sbx_is_an_independent_editable_config():
+    cfg = libga.SurrogateMoeadConfig.compact_sbx()
+    assert cfg.neighborhood == cfg.max_replacements == 4
+    assert cfg.subproblems == 6 and cfg.lcb_kappa == 0
+    assert cfg.variation == libga.MoeadVariation.sbx_single_mutation
+    assert cfg.mut_sigma == 0.025
+    cfg.max_replacements = 1
+    assert libga.SurrogateMoeadConfig.compact_sbx().max_replacements == 4
+    assert libga.SurrogateMoeadConfig().max_replacements == 2
+
+
+def test_compact_sbx_uses_one_gaussian_step_instead_of_polynomial_mutation():
+    cfg = libga.SurrogateMoeadConfig.compact_sbx()
+    cfg.pre_candidates = 1
+
+    def trace(prob, sigma):
+        cfg.mut_prob, cfg.mut_sigma = prob, sigma
+        points = []
+
+        def objective(x):
+            points.append(np.array(x, copy=True))
+            return [x[0], x[1], x[2]]
+
+        solver = libga.SurrogateMoeaD(objective, np.zeros(8), np.ones(8),
+                                     num_objectives=3, seed=91, config=cfg)
+        solver.run(libga.Budget(32))
+        return np.asarray(points)
+
+    stepped = trace(0.0, 0.025)
+    np.testing.assert_array_equal(stepped, trace(1.0, 0.025))
+    assert not np.array_equal(stepped, trace(0.0, 0.0))
