@@ -288,20 +288,20 @@ The V8.2 and V8.3 engines (`ParallelIslandEngine`, `CovCmaEs`, `PowellPolisher`,
 
 ### Against specialised solvers (realistic suite)
 
-Standard instances of realistic size against the reference solver of each field. Reference run on Apple Silicon with libga at `b902c25` (V9.1). Full tables and method: [benchmarks/realistic](benchmarks/realistic/README.md).
+Standard instances of realistic size against specialised solvers. Reference run on Apple Silicon with libga at `b902c25` (V9.1). Full tables and method: [benchmarks/realistic](benchmarks/realistic/README.md).
 
 | Track | Competitors | Result for libga |
 |---|---|---|
-| TSP, TSPLIB 442–13,509 cities, equal time | LKH-3 | **LKH-3 is better**: 11 wins, 14 ties, 54 losses. libga stays within 0.28% of the optimum up to ~1,600 cities and beats LKH-3 on `d1291` (2 s) and `fl1577`; from 2,392 cities on, LKH-3 wins every run. |
+| TSP, TSPLIB 442–13,509 cities, equal time | LKH-3 | **LKH-3 is better**: 11 wins, 14 ties, 54 losses. libga's median stays within 0.28% of the optimum up to ~1,600 cities. It beats LKH-3 on `d1291` (2 s) and on `fl1577`, where LKH-3 is unstable at 2 s. From 2,392 cities on, LKH-3 wins every run. |
 | CVRP, CVRPLIB X 147–1,000 customers, equal time | PyVRP 0.14 (ILS), HGS-CVRP | **Both are better**: 20 wins, 1 tie, 39 losses against PyVRP; 17 wins, 6 ties, 37 losses against HGS-CVRP. The gap to PyVRP grows with size (`X-n1001`, 30 s: +2.59% vs +1.41% from the best known solution). |
-| Expensive black-box, incl. real gradient-boosting tuning | BoTorch, Optuna GP/TPE, pycma, Nevergrad | BoTorch has the best mean rank (2.25), then libga `SurrogateSepCmaEs` and Optuna GP (3.5). libga's optimizer time is 3–4 orders of magnitude lower. |
+| Expensive black-box, incl. real gradient-boosting tuning | BoTorch, Optuna GP/TPE, pycma, Nevergrad | BoTorch has the best mean rank (2.25), then libga `SurrogateSepCmaEs` and Optuna GP (3.5). libga's optimizer time is 3–4 orders of magnitude lower than BoTorch's. |
 | Constrained design, 150 evaluations | SciPy COBYQA, Optuna TPE | `ConstrainedBayesOpt` is best on spring, vessel and welded beam; Optuna TPE and `ConstrainedLShade` are better on `g08`. |
 | Multi-objective | pymoo NSGA-II and MOEA/D | libga leads on median IGD+ and hypervolume in 8 configurations of 4 problems, at 200 and at 10,000 evaluations. On the holdout problems it leads on WFG4 and WFG9; pymoo MOEA/D leads on DTLZ1 and DTLZ3. |
 
 ### V9.0 and V9.1 changes
 
 - **CVRP (V9.0):** per-route timestamps, O(1) cumulative loads, an exact SWAP\* lower bound and three new moves. At equal time on `X-n1001-k43` (30 s), the gap to the best known solution drops from 3.36% to 2.57% (25 wins, 4 ties, 6 losses against V8.3 over 6 instances). Against PyVRP, the realistic suite goes from 16 to 20 wins out of 60.
-- **TSP (V9.0):** a fixed Held-Karp step schedule and alpha-nearness candidates for every dense instance. `rat783` at 0.5 s: 0.40% → 0.22% from the optimum; `fl1577` at 2 s: 0.69% → 0.17%.
+- **TSP (V9.0):** a fixed Held-Karp step schedule and alpha-nearness candidates for every dense instance. Mean gap to the optimum at equal time: `rat783` at 0.5 s 0.40% → 0.22%, `fl1577` at 2 s 0.69% → 0.17%; small loss on `d1291`, mixed on `pr1002`.
 - **ConstrainedBayesOpt (V9.0):** local acquisition polish and an exact LogEI.
 - **Opt-in modes (V9.1):** compact SBX for surrogate MOEA/D and route-pair SWAP\* for CVRP ([when to try them](#when-to-try-the-optional-search-modes)).
 

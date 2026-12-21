@@ -23,7 +23,7 @@ Full tables: [REPORT.md](REPORT.md). libga and the harness built from `main` at 
 | Constrained design | `ConstrainedBayesOpt` is best on spring, vessel and welded beam (median gap +1.7%, +2.6%, +0.5%), 10/10 feasible. On `g08`, Optuna TPE and `ConstrainedLShade` are better. |
 | Multi-objective vs pymoo | libga leads on median IGD+ and HV in eight configurations of four problems: `SurrogateMoeaD` at 200 evaluations (IGD+ 1.2–4.3× lower than the best pymoo algorithm), `MoeaD` at 10,000 evaluations (IGD+ 1.2–9× lower, 1.5–14× faster). On the holdout problems `SurrogateMoeaD` leads on WFG4 and WFG9; pymoo MOEA/D leads on DTLZ1 and DTLZ3. |
 
-The previous reference run, libga at `2c5d37c` (V8.3), is kept in [results.jsonl](results.jsonl) and [REPORT-v8.3.md](REPORT-v8.3.md). Since then the V9.0 CVRP local search raised the wins against PyVRP from 16 to 20; the TSP changes help on `rat783`, `pcb1173` and `fl1577` and cost a little on `pcb442` (0.5 s) and `pr1002`. The continuous results are unchanged except for `ConstrainedBayesOpt`, which improved on spring, vessel and beam.
+The previous reference run, libga at `2c5d37c` (V8.3), is kept in [results.jsonl](results.jsonl) and [REPORT-v8.3.md](REPORT-v8.3.md). Between the two runs, libga's wins against PyVRP went from 16 to 20, with lower median gaps on most instances (V9.0 CVRP local search). In TSP, medians improved on `rat783`, `pcb1173` and `fl1577` and worsened on `pcb442` (0.5 s) and `pr1002`; equal-time TSP runs are noisy (the code for 2,392 cities and more did not change). The continuous results are unchanged except for `ConstrainedBayesOpt`, which improved on spring, vessel and beam.
 
 ## Rules
 
