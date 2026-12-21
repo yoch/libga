@@ -93,11 +93,42 @@ Mean TSP gap (%) for the isolated double-bridge change.
 | fl1577 | .933 / .610 | .983 / 1.002 |
 | pr2392 | 1.572 / 1.141 | 1.491 / 1.231 |
 
-With `TspConfig.geometric_kick` enabled, half the eligible kicks attempt
-four separated cuts by walking nearby cities (at least 24 cities and four
-neighbors). After 24 unsuccessful trials the original cuts are available.
-Only 39/96 paired wins and three lower means in eight cells support keeping
-this experimental option off. The CodinGame export excludes it.
+The geometric kick won 39/96 pairs with lower means in three of eight cells.
+The follow-up below found no repeatable advantage. We removed the option
+from C++ and Python. The original [experiment and runner](https://github.com/yoch/libga/tree/94f71e25e019b09dbb78a856825c852a2f43cb54/benchmarks/v9_1/review)
+remain available at the tested revision.
+
+### Independent follow-up at two seconds
+
+External summary supplied for review. The reported setup used a single pinned
+Xeon Platinum 8481C core, serial runs, alternating order and seeds 101–125.
+Construction counted toward the deadline. The archived JSONL contains only
+the earlier shared-CPU campaign. No individual observations were supplied
+for this follow-up. The two-sided exact sign tests below use the reported
+counts, excluding ties. The pooled counts describe these four cases per
+solver. Repeating seeds across instances limits inference to new instances.
+
+| Instance | Default mean gap (%) | Variant mean gap (%) | Variant wins / ties / losses |
+|---|---:|---:|---:|
+| X-n195-k51 | .5651 | .5529 | 14 / 0 / 11 |
+| X-n336-k84 | 2.1830 | 2.1835 | 11 / 0 / 14 |
+| X-n819-k171 | 2.8002 | 2.7038 | 16 / 0 / 9 |
+| X-n1001-k43 | 4.7975 | 4.1688 | 25 / 0 / 0 |
+| rat783 | .2026 | .2280 | 13 / 1 / 11 |
+| pcb1173 | .5190 | .5678 | 9 / 0 / 16 |
+| fl1577 | .5480 | .5696 | 13 / 0 / 12 |
+| pr2392 | 1.0982 | 1.1831 | 8 / 0 / 17 |
+
+Pruned route-pair SWAP* won 66/100 (p = .00179) and reduced the mean
+gap by .1842 percentage points. X-n1001-k43 accounts for about 85% of that
+reduction. Excluding it leaves 41/75 wins (p = .489). Keep SWAP* opt-in.
+
+The geometric kick won 43/99 decisive pairs (p = .228). Its mean gap
+increased on all four instances, by .0452 points overall. These data
+do not establish systematic harm or explain the mechanism. They give
+little reason to maintain another public option.
+
+### Reproduce the original routing campaign
 
 To rerun, set LIBGA_DATA_DIR to a directory containing cvrplib/NAME.vrp
 and tsplib/NAME.tsp.gz (TSPLIB EUC_2D files from mastqe/tsplib at
@@ -105,8 +136,9 @@ and tsplib/NAME.tsp.gz (TSPLIB EUC_2D files from mastqe/tsplib at
 with the benchmark dependencies available.
 
 ```sh
+git worktree add --detach ../ga-routing 94f71e25e019b09dbb78a856825c852a2f43cb54
 git worktree add --detach ../ga-prior 12b14fdd37d7abe8c70a4416e9a377676b0f68a9
 python -m pip install --no-deps --target ../prior-wheel ../ga-prior
-python -m pip install --no-deps --target ../current-wheel .
-PREVIOUS_WHEEL="$PWD/../prior-wheel" PYTHONPATH="$PWD/../current-wheel" OPENBLAS_NUM_THREADS=1 python benchmarks/v9_1/review/routing.py fresh.jsonl
+python -m pip install --no-deps --target ../current-wheel ../ga-routing
+PREVIOUS_WHEEL="$PWD/../prior-wheel" PYTHONPATH="$PWD/../current-wheel" OPENBLAS_NUM_THREADS=1 python ../ga-routing/benchmarks/v9_1/review/routing.py fresh.jsonl
 ```

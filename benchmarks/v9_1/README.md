@@ -27,7 +27,7 @@ for both. The second flag alone previously produced a hybrid. Choose either
 mixed variation or single-coordinate SBX explicitly.
 
 See the [follow-up benchmarks](review/README.md) for the decomposition
-experiments, CVRP pruning and optional TSP kick.
+experiments, CVRP pruning and the archived TSP experiment.
 
 ### Choosing a profile
 

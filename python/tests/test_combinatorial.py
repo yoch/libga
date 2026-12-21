@@ -8,19 +8,6 @@ def euclid(a, b) -> float:
     return math.hypot(float(a[0] - b[0]), float(a[1] - b[1]))
 
 
-def test_geometric_kick_is_optional():
-    cfg = libga.TspConfig()
-    assert not cfg.geometric_kick
-    cfg.geometric_kick = True
-    coords = np.random.default_rng(16).uniform(size=(80, 2))
-    solver = libga.TspSolver(coords, config=cfg, seed=16)
-    solver.run(libga.Budget(30000))
-    tour = solver.best
-    assert sorted(tour.tolist()) == list(range(80))
-    length = np.linalg.norm(np.diff(coords[np.r_[tour, tour[0]]], axis=0), axis=1).sum()
-    assert solver.best_score == pytest.approx(length)
-
-
 def test_tsp_solver_dense_and_islands_and_determinism():
     rng = np.random.default_rng(123)
     coords = rng.uniform(0.0, 100.0, size=(30, 2))

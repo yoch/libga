@@ -471,8 +471,7 @@ void bind_combinatorial(nb::module_& m) {
         .def_rw("incremental_dlb", &problems::TspConfig::incremental_dlb)
         .def_rw("eax_brood", &problems::TspConfig::eax_brood)
         .def_rw("eax_block2", &problems::TspConfig::eax_block2)
-        .def_rw("mutation", &problems::TspConfig::mutation)
-        .def_rw("geometric_kick", &problems::TspConfig::geometric_kick);
+        .def_rw("mutation", &problems::TspConfig::mutation);
 
     nb::class_<problems::VrptwConfig>(m, "VrptwConfig")
         .def(nb::init<>())

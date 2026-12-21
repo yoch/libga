@@ -2428,11 +2428,10 @@ static void v9_0_algorithmic_tests() {
 }
 
 static_assert(ga::surrogate::SurrogateMoeadConfig{}.variation == ga::surrogate::MoeadVariation::mixed);
-static_assert(!problems::TspConfig{}.geometric_kick);
 static_assert(problems::CvrpConfig{}.swap_star);
 static_assert(!problems::CvrpConfig{}.route_pair_swap_star);
 
-static void routing_variant_tests() {
+static void cvrp_pair_pruning_tests() {
     // The third exchange revisits a pair affected late in the previous pass.
     // An end-of-pass timestamp misses it and returns 362 instead of 361.
     for (bool rollover : {false, true}) {
@@ -2462,29 +2461,6 @@ static void routing_variant_tests() {
         CHECK(cost == 361 && vrp.evaluate({tour.data(), tour.size()}, ws) == cost);
         if (!rollover) CHECK(budget.work < 232); // unpruned scan used 232 ticks
     }
-
-    ga::Random rng(16);
-    std::vector<problems::Point> pts(64);
-    for (auto& p : pts) p = {rng.unit(), rng.unit()};
-    problems::TspConfig cfg;
-    cfg.mutation = 1.0;
-    problems::Tsp base(pts, false, cfg);
-    cfg.geometric_kick = true;
-    problems::Tsp walk(pts, false, cfg);
-    auto a = base.make_workspace(), b = walk.make_workspace();
-    std::vector<int> x(64), y(64);
-    bool different = false;
-    const auto alloc = ga::alloc::current();
-    for (int i = 0; i < 30; ++i) {
-        std::iota(x.begin(), x.end(), 0);
-        y = x;
-        auto copy = rng;
-        base.mutate({x.data(), x.size()}, a, copy);
-        walk.mutate({y.data(), y.size()}, b, rng);
-        CHECK(y[0] == 0 && walk.valid({y.data(), y.size()}));
-        different |= x != y;
-    }
-    CHECK(different && ga::alloc::current() == alloc);
 }
 
 static void surrogate_sbx_tests(ga::surrogate::SurrogateMoeadConfig cfg) {
@@ -2562,7 +2538,7 @@ int main() {
         v8_2_parallel_island_tests();
         v8_3_quality_tests();
         v9_0_algorithmic_tests();
-        routing_variant_tests();
+        cvrp_pair_pruning_tests();
         ga::surrogate::SurrogateMoeadConfig sbx;
         sbx.variation = ga::surrogate::MoeadVariation::sbx;
         surrogate_sbx_tests(sbx);

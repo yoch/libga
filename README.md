@@ -69,13 +69,12 @@ ctest --test-dir build --output-on-failure
 
 ### When to try the optional search modes
 
-All three modes are **off by default**. Pass a configuration explicitly in C++ or Python.
+Both modes are **off by default**. Pass a configuration explicitly in C++ or Python.
 
 | Mode | When to try it | When to keep the default |
 |---|---|---|
 | [Compact SBX](benchmarks/v9_1/generalization/README.md) for surrogate MOEA/D | A small evaluation budget on a rugged problem resembling DTLZ1 or DTLZ3. Compare against mixed DE/SBX on your own objectives. | Unknown problem structure or broad front coverage. Mixed DE/SBX had lower median IGD+ in 19 of 20 tests on six other problems. |
 | [Route-pair SWAP*](benchmarks/v9_1/README.md#cvrp-route-pair-swap) for CVRP | Granular search stalls and nearby routes overlap around the depot. Compare route costs at equal wall time. | Short or variable deadlines, or little overlap. Scanning route pairs consumes time that the default spends on granular search. |
-| [Geometric double bridge](benchmarks/v9_1/review/README.md#routing) for TSP | Set `TspConfig.geometric_kick = true` to test nearby cuts on your own tours. | Keep uniform cuts unless measured gains repeat. Geometric kicks won 39/96 timed pairs and hurt fl1577 at both budgets. |
 
 ```python
 import libga
