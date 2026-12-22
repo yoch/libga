@@ -7,7 +7,7 @@ A **header-only C++17** optimization library with **no external dependencies**. 
 - **Thread-safe by design.** Problem data is immutable (`const Problem`); each engine or thread works in its own private `Workspace`.
 - **Verified.** Every pull request and every push to `main` runs 12 Linux CI jobs under `-Werror`, including AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
 
-**Contents:** [Quick start](#quick-start) · [Choosing an engine](#choosing-an-engine) · [CLI solvers](#cli-solvers) · [C++ usage](#using-libga-in-c) · [Python](#python-bindings) · [Performance](#performance) · [Testing](#testing-and-verification) · [Documentation](#documentation)
+**Contents:** [Quick start](#quick-start) · [Choosing an engine](#choosing-an-engine) · [CLI solvers](#cli-solvers) · [C++ usage](#using-libga-in-c) · [Python](#python-bindings) · [Performance](#performance) · [Testing](#testing-and-verification) · [Documentation](#documentation) · [License](#license)
 
 ---
 
@@ -387,3 +387,11 @@ codingame/      Historical single-file TSP exports
 - [benchmarks/realistic/](benchmarks/realistic/README.md): comparison against specialised solvers (LKH-3, PyVRP, BoTorch, pymoo, …).
 - [benchmarks/v9_0/](benchmarks/v9_0/README.md) and [benchmarks/v9_1/](benchmarks/v9_1/README.md): reviews and ablations of the V9 changes.
 - `docs/REPORT-*.md`: one detailed report per version (V1 to V8.1).
+
+---
+
+## License
+
+Copyright (C) 2026 Yoch Melka. libga is distributed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
+
+libga is header-only: a program that includes its headers and is distributed to others must be released under GPL-compatible terms, with its source code.
