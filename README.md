@@ -136,13 +136,13 @@ With `FetchContent`:
 include(FetchContent)
 FetchContent_Declare(libga
   GIT_REPOSITORY https://github.com/yoch/libga.git
-  GIT_TAG        v9.1.0
+  GIT_TAG        v9.2.0
 )
 FetchContent_MakeAvailable(libga) # builds header-only target only (apps/tests off by default)
 target_link_libraries(my_app PRIVATE libga::libga)
 ```
 
-`v9.1.0` is the latest release. The C++ library and the Python package share the same version number.
+`v9.2.0` is the latest release. The C++ library and the Python package share the same version number.
 
 Or install it and use `find_package`:
 
@@ -150,7 +150,7 @@ Or install it and use `find_package`:
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --install build --prefix /usr/local
 # Downstream CMakeLists.txt:
-#   find_package(libga 9.1 CONFIG REQUIRED)
+#   find_package(libga 9.2 CONFIG REQUIRED)
 #   target_link_libraries(my_app PRIVATE libga::libga)
 ```
 
@@ -312,14 +312,15 @@ Standard instances of realistic size against specialised solvers. Reference run 
 | Constrained design, 150 evaluations | SciPy COBYQA, Optuna TPE | `ConstrainedBayesOpt` is best on spring, vessel and welded beam; Optuna TPE and `ConstrainedLShade` are better on `g08`. |
 | Multi-objective | pymoo NSGA-II and MOEA/D | libga leads on median IGD+ and hypervolume in 8 configurations of 4 problems, at 200 and at 10,000 evaluations. On the holdout problems it leads on WFG4 and WFG9; pymoo MOEA/D leads on DTLZ1 and DTLZ3. |
 
-### V9.0 and V9.1 changes
+### V9.0 to V9.2 changes
 
 - **CVRP (V9.0):** per-route timestamps, O(1) cumulative loads, an exact SWAP\* lower bound and three new moves. At equal time on `X-n1001-k43` (30 s), the gap to the best known solution drops from 3.36% to 2.57% (25 wins, 4 ties, 6 losses against V8.3 over 6 instances). Against PyVRP, the realistic suite goes from 16 to 20 wins out of 60.
 - **TSP (V9.0):** a fixed Held-Karp step schedule and alpha-nearness candidates for every dense instance. Mean gap to the optimum at equal time: `rat783` at 0.5 s 0.40% → 0.22%, `fl1577` at 2 s 0.69% → 0.17%; small loss on `d1291`, mixed on `pr1002`.
 - **ConstrainedBayesOpt (V9.0):** local acquisition polish and an exact LogEI.
 - **Opt-in modes (V9.1):** compact SBX for surrogate MOEA/D and route-pair SWAP\* for CVRP ([when to try them](#when-to-try-the-optional-search-modes)).
+- **Noisy batch optimization (V9.2):** opt-in `noisy_observations` in `BatchBayesOpt`, in C++ and Python. On three noisy functions with batches of 4, it wins 65–96% of the seeds against the default batch mode; it is worse on deterministic objectives.
 
-Reviews and ablations: [V9.0](benchmarks/v9_0/README.md), [V9.1](benchmarks/v9_1/README.md).
+Reviews and ablations: [V9.0](benchmarks/v9_0/README.md), [V9.1](benchmarks/v9_1/README.md), [V9.2](benchmarks/v9_2/README.md).
 
 ### Python bindings against SciPy, Optuna and OR-Tools (V8.1)
 

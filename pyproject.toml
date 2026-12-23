@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "libga"
-version = "9.1.0"
+version = "9.2.0"
 description = "Lightweight opt-in Python bindings for libga (C++17 evolutionary, surrogate Bayesian, constrained, multi-objective, and combinatorial optimization)"
 readme = "README.md"
 license = "GPL-3.0-only"
