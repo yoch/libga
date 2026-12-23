@@ -136,13 +136,13 @@ With `FetchContent`:
 include(FetchContent)
 FetchContent_Declare(libga
   GIT_REPOSITORY https://github.com/yoch/libga.git
-  GIT_TAG        v7.0.0
+  GIT_TAG        v9.1.0
 )
 FetchContent_MakeAvailable(libga) # builds header-only target only (apps/tests off by default)
 target_link_libraries(my_app PRIVATE libga::libga)
 ```
 
-`v7.0.0` is the latest release tag. The V8 engines described in this README (`ParallelIslandEngine`, `CovCmaEs`, `PowellPolisher`, the Python bindings, …) are on `main`.
+`v9.1.0` is the latest release. The C++ library and the Python package share the same version number.
 
 Or install it and use `find_package`:
 
@@ -150,7 +150,7 @@ Or install it and use `find_package`:
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --install build --prefix /usr/local
 # Downstream CMakeLists.txt:
-#   find_package(libga 7.0 CONFIG REQUIRED)
+#   find_package(libga 9.1 CONFIG REQUIRED)
 #   target_link_libraries(my_app PRIVATE libga::libga)
 ```
 
@@ -270,17 +270,28 @@ coords = np.random.default_rng(1).uniform(0.0, 1000.0, size=(200, 2))
 tsp = libga.TspSolver(coords, seed=1, islands=3)
 tsp.run(libga.Budget.from_seconds(0.25))
 print("TSP length:", tsp.best_score, "tour len:", len(tsp.best))
+
+# 4. Global search, then local polishing from its best point
+f = lambda x: float(np.sum((x - 0.3) ** 2) + 1000.0 * np.sum(x - 0.3) ** 2)
+cma = libga.CovCmaEs(f, [-2.0]*6, [2.0]*6, seed=1)
+cma.run(libga.Budget(600))
+polisher = libga.PowellPolisher(f, [-2.0]*6, [2.0]*6)
+polisher.seed_from(cma.best, cma.best_score)
+polisher.run(libga.Budget(2000))
+print("CMA-ES:", cma.best_score, "polished:", polisher.best_score)
 ```
 
 Exposed classes:
 
-- **Continuous and surrogate engines:** `LShade`, `SepCmaEs`, `BayesOpt`, `SurrogateLShade`, `SurrogateSepCmaEs`, `ConstrainedLShade`, `ConstrainedBayesOpt`, `BatchBayesOpt` (sync, parallel and async).
+- **Continuous and surrogate engines:** `LShade`, `SepCmaEs`, `CovCmaEs`, `PowellPolisher`, `BayesOpt`, `SurrogateLShade`, `SurrogateSepCmaEs`, `ConstrainedLShade`, `ConstrainedBayesOpt`, `BatchBayesOpt` (sync, parallel and async).
 - **Multi-objective and Quality-Diversity:** `MoeaD`, `SurrogateMoeaD`, `MapElites`.
 - **Combinatorial solvers (pure C++, GIL released):** `TspSolver`, `VrpTwSolver`, `CvrpSolver`, `PfspSolver`, `GcpSolver`, `QapSolver`, `MaxSatSolver` (and `MaxSatSolver.from_maxcut`).
 
 Results are returned as freshly owned NumPy arrays. `Budget.work` is read-only: create a new budget to restart, or use `slice` and `absorb` to share a work limit. `MaxSatSolver.from_maxcut` requires distinct zero-based vertices and finite positive weights; integer inputs that would lose precision raise `ValueError`. For an edgeless `GcpSolver` graph, pass `[]` or an integer array of shape `(0, 2)`. Buffer, conversion and threading rules are in [docs/CONTRACTS.md](docs/CONTRACTS.md#python-bindings).
 
-The V8.2 and V8.3 engines (`ParallelIslandEngine`, `CovCmaEs`, `PowellPolisher`, noisy `BayesOpt`) are not exposed in Python yet.
+Combinatorial solvers take `islands=N`. By default the islands run one after the other and fixed-work runs are reproducible. Add `parallel=True` to run one thread per island (`ga::ParallelIslandEngine`): faster on several cores, but **not reproducible**, even with a fixed seed and work budget.
+
+`BrkgaProblem`, `LinkageTree` (GOMEA) and custom problems for `Engine` are C++ only.
 
 ---
 

@@ -16,7 +16,7 @@ extern "C" LIBGA_EXPORT_STAMP const char libga_v8_1_source_stamp[] =
 
 NB_MODULE(_libga, m) {
     m.doc() = "Lightweight nanobind C++17 Python bindings for libga";
-    m.attr("__version__") = "8.1.0";
+    m.attr("__version__") = LIBGA_PYTHON_VERSION;
     m.attr("__headers_digest__") = LIBGA_EMBEDDED_HEADERS_DIGEST;
     m.attr("__python_bindings_digest__") = LIBGA_EMBEDDED_BINDINGS_DIGEST;
     m.attr("__source_tree_digest__") = LIBGA_EMBEDDED_SOURCE_TREE_DIGEST;

@@ -24,9 +24,13 @@ static std::uint64_t cur_allocs() { return ga::alloc::current(); }
 
 #include "ga/core.hpp"
 #include "ga/real.hpp"
+#include "problems/cvrp.hpp"
+#include "problems/gcp.hpp"
 #include "problems/maxsat.hpp"
+#include "problems/pfsp.hpp"
 #include "problems/qap.hpp"
 #include "problems/tsp.hpp"
+#include "problems/vrptw.hpp"
 
 struct RotatedQuad {
     std::size_t n;
@@ -466,6 +470,86 @@ void test_parallel_island_adversarial() {
     std::cout << "  PASS\n";
 }
 
+// Every adapter the Python solvers can run with parallel=True shares one const problem between island threads.
+// The TSan job checks the sharing; every build checks the reported score against a fresh Workspace.
+template<class Problem>
+void check_parallel_islands(Problem const& problem) {
+    ga::ParallelIslandConfig cfg;
+    cfg.islands = 4;
+    cfg.migration_work = 200;
+    ga::ParallelIslandEngine<const Problem> pie(problem, 42, cfg);
+    for (int round = 0; round < 2; ++round) {
+        ga::Budget b(4000);
+        pie.run(b);
+        assert(b.work >= 4000);
+    }
+    assert(pie.has_best());
+    // Every island gets a reserved first slice. Accepted migrations are not asserted: islands that reach the same
+    // optimum reject each other's migrants as duplicates.
+    for (std::size_t m = 0; m < pie.island_count(); ++m) assert(pie.island(m).has_best());
+    auto ws = problem.make_workspace();
+    const auto fresh = problem.evaluate(pie.best(), ws);
+    assert(!(fresh < pie.best_score()) && !(pie.best_score() < fresh));
+}
+
+void test_parallel_island_all_problems() {
+    std::cout << "[G] ParallelIslandEngine on every combinatorial problem...\n";
+    std::mt19937_64 rng(321);
+    auto draw = [&](int lo, int hi) { return lo + int(rng() % std::uint64_t(hi - lo + 1)); };
+
+    std::vector<problems::Point> pts(40);
+    for (auto& p : pts) p = {double(draw(0, 1000)), double(draw(0, 1000))};
+    check_parallel_islands(problems::Tsp(pts, true));
+
+    std::vector<problems::CvrpCustomer> cvrp(24);
+    for (auto& c : cvrp) c = {double(draw(0, 100)), double(draw(0, 100)), draw(1, 9)};
+    problems::CvrpConfig pair_cfg;
+    pair_cfg.route_pair_swap_star = true;
+    check_parallel_islands(problems::Cvrp(50.0, 50.0, cvrp, 30, true));
+    check_parallel_islands(problems::Cvrp(50.0, 50.0, cvrp, 30, true, pair_cfg));
+
+    std::vector<problems::VrptwNode> vrptw(20);
+    for (auto& c : vrptw) c = {double(draw(0, 100)), double(draw(0, 100)), draw(1, 9), 0.0, 400.0, 5.0};
+    check_parallel_islands(problems::Vrptw({50.0, 50.0, 0, 0.0, 600.0, 0.0}, vrptw, 30, true));
+
+    std::vector<int> proc(20 * 5);
+    for (auto& p : proc) p = draw(1, 99);
+    check_parallel_islands(problems::Pfsp(20, 5, proc));
+
+    std::vector<std::pair<int, int>> edges;
+    for (int u = 0; u < 30; ++u)
+        for (int v = u + 1; v < 30; ++v)
+            if (draw(0, 2) == 0) edges.emplace_back(u, v);
+    check_parallel_islands(problems::Gcp(30, 4, edges));
+
+    std::vector<double> flow(12 * 12, 0.0), dist(12 * 12, 0.0);
+    for (int i = 0; i < 12; ++i)
+        for (int j = i + 1; j < 12; ++j) {
+            flow[i * 12 + j] = flow[j * 12 + i] = double(draw(0, 9));
+            dist[i * 12 + j] = dist[j * 12 + i] = double(draw(1, 9));
+        }
+    problems::QapConfig bls_cfg;
+    bls_cfg.bls_escapes = 2;
+    check_parallel_islands(problems::Qap(12, flow, dist));
+    check_parallel_islands(problems::Qap(12, flow, dist, bls_cfg));
+
+    std::vector<problems::WeightedClause> clauses;
+    for (int i = 0; i < 120; ++i) {
+        std::vector<int> lits;
+        while (lits.size() < 3) {
+            const int v = draw(1, 25);
+            if (std::none_of(lits.begin(), lits.end(), [&](int l) { return std::abs(l) == v; }))
+                lits.push_back(draw(0, 1) ? v : -v);
+        }
+        clauses.push_back(problems::WeightedClause::make_soft_int(draw(1, 9), lits));
+    }
+    problems::MaxSatConfig px_cfg;
+    px_cfg.px_exact_block_limit = 8;
+    check_parallel_islands(problems::MaxSat(25, clauses));
+    check_parallel_islands(problems::MaxSat(25, clauses, px_cfg));
+    std::cout << "  PASS\n";
+}
+
 int main() {
     test_powell_adversarial();
     test_covcma_adversarial();
@@ -473,6 +557,7 @@ int main() {
     test_qap_adversarial();
     test_tsp_sparse_alpha_adversarial();
     test_parallel_island_adversarial();
+    test_parallel_island_all_problems();
     std::cout << "All V8.2 adversarial checks passed.\n";
     return 0;
 }

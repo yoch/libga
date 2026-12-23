@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libga_python VERSION 8.1.0 LANGUAGES CXX)
+project(libga_python VERSION 9.1.0 LANGUAGES CXX)
 
 option(LIBGA_PYTHON_WERROR "Treat compiler warnings as errors in Python bindings" OFF)
 
@@ -101,6 +101,7 @@ nanobind_add_module(
 )
 
 target_compile_features(_libga PRIVATE cxx_std_17)
+target_compile_definitions(_libga PRIVATE "LIBGA_PYTHON_VERSION=\"${PROJECT_VERSION}\"")
 target_include_directories(_libga PRIVATE "${LIBGA_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src" "${LIBGA_GEN_DIR}")
 target_link_libraries(_libga PRIVATE Threads::Threads)
 
