@@ -2272,6 +2272,37 @@ static void v8_3_quality_tests() {
         CHECK(split.evaluations == 9 && split.gp_fits == 2);
         CHECK(split.gp_fitted_size() == 9 && split.samples_since_fit() == 0);
 
+        // A deadline that cancels a refit leaves no usable model: a lucky draw must still not become the incumbent.
+        // The hook runs inside evaluate(), then waits for the deadline so that run() cannot refit before returning.
+        struct Interrupted {
+            ga::surrogate::BayesOpt<Interrupted>* engine = nullptr;
+            ga::Budget::Clock::time_point deadline{};
+            bool fired = false;
+            std::size_t size() const noexcept { return 4; }
+            double lower(std::size_t) const noexcept { return -3.0; }
+            double upper(std::size_t) const noexcept { return 3.0; }
+            double evaluate(ga::View<const double> x) {
+                double s = 0.0;
+                for (std::size_t i = 0; i < 4; ++i) s += x[i] * x[i];
+                if (!engine) return s;
+                ga::surrogate::detail::GpTestAccessor::cancel_engine_fit(*engine);
+                std::this_thread::sleep_until(deadline + std::chrono::milliseconds(1));
+                fired = true;
+                return -1000.0;
+            }
+        } inter;
+        ga::surrogate::BayesOpt<Interrupted> cut(inter, 5, every);
+        ga::Budget before(30);
+        cut.run(before);
+        inter.engine = &cut;
+        while (!inter.fired) {
+            const auto now = ga::Budget::Clock::now();
+            inter.deadline = now + std::chrono::milliseconds(20);
+            ga::Budget slice(now, 0.02);
+            cut.run(slice);
+        }
+        CHECK(!cut.gp_ready() && cut.best_score() >= 0.0);
+
         // Maximize objective direction
         struct NoisyNegSphere {
             ga::Random nrng{888};
