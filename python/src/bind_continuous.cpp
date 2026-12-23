@@ -350,6 +350,12 @@ struct PyBatchBayesOpt : DualEngineHolder<ga::surrogate::BatchBayesOpt, PyContin
         return make_2d_f64(buf.data(), got, d);
     }
 
+    bool refresh_incumbent() {
+        ScopedBusyGuard g_opt(busy, kOptBusyMsg);
+        nb::gil_scoped_release rel;
+        return visit([](auto& e) { return e.refresh_incumbent(); });
+    }
+
     void cancel_ask() {
         ScopedBusyGuard g_opt(busy, kOptBusyMsg);
         visit([](auto& e) { e.cancel_ask(); });
@@ -686,7 +692,8 @@ void bind_continuous(nb::module_& m) {
         .def_rw("diversity_mode", &ga::surrogate::BatchBayesOptConfig::diversity_mode)
         .def_rw("ard_refit_interval", &ga::surrogate::BatchBayesOptConfig::ard_refit_interval)
         .def_rw("max_in_flight", &ga::surrogate::BatchBayesOptConfig::max_in_flight)
-        .def_rw("persistent_worker_pool", &ga::surrogate::BatchBayesOptConfig::persistent_worker_pool);
+        .def_rw("persistent_worker_pool", &ga::surrogate::BatchBayesOptConfig::persistent_worker_pool)
+        .def_rw("noisy_observations", &ga::surrogate::BatchBayesOptConfig::noisy_observations);
 
     nb::class_<ga::MoeadConfig>(m, "MoeadConfig")
         .def(nb::init<>())
@@ -1055,6 +1062,9 @@ void bind_continuous(nb::module_& m) {
         .def("shutdown_pool", &PyBatchBayesOpt::shutdown_pool)
         .def("ask", &PyBatchBayesOpt::ask, nb::arg("k") = nb::none(), nb::arg("budget") = nb::none())
         .def("cancel_ask", &PyBatchBayesOpt::cancel_ask)
+        .def("refresh_incumbent", &PyBatchBayesOpt::refresh_incumbent,
+             "With config.noisy_observations: make best / best_score account for every observation received so far. "
+             "Call it after the last tell() or after a timed run. Costs one model fit and never changes later proposals.")
         .def("ask_async", &PyBatchBayesOpt::ask_async, nb::arg("budget") = nb::none())
         .def("ask_async_batch", &PyBatchBayesOpt::ask_async_batch, nb::arg("k"), nb::arg("budget") = nb::none())
         .def("try_tell", &PyBatchBayesOpt::try_tell, nb::arg("token"), nb::arg("score"))

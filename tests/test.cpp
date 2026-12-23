@@ -18,7 +18,9 @@
 #include "problems/vrptw.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <set>
@@ -2286,6 +2288,234 @@ static void v8_3_quality_tests() {
         ga::Budget bmax(40);
         omax.run(bmax);
         CHECK(omax.has_best() && std::isfinite(omax.best_score()));
+    }
+
+    // 2b. BatchBayesOptConfig::noisy_observations across run / run_parallel / ask-tell / async
+    {
+        // The noise is a pure function of the point: evaluate() stays const and thread-safe, and every mode sees the same values.
+        struct NoisyBowl {
+            double sigma;
+            std::size_t size() const noexcept { return 5; }
+            double lower(std::size_t) const noexcept { return -3.0; }
+            double upper(std::size_t) const noexcept { return 3.0; }
+            double true_eval(ga::View<const double> x) const noexcept {
+                double s = 0.0;
+                for (std::size_t i = 0; i < 5; ++i) { const double d = x[i] - 0.5; s += d * d; }
+                return s;
+            }
+            double evaluate(ga::View<const double> x) const noexcept {
+                std::uint64_t h = 14695981039346656037ULL;
+                for (std::size_t i = 0; i < 5; ++i) {
+                    std::uint64_t u = 0;
+                    std::memcpy(&u, &x[i], sizeof(u));
+                    h = (h ^ u) * 1099511628211ULL;
+                }
+                return true_eval(x) + sigma * ga::Random(h).normal();
+            }
+        };
+        using Batch = ga::surrogate::BatchBayesOpt<const NoisyBowl>;
+        const NoisyBowl prob{1.5};
+        const auto same_state = [](const Batch& a, const Batch& b) {
+            bool ok = a.evaluations == b.evaluations && a.best_score() == b.best_score() && a.trust_radius() == b.trust_radius();
+            for (std::size_t d = 0; d < 5; ++d) ok = ok && a.best()[d] == b.best()[d];
+            return ok;
+        };
+        // Independent oracle: a model fitted from scratch on every observation. Needs ard_refit_interval == 1, so that
+        // the engine's lengthscales do not depend on its fit history either.
+        const auto oracle = [&](std::vector<double> const& xs, std::vector<double> const& ys) {
+            ga::surrogate::RankGpModel gp(5, {112, ga::surrogate::TargetTransform::rank_normal, 1.0, 0.15, true, 1});
+            gp.reset(prob);
+            for (std::size_t i = 0; i < ys.size(); ++i) gp.add_sample({xs.data() + 5 * i, 5}, ys[i]);
+            CHECK(gp.fit());
+            return gp.best_posterior_oriented_y();
+        };
+
+        CHECK(!ga::surrogate::BatchBayesOptConfig{}.noisy_observations);
+        for (const auto mode : {ga::surrogate::BatchDiversityMode::prior_kernel, ga::surrogate::BatchDiversityMode::posterior_schur}) {
+            ga::surrogate::BatchBayesOptConfig cfg{};
+            cfg.batch_size = 4;
+            cfg.max_in_flight = 5;
+            cfg.diversity_mode = mode;
+            cfg.noisy_observations = true;
+            cfg.ard_refit_interval = 1;
+
+            // One run, a run split inside batches, and a parallel run: same incumbent, no allocation in run().
+            Batch full(prob, 42, cfg), split(prob, 42, cfg), par(prob, 42, cfg);
+            const auto a0 = ga::alloc::current();
+            ga::Budget bfull(51);
+            full.run(bfull);
+            CHECK(ga::alloc::current() == a0);
+            for (std::uint64_t w : {3, 6, 0, 14, 1, 1, 26}) { ga::Budget b(w); split.run(b); }
+            ga::Budget bpar(51);
+            par.run_parallel(bpar, 3);
+            CHECK(same_state(full, split) && same_state(full, par));
+            CHECK(full.has_pending_internal()); // 51 ends inside a batch: the oracle below covers that case
+
+            // The same campaign through Ask/Tell. `eager` refreshes after every tell(), `plain` only once in even rounds:
+            // that never changes the proposals. A separate trust-region model checks which batches count as progress.
+            Batch plain(prob, 42, cfg), eager(prob, 42, cfg);
+            std::vector<double> xs, ys, xa(20), xb(20);
+            double radius = cfg.init_trust_radius;
+            int succ = 0, fail = 0, lower_draws = 0;
+            for (int r = 0; r < 13; ++r) {
+                CHECK(plain.ask({xa.data(), 20}, 4) == 4 && eager.ask({xb.data(), 20}, 4) == 4 && xa == xb);
+                const bool from_lhs = r < 3; // 12 initial samples
+                CHECK(plain.gp_ready() == !from_lhs);
+                // ask() has just refitted the model: best() follows it, even after an older refresh.
+                if (!from_lhs) CHECK(plain.best_score() == oracle(xs, ys) && eager.best_score() == plain.best_score());
+                const double target = plain.best_score();
+                bool beaten = false;
+                for (std::size_t i = 0; i < 4; ++i) {
+                    ga::View<const double> xi{xa.data() + 5 * i, 5};
+                    const double y = prob.evaluate(xi);
+                    xs.insert(xs.end(), xi.data, xi.data + 5);
+                    ys.push_back(y);
+                    const double before = plain.best_score();
+                    plain.tell(xi, y);
+                    eager.tell(xi, y);
+                    if (!from_lhs) {
+                        CHECK(plain.best_score() == before); // a lucky draw alone does not move the incumbent
+                        beaten = beaten || y < target;
+                        lower_draws += y < target;
+                    }
+                    if (r % 2 == 0 && i == 0) CHECK(plain.refresh_incumbent());
+                    CHECK(eager.refresh_incumbent());
+                    if (ys.size() >= 4) CHECK(eager.best_score() == oracle(xs, ys));
+                    if (ys.size() == 51) CHECK(same_state(full, eager)); // run() refreshed by itself, inside a batch
+                }
+                if (from_lhs) continue;
+                if (beaten) {
+                    fail = 0;
+                    if (++succ == 2) { radius = std::min(cfg.max_trust_radius, radius * 1.5); succ = 0; }
+                } else {
+                    succ = 0;
+                    if (++fail == 2) { radius *= 0.5; fail = 0; }
+                }
+                CHECK(plain.trust_radius() == radius && eager.trust_radius() == radius);
+            }
+            CHECK(lower_draws > 0);
+            const auto a1 = ga::alloc::current();
+            CHECK(plain.refresh_incumbent());
+            CHECK(ga::alloc::current() == a1);
+            CHECK(same_state(plain, eager));
+
+            // Async, out of order, with proposals still in flight during the refresh.
+            Batch async(prob, 9, cfg);
+            std::vector<std::pair<ga::surrogate::ProposalToken, std::vector<double>>> flying;
+            xs.clear();
+            ys.clear();
+            for (int i = 0; i < 40; ++i) {
+                while (async.async_available_slots() > 0) {
+                    std::vector<double> x(5);
+                    const auto tok = async.ask_async({x.data(), 5});
+                    CHECK(tok.valid());
+                    flying.push_back({tok, x});
+                }
+                const auto it = flying.begin() + (i * 7) % static_cast<int>(flying.size());
+                xs.insert(xs.end(), it->second.begin(), it->second.end());
+                ys.push_back(prob.evaluate({it->second.data(), 5}));
+                async.tell(it->first, ys.back());
+                flying.erase(it);
+            }
+            CHECK(async.async_in_flight() == 4 && async.refresh_incumbent());
+            CHECK(async.best_score() == oracle(xs, ys));
+
+            // A new lowest observation does not become the incumbent by itself, only through a model fit; in the default mode it does.
+            const std::vector<double> bad(5, -2.9);
+            const double lucky = *std::min_element(ys.begin(), ys.end()) - 0.5;
+            async.cancel_all_async();
+            async.tell({bad.data(), 5}, lucky);
+            CHECK(async.best_score() != lucky);
+            xs.insert(xs.end(), bad.begin(), bad.end());
+            ys.push_back(lucky);
+            CHECK(async.refresh_incumbent() && async.best_score() == oracle(xs, ys));
+            auto dcfg = cfg;
+            dcfg.noisy_observations = false;
+            Batch det(prob, 42, dcfg);
+            ga::Budget bdet(52); // ends on a batch boundary: tell() is refused inside an internal batch
+            det.run(bdet);
+            det.tell({bad.data(), 5}, -100.0);
+            CHECK(det.refresh_incumbent() && det.best_score() == -100.0);
+        }
+
+        // Too few observations for a model: the best one. Then replicates of two points: the better mean wins, not the best draw.
+        {
+            ga::surrogate::BatchBayesOptConfig cfg{};
+            cfg.noisy_observations = true;
+            Batch opt(prob, 3, cfg);
+            CHECK(!opt.refresh_incumbent());
+            const std::vector<double> good(5, 0.5), poor(5, -2.0);
+            opt.tell({poor.data(), 5}, 0.0);
+            CHECK(opt.refresh_incumbent() && opt.best_score() == 0.0);
+            for (double y : {5.0, 6.0, 7.0, 8.0}) opt.tell({poor.data(), 5}, y);
+            for (double y : {1.0, 1.5, 2.0, 2.5, 3.0}) opt.tell({good.data(), 5}, y);
+            CHECK(opt.best_score() == 0.0);
+            CHECK(opt.refresh_incumbent());
+            for (std::size_t d = 0; d < 5; ++d) CHECK(std::abs(opt.best()[d] - 0.5) < 1e-12);
+        }
+
+        // Timed runs do not fit past the deadline, but can be refreshed afterwards.
+        {
+            ga::surrogate::BatchBayesOptConfig cfg{};
+            cfg.noisy_observations = true;
+            Batch opt(prob, 4, cfg);
+            ga::Budget timed(std::chrono::steady_clock::now(), 0.02);
+            opt.run(timed);
+            CHECK(opt.refresh_incumbent() && std::isfinite(opt.best_score()));
+        }
+
+        // The point of the option: closer to the true optimum than the default under strong noise, in both directions.
+        {
+            struct NegBowl {
+                NoisyBowl b;
+                std::size_t size() const noexcept { return 5; }
+                double lower(std::size_t d) const noexcept { return b.lower(d); }
+                double upper(std::size_t d) const noexcept { return b.upper(d); }
+                double evaluate(ga::View<const double> x) const noexcept { return -b.evaluate(x); }
+            } neg{prob};
+            double noisy = 0.0, plain = 0.0;
+            for (std::uint64_t seed = 1; seed <= 12; ++seed) {
+                ga::surrogate::BatchBayesOptConfig cfg{};
+                Batch d(prob, seed, cfg);
+                cfg.noisy_observations = true;
+                Batch n(prob, seed, cfg);
+                ga::surrogate::BatchBayesOpt<const NegBowl, ga::Objective::maximize> m(neg, seed, cfg);
+                ga::Budget b1(80), b2(80), b3(80);
+                d.run(b1);
+                n.run(b2);
+                m.run(b3);
+                plain += prob.true_eval(d.best());
+                noisy += prob.true_eval(n.best());
+                CHECK(m.best_score() == -n.best_score()); // mirrored objective, same search
+            }
+            CHECK(noisy < 0.8 * plain);
+        }
+
+        // Expected improvement must be measured from the best posterior mean. Against the lowest warped observation, which
+        // the smoothed model never reaches, the search stalls: 40 blocks of 12 seeds averaged 3.3-4.4 here, against 4.3-5.5.
+        {
+            struct Ackley10 {
+                std::size_t size() const noexcept { return 10; }
+                double lower(std::size_t) const noexcept { return -7.0; }
+                double upper(std::size_t) const noexcept { return 13.0; }
+                double evaluate(ga::View<const double> x) const noexcept {
+                    double a = 0.0, b = 0.0;
+                    for (std::size_t i = 0; i < 10; ++i) { a += x[i] * x[i]; b += std::cos(2.0 * std::acos(-1.0) * x[i]); }
+                    return 20.0 + std::exp(1.0) - 20.0 * std::exp(-0.2 * std::sqrt(a / 10.0)) - std::exp(b / 10.0);
+                }
+            };
+            const Ackley10 ackley;
+            double mean = 0.0;
+            for (std::uint64_t seed = 1; seed <= 24; ++seed) {
+                ga::surrogate::BatchBayesOptConfig cfg{};
+                cfg.noisy_observations = true;
+                ga::surrogate::BatchBayesOpt<const Ackley10> opt(ackley, seed, cfg);
+                ga::Budget b(150);
+                opt.run(b);
+                mean += ackley.evaluate(opt.best()) / 24.0;
+            }
+            CHECK(mean < 4.3);
+        }
     }
 
     // 3. Tsp::build_sparse_alpha_candidates inter-cluster portal bridging & extreme coordinate safety

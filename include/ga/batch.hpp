@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -78,6 +79,7 @@ struct BatchBayesOptConfig {
     std::size_t ard_refit_interval = 16;    // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
     std::size_t max_in_flight = 0;          // 0 => defaults to batch_size (maximum concurrent async proposals, 1..256)
     bool persistent_worker_pool = true;     // Retain BatchWorkerPool across run_parallel() calls (lazy init; shutdown_pool() releases early)
+    bool noisy_observations = false;        // Opt-in: GP-denoised incumbent, trust-region center & plug-in noisy EI (see refresh_incumbent())
 };
 
 namespace detail {
@@ -1073,6 +1075,13 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     std::vector<std::size_t> lhs_perm_, lhs_retry_, wave_slots_, busy_order_;
     std::vector<double> lhs_grid_;
     double best_score_;
+    // noisy_observations only: scratch copy of gp_ fitted by refresh_incumbent(), and the incumbent it found. The search
+    // never reads them, so refreshing cannot change the trajectory. The next successful fit of gp_ supersedes them.
+    std::optional<RankGpModel> report_gp_;
+    std::vector<double> report_best_;
+    double report_score_ = 0.0;
+    std::uint64_t report_evaluations_ = 0; // Value of `evaluations` at the last refresh
+    bool report_valid_ = false;
     double tr_radius_ = 0.35;
     std::size_t succ_streak_ = 0, fail_streak_ = 0, fallback_pending_ = 0;
 
@@ -1101,6 +1110,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     bool async_tr_window_improved_ = false;
 
     bool lhs_built_ = false, has_best_ = false, improved_since_fit_ = false, fallback_next_step_ = false;
+    bool batch_improved_ = false; // An observation of the current batch beat the incumbent (trust-region success in noisy mode)
     bool force_pre_publish_abort_once_ = false; // White-box deterministic test hook for B01 rollback verification
     int lcb_tiebreak_override_ = -1; // -1 => auto (true for posterior_schur, false for prior_kernel/none); 0/1 => D02/R2-C03 ablation
     // R2-B01: Opt-in per-commit ordered trajectory tracking (disabled by default: 0 allocs, 0 overhead in production;
@@ -1206,7 +1216,8 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         lhs_built_ = true;
     }
 
-    void commit_sample_validated(View<const double> x, double score) {
+    // Returns true when the observation beats the incumbent.
+    bool commit_sample_validated(View<const double> x, double score) {
         ensure_lhs();
         gp_.add_sample(x, orient(score));
         ++evaluations;
@@ -1215,11 +1226,17 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             ++fallback_evals;
             fallback_next_step_ = false;
         }
-        if (!has_best_ || better(score, best_score_)) {
-            best_score_ = score;
-            copy(x, {best_.data(), n_});
-            has_best_ = true;
+        const bool improved = !has_best_ || better(score, best_score_);
+        if (improved) {
+            // Noisy mode: once a model is fitted, one lucky draw does not replace the incumbent. It still counts as
+            // trust-region progress and requests a refit, which then picks the point of best posterior mean.
+            if (!cfg_.noisy_observations || !gp_.ready()) {
+                best_score_ = score;
+                copy(x, {best_.data(), n_});
+                has_best_ = true;
+            }
             improved_since_fit_ = true;
+            batch_improved_ = true;
         }
         if (track_commit_order_) {
             auto fnv = [](std::uint64_t h, std::uint64_t v) noexcept -> std::uint64_t {
@@ -1241,6 +1258,20 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             }
             ++commit_order_count_;
         }
+        return improved;
+    }
+
+    // Reads the archived point of best posterior mean and its observed score from a fitted model.
+    static bool read_posterior_incumbent(const RankGpModel& gp, std::vector<double>& x_out, double& score_out) {
+        if (!gp.best_posterior_point({x_out.data(), x_out.size()})) return false;
+        score_out = orient(gp.best_posterior_oriented_y());
+        return true;
+    }
+
+    // Like BayesOpt, fixed-work runs report an incumbent that accounts for their last evaluations; timed runs do not
+    // start a fit past their deadline.
+    void refresh_after_run(const Budget& budget) {
+        if (cfg_.noisy_observations && !budget.is_timed()) (void)refresh_incumbent();
     }
 
     // LHS retry queue conservation invariant (A04):
@@ -1304,7 +1335,8 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     }
 
     void finish_batch(bool had_best_before, double prev_best, bool from_lhs) noexcept {
-        const bool improved = !had_best_before || better(best_score_, prev_best);
+        const bool improved = cfg_.noisy_observations ? batch_improved_
+                                                      : (!had_best_before || better(best_score_, prev_best));
         finish_batch_improved(improved, from_lhs);
     }
 
@@ -1390,6 +1422,10 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
             if (fst == FitStatus::success) {
                 ++gp_fits;
                 improved_since_fit_ = false;
+                if (cfg_.noisy_observations && read_posterior_incumbent(gp_, best_, best_score_)) {
+                    has_best_ = true;
+                    report_valid_ = false;
+                }
             } else if (fst == FitStatus::cancelled) {
                 fallback_next_step_ = true;
                 ++gp_fit_aborts;
@@ -1418,7 +1454,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         const std::size_t m_fit = gp_.fitted_size();
         const bool timed = (budget != nullptr && budget->is_timed());
         const std::size_t tile_cap = RankGpModel::adaptive_tile_cap(m_fit, timed);
-        const double y_min_w = gp_.y_min_warped();
+        const double y_min_w = cfg_.noisy_observations ? gp_.best_posterior_mean() : gp_.y_min_warped();
         const bool lexicographic_lcb_tiebreak = (lcb_tiebreak_override_ >= 0)
             ? (lcb_tiebreak_override_ != 0)
             : use_schur;
@@ -1993,6 +2029,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                 pending_had_best_ = has_best_;
                 pending_prev_best_ = best_score_;
                 pending_from_lhs_ = from_lhs;
+                batch_improved_ = false;
                 std::fill(batch_valid_.begin(), batch_valid_.begin() + k, 0);
             }
 
@@ -2115,7 +2152,8 @@ public:
         init_n_(cfg.init_samples ? cfg.init_samples
                                  : std::min<std::size_t>(40, std::max<std::size_t>(8, 2 * std::min<std::size_t>(problem.size(), 20) + 2))),
         gp_(std::max<std::size_t>(1, problem.size()),
-            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0, 1e-5, true, cfg.ard_refit_interval}),
+            SurrogateConfig{cfg.max_archive, TargetTransform::rank_normal, 1.0,
+                            cfg.noisy_observations ? 0.15 : 1e-5, true, cfg.ard_refit_interval}),
         q_scratch_(gp_.make_query_scratch()),
         block_q_(gp_.make_block_scratch()),
         tr_radius_(cfg.init_trust_radius) {
@@ -2158,6 +2196,10 @@ public:
         batch_valid_.assign(q_, 0);
         wave_slots_.assign(q_, 0);
         best_.assign(n_, 0.0);
+        if (cfg_.noisy_observations) {
+            report_gp_.emplace(gp_);
+            report_best_.assign(n_, 0.0);
+        }
         lhs_perm_.assign(init_n_, 0);
         lhs_is_dup_.assign(init_n_, 0);
         lhs_retry_.reserve(schur_q_);
@@ -2390,17 +2432,13 @@ public:
         --async_in_flight_;
         record_retired_token(tok, AsyncTokenState::completed);
 
-        const bool had_best_before = has_best_;
-        const double prev_best = best_score_;
-        commit_sample_validated(View<const double>{async_slot_x_.data() + std::size_t(tok.slot) * n_, n_}, score);
+        const bool improved = commit_sample_validated(View<const double>{async_slot_x_.data() + std::size_t(tok.slot) * n_, n_}, score);
         ++external_observations;
         ++async_completions;
         if (slot_is_fb) ++fallback_evals;
 
         if (!slot_from_lhs) {
-            if (!had_best_before || better(best_score_, prev_best)) {
-                async_tr_window_improved_ = true;
-            }
+            if (improved) async_tr_window_improved_ = true;
             ++async_tr_window_count_;
             if (async_tr_window_count_ >= q_) {
                 finish_batch_improved(async_tr_window_improved_, false);
@@ -2511,6 +2549,7 @@ public:
             ext_lhs_from_retry_cnt_ = from_retry_cnt;
             ext_had_best_ = had_b;
             ext_prev_best_ = prev_b;
+            batch_improved_ = false;
         }
         return got;
     }
@@ -2621,6 +2660,12 @@ public:
     // new budget ticks; resets any leftover partial async TR window ONLY when internal work is actually
     // undertaken — zero-work no-op calls such as run(Budget(0)) with evaluations > 0 preserve it, A02/R2-E01).
     void run(Budget& budget) {
+        run_sequential(budget);
+        refresh_after_run(budget);
+    }
+
+private:
+    void run_sequential(Budget& budget) {
         if (ext_active_)
             throw std::logic_error("BatchBayesOpt::run cannot be called while an external ask() batch is active");
         if (has_active_async())
@@ -2639,6 +2684,7 @@ public:
                 pending_had_best_ = has_best_;
                 pending_prev_best_ = best_score_;
                 pending_from_lhs_ = from_lhs;
+                batch_improved_ = false;
                 std::fill(batch_valid_.begin(), batch_valid_.begin() + k, 0);
             }
 
@@ -2686,6 +2732,7 @@ public:
         }
     }
 
+public:
     // Parallel batch execution using a persistent reusable worker pool (requires thread-safe reentrant const Problem::evaluate).
     // - Commits worker scores in strict deterministic slot order 0..k-1 and preserves pending batches across work splits:
     //   produces BIT-FOR-BIT IDENTICAL ordered commit trajectories to run(Budget(work)) across any num_threads >= 1!
@@ -2712,7 +2759,10 @@ public:
         budget.reset_poll();
         ensure_lhs();
         drain_valid_internal_prefix();
-        if (budget.stopped() && evaluations > 0) return; // R2-E01: zero-work no-op preserves partial async TR window & spawns no pool
+        if (budget.stopped() && evaluations > 0) { // R2-E01: zero-work no-op preserves partial async TR window & spawns no pool
+            refresh_after_run(budget);
+            return;
+        }
         const std::size_t effective_threads = std::min(num_threads, q_);
         const std::size_t n_workers = effective_threads - 1;
         if (cfg_.persistent_worker_pool) {
@@ -2730,6 +2780,23 @@ public:
             ++pool_spawns;
             run_parallel_with_pool(budget, effective_threads, local_pool);
         }
+        refresh_after_run(budget);
+    }
+
+    // noisy_observations only: makes best() / best_score() account for every observation received so far, including an
+    // unfinished batch. run() and run_parallel() already do this at the end of a fixed-work budget; call it after the
+    // last tell() of an Ask/Tell campaign or after a timed run. Costs at most one GP fit (on a private copy of the model),
+    // no evaluation, no random draw and no allocation, and never changes later proposals; proposals may be in flight.
+    // Returns whether best() is up to date. Without noisy_observations, best() always is, and this does nothing.
+    bool refresh_incumbent() {
+        if (!cfg_.noisy_observations || gp_.fresh()) return has_best_;
+        if (gp_.size() < 4) return has_best_; // Too few points for a model: best observation
+        if (report_valid_ && report_evaluations_ == evaluations) return true;
+        *report_gp_ = gp_;
+        if (!report_gp_->fit() || !read_posterior_incumbent(*report_gp_, report_best_, report_score_)) return false;
+        report_valid_ = true;
+        report_evaluations_ = evaluations;
+        return true;
     }
 
     bool has_best() const noexcept { return has_best_; }
@@ -2743,8 +2810,10 @@ public:
     std::uint64_t gp_incremental_fits() const noexcept { return gp_.incremental_fits(); }
     std::uint64_t gp_noop_fits() const noexcept { return gp_.noop_fits(); }
     std::uint64_t gp_ard_refits() const noexcept { return gp_.ard_refits(); }
-    View<const double> best() const noexcept { return {best_.data(), n_}; }
-    double best_score() const noexcept { return best_score_; }
+    // With noisy_observations: the archived point of best posterior mean at the last model fit, and its observed score
+    // (which may be worse than the best raw observation). Before the first fit: the best observation.
+    View<const double> best() const noexcept { return {report_valid_ ? report_best_.data() : best_.data(), n_}; }
+    double best_score() const noexcept { return report_valid_ ? report_score_ : best_score_; }
 };
 
 namespace detail {
@@ -2869,6 +2938,7 @@ struct BatchTestAccessor {
         h = fnv(h, opt.fail_streak_);
         h = fnv(h, opt.async_tr_window_count_);
         h = fnv(h, opt.async_tr_window_improved_ ? 1ULL : 0ULL);
+        h = fnv(h, (opt.cfg_.noisy_observations && opt.batch_improved_) ? 1ULL : 0ULL);
         for (std::size_t d = 0; d < opt.n_; ++d) h = fnv(h, dbl_bits(opt.best_[d]));
         // LHS cursor & retry queue
         h = fnv(h, opt.lhs_built_ ? 1ULL : 0ULL);

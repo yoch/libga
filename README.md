@@ -61,7 +61,7 @@ All engines live in `include/ga/`.
 | Local refinement of a good continuous point (warm start from any engine) | `ga::real::PowellPolisher` (V8.2) | [`include/ga/real.hpp`](include/ga/real.hpp) |
 | Combinatorial optimization via a `[0, 1]^n` random-key decoder | `ga::real::BrkgaProblem` (+ `ga::Engine`) | [`include/ga/real.hpp`](include/ga/real.hpp) |
 | **Expensive** continuous black-box functions (tight budgets: 50–500 real evaluations) | `SurrogateSepCmaEs`, `SurrogateLShade`, or `BayesOpt` | [`include/ga/surrogate.hpp`](include/ga/surrogate.hpp) |
-| Same, with **noisy** measurements (simulation, experiments) | `BayesOpt` with `BayesOptConfig::noisy_observations = true` (V8.3) | [`include/ga/surrogate.hpp`](include/ga/surrogate.hpp) |
+| Same, with **noisy** measurements (simulation, experiments) | `BayesOpt` with `BayesOptConfig::noisy_observations = true` (V8.3); in parallel, `BatchBayesOpt` with the same option (V9.2, [when it helps](benchmarks/v9_2/README.md)) | [`include/ga/surrogate.hpp`](include/ga/surrogate.hpp), [`include/ga/batch.hpp`](include/ga/batch.hpp) |
 | **Parallel** expensive black-box optimization (multi-core / Ask-Tell clusters) | `ga::surrogate::BatchBayesOpt` (`q`-BO) | [`include/ga/batch.hpp`](include/ga/batch.hpp) |
 | **Constrained** continuous black-box optimization ($g_k(x) \le 0$) | `ConstrainedBayesOpt` (SCBO) or `ConstrainedLShade` (Deb) | [`include/ga/constrained.hpp`](include/ga/constrained.hpp) |
 | Multiple competing objectives (cheap budgets: thousands of evals) | `ga::MoeaD` (MOEA/D-DE) | [`include/ga/moqd.hpp`](include/ga/moqd.hpp) |
@@ -265,6 +265,9 @@ tok, x = opt.ask_async()
 if tok:
     opt.try_tell(tok, float(np.sum((x - 0.3) ** 2)))
 
+# With noisy measurements, set cfg.noisy_observations = True, and call opt.refresh_incumbent()
+# after the last tell so that opt.best accounts for it.
+
 # 3. Pure-C++ GIL-released Euclidean TSP (runs concurrently across Python threads)
 coords = np.random.default_rng(1).uniform(0.0, 1000.0, size=(200, 2))
 tsp = libga.TspSolver(coords, seed=1, islands=3)
@@ -382,7 +385,7 @@ python/         Opt-in nanobind C++17 Python bindings, CMakeLists.txt, libga pac
 apps/           11 CLI executables
 examples/       Self-contained compiled usage examples (e.g., async_coordinator.cpp)
 tests/          C++ suites (correctness, audit oracles, multi-TU), CLI validator, and integrity mutation tests
-benchmarks/     Frozen corpora, evaluation/reporting scripts, V1–V9.1 artifacts, and the realistic comparison suite
+benchmarks/     Frozen corpora, evaluation/reporting scripts, V1–V9.2 artifacts, and the realistic comparison suite
 docs/           Detailed benchmark reports (V1–V8.1)
 tools/          Single-file C++ bundle export & frozen historical report authenticator
 codingame/      Historical single-file TSP exports
@@ -397,6 +400,7 @@ codingame/      Historical single-file TSP exports
 - [benchmarks/v8_2_hard_quality/](benchmarks/v8_2_hard_quality/README.md): the hard, quality-first benchmark suite.
 - [benchmarks/realistic/](benchmarks/realistic/README.md): comparison against specialised solvers (LKH-3, PyVRP, BoTorch, pymoo, …).
 - [benchmarks/v9_0/](benchmarks/v9_0/README.md) and [benchmarks/v9_1/](benchmarks/v9_1/README.md): reviews and ablations of the V9 changes.
+- [benchmarks/v9_2/](benchmarks/v9_2/README.md): noisy observations in `BatchBayesOpt`, benchmark and ablation.
 - `docs/REPORT-*.md`: one detailed report per version (V1 to V8.1).
 
 ---
