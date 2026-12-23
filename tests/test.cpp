@@ -2430,6 +2430,15 @@ static void v8_3_quality_tests() {
             CHECK(ga::alloc::current() == a1);
             CHECK(same_state(plain, eager));
 
+            // A deadline that cancels a refit leaves no usable model: a lucky draw must still not become the incumbent.
+            CHECK(plain.ask({xa.data(), 20}, 4) == 4);
+            const double kept = plain.best_score();
+            ga::surrogate::detail::BatchTestAccessor::cancel_full_fit(plain);
+            CHECK(!plain.gp_ready());
+            plain.tell({xa.data(), 5}, -1000.0);
+            CHECK(plain.best_score() == kept);
+            plain.cancel_ask();
+
             // Async, out of order, with proposals still in flight during the refresh.
             Batch async(prob, 9, cfg);
             std::vector<std::pair<ga::surrogate::ProposalToken, std::vector<double>>> flying;

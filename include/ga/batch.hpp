@@ -79,7 +79,7 @@ struct BatchBayesOptConfig {
     std::size_t ard_refit_interval = 16;    // Hold ARD lengthscales up to K samples for O(M^2) incremental Cholesky appends
     std::size_t max_in_flight = 0;          // 0 => defaults to batch_size (maximum concurrent async proposals, 1..256)
     bool persistent_worker_pool = true;     // Retain BatchWorkerPool across run_parallel() calls (lazy init; shutdown_pool() releases early)
-    bool noisy_observations = false;        // Opt-in: GP-denoised incumbent, trust-region center & plug-in noisy EI (see refresh_incumbent())
+    bool noisy_observations = false;        // Opt-in: GP-denoised incumbent, trust-region center & plug-in noisy EI (see refresh_incumbent()); set max_archive >= planned evaluations
 };
 
 namespace detail {
@@ -1110,6 +1110,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     bool async_tr_window_improved_ = false;
 
     bool lhs_built_ = false, has_best_ = false, improved_since_fit_ = false, fallback_next_step_ = false;
+    bool model_incumbent_ = false; // noisy_observations only: best_ comes from a fitted model
     bool batch_improved_ = false; // An observation of the current batch beat the incumbent (trust-region success in noisy mode)
     bool force_pre_publish_abort_once_ = false; // White-box deterministic test hook for B01 rollback verification
     int lcb_tiebreak_override_ = -1; // -1 => auto (true for posterior_schur, false for prior_kernel/none); 0/1 => D02/R2-C03 ablation
@@ -1228,9 +1229,10 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
         }
         const bool improved = !has_best_ || better(score, best_score_);
         if (improved) {
-            // Noisy mode: once a model is fitted, one lucky draw does not replace the incumbent. It still counts as
-            // trust-region progress and requests a refit, which then picks the point of best posterior mean.
-            if (!cfg_.noisy_observations || !gp_.ready()) {
+            // Noisy mode: once a model has been fitted, one lucky draw does not replace the incumbent, even if a deadline
+            // has cancelled a later fit (gp_ not ready). It still counts as trust-region progress and requests a refit,
+            // which then picks the point of best posterior mean.
+            if (!cfg_.noisy_observations || !model_incumbent_) {
                 best_score_ = score;
                 copy(x, {best_.data(), n_});
                 has_best_ = true;
@@ -1424,6 +1426,7 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
                 improved_since_fit_ = false;
                 if (cfg_.noisy_observations && read_posterior_incumbent(gp_, best_, best_score_)) {
                     has_best_ = true;
+                    model_incumbent_ = true;
                     report_valid_ = false;
                 }
             } else if (fst == FitStatus::cancelled) {
@@ -2783,8 +2786,8 @@ public:
         refresh_after_run(budget);
     }
 
-    // noisy_observations only: makes best() / best_score() account for every observation received so far, including an
-    // unfinished batch. run() and run_parallel() already do this at the end of a fixed-work budget; call it after the
+    // noisy_observations only: makes best() / best_score() account for the latest observations, including an unfinished
+    // batch. The model holds at most max_archive observations: the best quarter by raw score and the most recent others. run() and run_parallel() already do this at the end of a fixed-work budget; call it after the
     // last tell() of an Ask/Tell campaign or after a timed run. Costs at most one GP fit (on a private copy of the model),
     // no evaluation, no random draw and no allocation, and never changes later proposals; proposals may be in flight.
     // Returns whether best() is up to date. Without noisy_observations, best() always is, and this does nothing.
@@ -2903,6 +2906,8 @@ struct BatchTestAccessor {
     static std::uint64_t commit_order_fp(const Opt& opt) noexcept { return opt.commit_order_fp_; }
     template<class Opt>
     static std::uint64_t commit_order_count(const Opt& opt) noexcept { return opt.commit_order_count_; }
+    template<class Opt>
+    static void cancel_full_fit(Opt& opt) noexcept { GpTestAccessor::cancel_full_fit(opt.gp_); }
     template<class Opt>
     static std::uint64_t raw_archive_fingerprint(const Opt& opt) noexcept {
         return GpTestAccessor::raw_archive_fingerprint(opt.gp_);

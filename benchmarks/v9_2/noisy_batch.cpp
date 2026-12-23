@@ -76,9 +76,11 @@ struct Case {
     BatchDiversityMode mode;
 };
 
+constexpr std::size_t default_archive = 112;
+
 enum Variant { batch_default, batch_noisy, batch_noisy_async, sequential_noisy, variants };
 
-double run(const Case& c, int variant, std::uint64_t seed) {
+double run(const Case& c, int variant, std::uint64_t seed, std::size_t archive = default_archive) {
     Problem p{c.n, c.f, c.sigma, ga::Random(seed * 7919 + 13)};
     ga::Budget budget(c.budget);
     if (variant == sequential_noisy) {
@@ -92,6 +94,7 @@ double run(const Case& c, int variant, std::uint64_t seed) {
     cfg.batch_size = c.q;
     cfg.diversity_mode = c.mode;
     cfg.noisy_observations = variant != batch_default;
+    cfg.max_archive = archive;
     BatchBayesOpt<Problem> opt(p, seed, cfg);
     if (variant != batch_noisy_async) {
         opt.run(budget);
@@ -114,6 +117,29 @@ double run(const Case& c, int variant, std::uint64_t seed) {
     return c.f(opt.best());
 }
 
+template<class F> std::vector<double> parallel_map(std::size_t count, std::size_t threads, F f) {
+    std::vector<double> out(count);
+    std::atomic<std::size_t> next{0};
+    std::vector<std::thread> pool;
+    for (std::size_t t = 0; t < threads; ++t) {
+        pool.emplace_back([&] { for (std::size_t i; (i = next++) < count;) out[i] = f(i); });
+    }
+    for (auto& t : pool) t.join();
+    return out;
+}
+
+double median(const double* r, std::size_t n) {
+    std::vector<double> z(r, r + n);
+    std::sort(z.begin(), z.end());
+    return 0.5 * (z[(n - 1) / 2] + z[n / 2]);
+}
+
+std::pair<std::size_t, std::size_t> wins(const double* a, const double* b, std::size_t n) {
+    std::pair<std::size_t, std::size_t> w{0, 0};
+    for (std::size_t i = 0; i < n; ++i) { w.first += a[i] < b[i]; w.second += a[i] > b[i]; }
+    return w;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -130,16 +156,9 @@ int main(int argc, char** argv) {
         {"Ackley-10", 10, ackley, 150, 0.0, 4, prior}, {"Ackley-10", 10, ackley, 150, 1.0, 4, prior},
         {"Ackley-10", 10, ackley, 150, 1.0, 8, prior}};
 
-    std::vector<double> regret(cases.size() * variants * seeds);
-    std::atomic<std::size_t> next{0};
-    std::vector<std::thread> pool;
-    for (std::size_t t = 0; t < threads; ++t) {
-        pool.emplace_back([&] {
-            for (std::size_t i; (i = next++) < regret.size();)
-                regret[i] = run(cases[i / (variants * seeds)], int(i / seeds % variants), i % seeds + 1);
-        });
-    }
-    for (auto& t : pool) t.join();
+    const std::vector<double> regret = parallel_map(cases.size() * variants * seeds, threads, [&](std::size_t i) {
+        return run(cases[i / (variants * seeds)], int(i / seeds % variants), i % seeds + 1);
+    });
 
     std::printf("Median regret on the noise-free function, %zu seeds. W/L: seeds won/lost against the default batch mode.\n\n", seeds);
     std::printf("| Problem | Evals | Noise | q | Diversity | Batch default | Batch noisy (W/L) | Batch noisy async (W/L) | Sequential noisy (W/L) |\n");
@@ -151,14 +170,32 @@ int main(int argc, char** argv) {
                     k.mode == schur ? "schur" : "prior");
         for (int v = 0; v < variants; ++v) {
             const double* r = base + std::size_t(v) * seeds;
-            std::size_t won = 0, lost = 0;
-            for (std::size_t s = 0; s < seeds; ++s) { won += r[s] < base[s]; lost += r[s] > base[s]; }
-            std::vector<double> z(r, r + seeds);
-            std::sort(z.begin(), z.end());
-            const double median = 0.5 * (z[(seeds - 1) / 2] + z[seeds / 2]);
-            if (v == batch_default) std::printf(" %.3f |", median);
-            else std::printf(" %.3f (%zu/%zu) |", median, won, lost);
+            const auto [won, lost] = wins(r, base, seeds);
+            if (v == batch_default) std::printf(" %.3f |", median(r, seeds));
+            else std::printf(" %.3f (%zu/%zu) |", median(r, seeds), won, lost);
         }
         std::printf("\n");
+    }
+
+    // Longer runs: the default archive of 112 observations against one that holds every evaluation.
+    std::vector<Case> longer;
+    for (const std::uint64_t budget : {300, 500}) {
+        longer.push_back({"Hartmann-6", 6, hartmann6, budget, 0.3, 4, prior});
+        longer.push_back({"Quadratic-8", 8, quadratic, budget, 2.0, 4, prior});
+        longer.push_back({"Ackley-10", 10, ackley, budget, 1.0, 4, prior});
+    }
+    const std::vector<double> kept = parallel_map(longer.size() * 3 * seeds, threads, [&](std::size_t i) {
+        const Case& c = longer[i / (3 * seeds)];
+        const std::size_t v = i / seeds % 3;
+        return run(c, v == 0 ? batch_default : batch_noisy, i % seeds + 1, v == 2 ? std::size_t(c.budget) : default_archive);
+    });
+    std::printf("\nLonger runs, q = 4. W/L: seeds won/lost by the full archive against the default one, both noisy.\n\n");
+    std::printf("| Problem | Evals | Noise | Batch default | Batch noisy, max_archive 112 | Batch noisy, max_archive = evals (W/L) |\n");
+    std::printf("|---|---:|---:|---:|---:|---:|\n");
+    for (std::size_t c = 0; c < longer.size(); ++c) {
+        const double* base = &kept[c * 3 * seeds];
+        const auto [won, lost] = wins(base + 2 * seeds, base + seeds, seeds);
+        std::printf("| %s | %llu | %g | %.3f | %.3f | %.3f (%zu/%zu) |\n", longer[c].name, static_cast<unsigned long long>(longer[c].budget),
+                    longer[c].sigma, median(base, seeds), median(base + seeds, seeds), median(base + 2 * seeds, seeds), won, lost);
     }
 }

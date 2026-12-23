@@ -265,8 +265,8 @@ tok, x = opt.ask_async()
 if tok:
     opt.try_tell(tok, float(np.sum((x - 0.3) ** 2)))
 
-# With noisy measurements, set cfg.noisy_observations = True, and call opt.refresh_incumbent()
-# after the last tell so that opt.best accounts for it.
+# With noisy measurements, set cfg.noisy_observations = True and cfg.max_archive to at least the planned
+# number of evaluations, and call opt.refresh_incumbent() after the last tell so that opt.best accounts for it.
 
 # 3. Pure-C++ GIL-released Euclidean TSP (runs concurrently across Python threads)
 coords = np.random.default_rng(1).uniform(0.0, 1000.0, size=(200, 2))

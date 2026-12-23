@@ -5,6 +5,7 @@
 - **Use it** when repeated evaluations of one point give different scores (simulation, timing, experiments).
 - **Leave it off** for deterministic objectives: it is clearly worse there (noise 0 in the table).
 - **When evaluations can run one at a time, prefer the noisy `BayesOpt`.** At equal evaluations it is usually as good or better. The batch mode is worth it when parallel evaluations save time.
+- **Set `max_archive` to at least the number of evaluations you plan** (the default is 112).
 - With Ask/Tell, call `refresh_incumbent()` after the last `tell()`.
 
 ## Results
@@ -30,9 +31,25 @@ Fixed evaluations, 500 paired seeds, additive Gaussian noise. Median regret of t
 - With noise and `q = 4`, the option wins 58–96% of the seeds in every row.
 - The gain shrinks with larger batches on Hartmann-6: at `q = 8`, 285 wins to 215, and none in the asynchronous mode (246 to 254).
 
+### Beyond 112 evaluations
+
+The model holds at most `max_archive` observations: the quarter with the lowest raw scores, and the most recent others. In noisy mode this drops useful evidence. Median regret, 500 paired seeds, `q = 4`, default diversity mode. W/L counts the seeds won and lost by the full archive against the default one.
+
+| Problem | Evals | Noise | Batch default | Batch noisy, max_archive 112 | Batch noisy, max_archive = evals (W/L) |
+|---|---:|---:|---:|---:|---:|
+| Hartmann-6 | 300 | 0.3 | 0.418 | 0.206 | 0.166 (328/171) |
+| Quadratic-8 | 300 | 2 | 2.850 | 1.612 | 0.983 (389/111) |
+| Ackley-10 | 300 | 1 | 8.364 | 4.325 | 4.038 (304/196) |
+| Hartmann-6 | 500 | 0.3 | 0.360 | 0.179 | 0.112 (362/138) |
+| Quadratic-8 | 500 | 2 | 2.586 | 1.421 | 0.704 (415/85) |
+| Ackley-10 | 500 | 1 | 6.843 | 3.950 | 3.592 (352/148) |
+
+- Even with the default archive, the noisy mode stays well ahead of the default batch mode.
+- The full archive costs more computation: about 0.2 s instead of 0.04 s for a whole 500-evaluation run in 6 dimensions (Apple M5 Pro, 12 runs at a time). That is negligible when evaluations are expensive.
+
 Limits: three synthetic functions and noise of constant variance. Heavy-tailed or point-dependent noise was not tested.
 
-Reproduce (about 5 CPU-minutes; the medians above come from Apple Silicon, AppleClang):
+Reproduce (about 15 CPU-minutes; the medians above come from Apple Silicon, AppleClang):
 
 ```bash
 c++ -std=c++17 -O3 -Iinclude -pthread benchmarks/v9_2/noisy_batch.cpp -o noisy_batch

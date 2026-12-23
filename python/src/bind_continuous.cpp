@@ -1063,7 +1063,8 @@ void bind_continuous(nb::module_& m) {
         .def("ask", &PyBatchBayesOpt::ask, nb::arg("k") = nb::none(), nb::arg("budget") = nb::none())
         .def("cancel_ask", &PyBatchBayesOpt::cancel_ask)
         .def("refresh_incumbent", &PyBatchBayesOpt::refresh_incumbent,
-             "With config.noisy_observations: make best / best_score account for every observation received so far. "
+             "With config.noisy_observations: make best / best_score account for the latest observations "
+             "(the model holds at most config.max_archive of them). "
              "Call it after the last tell() or after a timed run. Costs one model fit and never changes later proposals.")
         .def("ask_async", &PyBatchBayesOpt::ask_async, nb::arg("budget") = nb::none())
         .def("ask_async_batch", &PyBatchBayesOpt::ask_async_batch, nb::arg("k"), nb::arg("budget") = nb::none())
