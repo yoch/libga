@@ -133,7 +133,7 @@ jobs:
           cat > build/consumer/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.16)
           project(libga_consumer LANGUAGES CXX)
-          find_package(libga 9.1 CONFIG REQUIRED)
+          find_package(libga 9.2 CONFIG REQUIRED)
           add_executable(app main.cpp)
           target_link_libraries(app PRIVATE libga::libga)
           add_executable(legacy_app legacy.cpp)

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libga VERSION 9.1.0 LANGUAGES CXX)
+project(libga VERSION 9.2.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

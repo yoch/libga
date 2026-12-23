@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libga_python VERSION 9.1.0 LANGUAGES CXX)
+project(libga_python VERSION 9.2.0 LANGUAGES CXX)
 
 option(LIBGA_PYTHON_WERROR "Treat compiler warnings as errors in Python bindings" OFF)
 
