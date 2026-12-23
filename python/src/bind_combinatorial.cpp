@@ -25,51 +25,64 @@ static constexpr const char* kCombBusyMsg =
 static constexpr const char* kCombBudgetBusyMsg =
     "Budget is currently in use by another active solver call";
 
-// Reusable pure-C++ Engine / IslandEngine holder (releases GIL during construction & run(),
+// Reusable pure-C++ Engine / IslandEngine / ParallelIslandEngine holder (releases GIL during construction & run(),
 // snapshots mutable Config objects by value strictly under the GIL before any GIL release [R1-A02],
 // fail-fast concurrent-use guard, and 50 ms cooperative signal-check slicing on timed budgets).
-// Member declaration order guarantees engines are destroyed before `problem`.
+// Exactly one engine pointer is set. Member declaration order guarantees engines are destroyed before `problem`.
 template<class ProblemT>
 struct CombEngineHolder {
     std::unique_ptr<ProblemT> problem;
-    bool use_islands = false;
     mutable std::atomic<bool> busy{false};
     std::unique_ptr<ga::Engine<const ProblemT, ga::Objective::minimize>> eng;
     std::unique_ptr<ga::IslandEngine<const ProblemT, ga::Objective::minimize>> ieng;
+    std::unique_ptr<ga::ParallelIslandEngine<const ProblemT, ga::Objective::minimize>> peng;
 
     CombEngineHolder(std::unique_ptr<ProblemT> p, std::uint64_t seed,
                      ga::Config engine_cfg_copy,
                      std::size_t islands,
                      std::uint64_t migration_work,
-                     bool heterogeneous) :
-        problem(std::move(p)), use_islands(islands > 1) {
+                     bool heterogeneous,
+                     bool parallel) :
+        problem(std::move(p)) {
         if (islands == 0) throw std::invalid_argument("islands must be >= 1");
-        ga::IslandConfig icfg_copy;
-        if (use_islands) {
-            icfg_copy.islands = islands;
-            icfg_copy.migration_work = migration_work;
-            icfg_copy.base = engine_cfg_copy;
-            icfg_copy.heterogeneous = heterogeneous;
-        }
-        // Only private stack-local value copies (`engine_cfg_copy` / `icfg_copy`) are touched without the GIL!
+        // Only private stack-local value copies are touched without the GIL!
         nb::gil_scoped_release rel;
-        if (use_islands) {
-            ieng = std::make_unique<ga::IslandEngine<const ProblemT, ga::Objective::minimize>>(
-                *problem, seed, std::move(icfg_copy));
-        } else {
+        if (islands == 1) {
             eng = std::make_unique<ga::Engine<const ProblemT, ga::Objective::minimize>>(
                 *problem, seed, std::move(engine_cfg_copy));
+        } else if (parallel) {
+            ga::ParallelIslandConfig cfg;
+            cfg.islands = islands;
+            cfg.migration_work = migration_work;
+            cfg.base = engine_cfg_copy;
+            cfg.heterogeneous = heterogeneous;
+            peng = std::make_unique<ga::ParallelIslandEngine<const ProblemT, ga::Objective::minimize>>(
+                *problem, seed, std::move(cfg));
+        } else {
+            ga::IslandConfig cfg;
+            cfg.islands = islands;
+            cfg.migration_work = migration_work;
+            cfg.base = engine_cfg_copy;
+            cfg.heterogeneous = heterogeneous;
+            ieng = std::make_unique<ga::IslandEngine<const ProblemT, ga::Objective::minimize>>(
+                *problem, seed, std::move(cfg));
         }
+    }
+
+    template<class Fn>
+    auto visit(Fn&& fn) const {
+        if (peng) return fn(*peng);
+        if (ieng) return fn(*ieng);
+        return fn(*eng);
     }
 
     void run(PyBudget& budget) {
         ScopedBusyGuard g_sol(busy, kCombBusyMsg);
         ScopedBusyGuard g_bud(budget.busy, kCombBudgetBusyMsg);
         if (!budget.inner.is_timed()) {
-            // Fixed-work budgets run atomically with GIL released to guarantee bit-exact determinism.
+            // Fixed-work budgets run in one call with GIL released (bit-exact determinism unless parallel=True).
             nb::gil_scoped_release rel;
-            if (use_islands) ieng->run(budget.inner);
-            else eng->run(budget.inner);
+            visit([&](auto& e) { e.run(budget.inner); });
             return;
         }
         // Timed budgets execute in 50 ms cooperative slices so main-thread KeyboardInterrupt is serviced promptly.
@@ -80,8 +93,7 @@ struct CombEngineHolder {
             ga::Budget sl = budget.inner.slice(budget.inner.remaining(), 0.05);
             {
                 nb::gil_scoped_release rel;
-                if (use_islands) ieng->run(sl);
-                else eng->run(sl);
+                visit([&](auto& e) { e.run(sl); });
             }
             budget.inner.absorb(sl);
             if (budget.inner.stopped()) break;
@@ -90,20 +102,23 @@ struct CombEngineHolder {
 
     bool has_best() const {
         ScopedBusyGuard g_sol(busy, kCombBusyMsg);
-        return use_islands ? ieng->has_best() : eng->has_best();
+        return visit([](auto& e) { return e.has_best(); });
+    }
+
+    void require_best_unlocked() const {
+        if (!visit([](auto& e) { return e.has_best(); }))
+            throw std::logic_error("solver has not produced a solution yet (call run() first)");
     }
 
     auto best_score() const {
         ScopedBusyGuard g_sol(busy, kCombBusyMsg);
-        const bool hb = use_islands ? ieng->has_best() : eng->has_best();
-        if (!hb) throw std::logic_error("solver has not produced a solution yet (call run() first)");
-        return use_islands ? ieng->best_score() : eng->best_score();
+        require_best_unlocked();
+        return visit([](auto& e) { return e.best_score(); });
     }
 
     ga::ConstGenes best_genes_unlocked() const {
-        const bool hb = use_islands ? ieng->has_best() : eng->has_best();
-        if (!hb) throw std::logic_error("solver has not produced a solution yet (call run() first)");
-        return use_islands ? ieng->best() : eng->best();
+        require_best_unlocked();
+        return visit([](auto& e) { return e.best(); });
     }
 
     Arr1dI32 best_array() const {
@@ -114,7 +129,7 @@ struct CombEngineHolder {
 
     ga::Stats stats() const {
         ScopedBusyGuard g_sol(busy, kCombBusyMsg);
-        return use_islands ? ieng->stats : eng->stats;
+        return visit([](auto& e) { return e.stats; });
     }
 };
 
@@ -122,10 +137,10 @@ struct CombEngineHolder {
 struct PyTspSolver : CombEngineHolder<problems::Tsp> {
     PyTspSolver(nb::handle coords_obj, bool integer_distances, std::uint64_t seed,
                 problems::TspConfig problem_cfg, ga::Config engine_cfg,
-                std::size_t islands, std::uint64_t migration_work, bool heterogeneous) :
+                std::size_t islands, std::uint64_t migration_work, bool heterogeneous, bool parallel) :
         CombEngineHolder<problems::Tsp>(
             make_problem(coords_obj, integer_distances, std::move(problem_cfg)),
-            seed, std::move(engine_cfg), islands, migration_work, heterogeneous) {}
+            seed, std::move(engine_cfg), islands, migration_work, heterogeneous, parallel) {}
 
     static std::unique_ptr<problems::Tsp> make_problem(nb::handle coords_obj, bool integer_distances,
                                                        problems::TspConfig cfg_copy) {
@@ -164,10 +179,10 @@ struct PyVrpTwSolver : CombEngineHolder<problems::Vrptw> {
     PyVrpTwSolver(nb::handle depot_obj, nb::handle customers_obj, int capacity,
                   bool integer_distances, std::uint64_t seed, problems::VrptwConfig problem_cfg,
                   ga::Config engine_cfg, std::size_t islands,
-                  std::uint64_t migration_work, bool heterogeneous) :
+                  std::uint64_t migration_work, bool heterogeneous, bool parallel) :
         CombEngineHolder<problems::Vrptw>(
             make_problem(depot_obj, customers_obj, capacity, integer_distances, std::move(problem_cfg)),
-            seed, std::move(engine_cfg), islands, migration_work, heterogeneous) {}
+            seed, std::move(engine_cfg), islands, migration_work, heterogeneous, parallel) {}
 
     static problems::VrptwNode parse_node(const double* row, const char* label) {
         const double d_raw = row[2];
@@ -229,10 +244,10 @@ struct PyCvrpSolver : CombEngineHolder<problems::Cvrp> {
     PyCvrpSolver(double depot_x, double depot_y, nb::handle customers_obj, int capacity,
                  bool integer_distances, std::uint64_t seed, problems::CvrpConfig problem_cfg,
                  ga::Config engine_cfg, std::size_t islands,
-                 std::uint64_t migration_work, bool heterogeneous) :
+                 std::uint64_t migration_work, bool heterogeneous, bool parallel) :
         CombEngineHolder<problems::Cvrp>(
             make_problem(depot_x, depot_y, customers_obj, capacity, integer_distances, std::move(problem_cfg)),
-            seed, std::move(engine_cfg), islands, migration_work, heterogeneous) {}
+            seed, std::move(engine_cfg), islands, migration_work, heterogeneous, parallel) {}
 
     static std::unique_ptr<problems::Cvrp> make_problem(double depot_x, double depot_y,
                                                         nb::handle customers_obj, int capacity,
@@ -285,10 +300,10 @@ struct PyCvrpSolver : CombEngineHolder<problems::Cvrp> {
 struct PyPfspSolver : CombEngineHolder<problems::Pfsp> {
     PyPfspSolver(nb::handle proc_times_obj, std::uint64_t seed,
                  problems::PfspConfig problem_cfg, ga::Config engine_cfg,
-                 std::size_t islands, std::uint64_t migration_work, bool heterogeneous) :
+                 std::size_t islands, std::uint64_t migration_work, bool heterogeneous, bool parallel) :
         CombEngineHolder<problems::Pfsp>(
             make_problem(proc_times_obj, std::move(problem_cfg)),
-            seed, std::move(engine_cfg), islands, migration_work, heterogeneous) {}
+            seed, std::move(engine_cfg), islands, migration_work, heterogeneous, parallel) {}
 
     static std::unique_ptr<problems::Pfsp> make_problem(nb::handle proc_times_obj,
                                                         problems::PfspConfig cfg_copy) {
@@ -308,10 +323,10 @@ struct PyPfspSolver : CombEngineHolder<problems::Pfsp> {
 struct PyGcpSolver : CombEngineHolder<problems::Gcp> {
     PyGcpSolver(int num_vertices, int num_colors, nb::handle edges_obj, std::uint64_t seed,
                 problems::GcpConfig problem_cfg, ga::Config engine_cfg,
-                std::size_t islands, std::uint64_t migration_work, bool heterogeneous) :
+                std::size_t islands, std::uint64_t migration_work, bool heterogeneous, bool parallel) :
         CombEngineHolder<problems::Gcp>(
             make_problem(num_vertices, num_colors, edges_obj, std::move(problem_cfg)),
-            seed, std::move(engine_cfg), islands, migration_work, heterogeneous) {}
+            seed, std::move(engine_cfg), islands, migration_work, heterogeneous, parallel) {}
 
     static std::unique_ptr<problems::Gcp> make_problem(int num_vertices, int num_colors,
                                                        nb::handle edges_obj, problems::GcpConfig cfg_copy) {
@@ -338,10 +353,10 @@ struct PyGcpSolver : CombEngineHolder<problems::Gcp> {
 struct PyQapSolver : CombEngineHolder<problems::Qap> {
     PyQapSolver(nb::handle flow_obj, nb::handle dist_obj, std::uint64_t seed,
                 problems::QapConfig problem_cfg, ga::Config engine_cfg,
-                std::size_t islands, std::uint64_t migration_work, bool heterogeneous) :
+                std::size_t islands, std::uint64_t migration_work, bool heterogeneous, bool parallel) :
         CombEngineHolder<problems::Qap>(
             make_problem(flow_obj, dist_obj, std::move(problem_cfg)),
-            seed, std::move(engine_cfg), islands, migration_work, heterogeneous) {}
+            seed, std::move(engine_cfg), islands, migration_work, heterogeneous, parallel) {}
 
     static std::unique_ptr<problems::Qap> make_problem(nb::handle flow_obj, nb::handle dist_obj,
                                                        problems::QapConfig cfg_copy) {
@@ -360,16 +375,16 @@ struct PyQapSolver : CombEngineHolder<problems::Qap> {
 struct PyMaxSatSolver : CombEngineHolder<problems::MaxSat> {
     PyMaxSatSolver(int num_vars, nb::handle clauses_obj, std::uint64_t seed,
                    problems::MaxSatConfig problem_cfg, ga::Config engine_cfg,
-                   std::size_t islands, std::uint64_t migration_work, bool heterogeneous) :
+                   std::size_t islands, std::uint64_t migration_work, bool heterogeneous, bool parallel) :
         CombEngineHolder<problems::MaxSat>(
             make_problem(num_vars, clauses_obj, std::move(problem_cfg)),
-            seed, std::move(engine_cfg), islands, migration_work, heterogeneous) {}
+            seed, std::move(engine_cfg), islands, migration_work, heterogeneous, parallel) {}
 
     PyMaxSatSolver(std::unique_ptr<problems::MaxSat> p, std::uint64_t seed,
                    ga::Config engine_cfg, std::size_t islands,
-                   std::uint64_t migration_work, bool heterogeneous) :
+                   std::uint64_t migration_work, bool heterogeneous, bool parallel) :
         CombEngineHolder<problems::MaxSat>(
-            std::move(p), seed, std::move(engine_cfg), islands, migration_work, heterogeneous) {}
+            std::move(p), seed, std::move(engine_cfg), islands, migration_work, heterogeneous, parallel) {}
 
     static std::unique_ptr<problems::MaxSat> make_problem(int num_vars, nb::handle clauses_obj,
                                                           problems::MaxSatConfig problem_cfg_copy) {
@@ -405,7 +420,7 @@ struct PyMaxSatSolver : CombEngineHolder<problems::MaxSat> {
     static std::unique_ptr<PyMaxSatSolver> from_maxcut(int num_vertices, nb::handle edges_obj,
                                                        std::uint64_t seed, problems::MaxSatConfig problem_cfg_copy,
                                                        ga::Config engine_cfg_copy, std::size_t islands,
-                                                       std::uint64_t migration_work, bool heterogeneous) {
+                                                       std::uint64_t migration_work, bool heterogeneous, bool parallel) {
         std::vector<problems::MaxCutEdge> edges;
         for (nb::handle item : edges_obj) {
             nb::sequence seq;
@@ -444,7 +459,7 @@ struct PyMaxSatSolver : CombEngineHolder<problems::MaxSat> {
                 problems::MaxSat::from_maxcut(num_vertices, edges, std::move(problem_cfg_copy)));
         }
         return std::make_unique<PyMaxSatSolver>(
-            std::move(prob), seed, std::move(engine_cfg_copy), islands, migration_work, heterogeneous);
+            std::move(prob), seed, std::move(engine_cfg_copy), islands, migration_work, heterogeneous, parallel);
     }
 };
 
@@ -466,6 +481,7 @@ void bind_combinatorial(nb::module_& m) {
         .def_rw("relocation", &problems::TspConfig::relocation)
         .def_rw("three_opt", &problems::TspConfig::three_opt)
         .def_rw("alpha_candidates", &problems::TspConfig::alpha_candidates)
+        .def_rw("sparse_alpha_candidates", &problems::TspConfig::sparse_alpha_candidates)
         .def_rw("lk_depth", &problems::TspConfig::lk_depth)
         .def_rw("nonseq_four_opt", &problems::TspConfig::nonseq_four_opt)
         .def_rw("incremental_dlb", &problems::TspConfig::incremental_dlb)
@@ -511,7 +527,8 @@ void bind_combinatorial(nb::module_& m) {
         .def(nb::init<>())
         .def_rw("tabu_steps", &problems::QapConfig::tabu_steps)
         .def_rw("tabu_tenure", &problems::QapConfig::tabu_tenure)
-        .def_rw("mutation", &problems::QapConfig::mutation);
+        .def_rw("mutation", &problems::QapConfig::mutation)
+        .def_rw("bls_escapes", &problems::QapConfig::bls_escapes);
 
     nb::class_<problems::MaxSatConfig>(m, "MaxSatConfig")
         .def(nb::init<>())
@@ -519,7 +536,8 @@ void bind_combinatorial(nb::module_& m) {
         .def_rw("walk_noise", &problems::MaxSatConfig::walk_noise)
         .def_rw("tabu_tenure", &problems::MaxSatConfig::tabu_tenure)
         .def_rw("max_flips", &problems::MaxSatConfig::max_flips)
-        .def_rw("mutation", &problems::MaxSatConfig::mutation);
+        .def_rw("mutation", &problems::MaxSatConfig::mutation)
+        .def_rw("px_exact_block_limit", &problems::MaxSatConfig::px_exact_block_limit);
 
     nb::class_<problems::MaxSatCost>(m, "MaxSatCost")
         .def_ro("hard_unsat", &problems::MaxSatCost::hard_unsat)
@@ -531,7 +549,7 @@ void bind_combinatorial(nb::module_& m) {
     // --- TspSolver (configs copied by value under GIL, R1-A02) ---
     nb::class_<PyTspSolver>(m, "TspSolver", "Euclidean TSP memetic solver (GIL-released C++).")
         .def(nb::init<nb::handle, bool, std::uint64_t, problems::TspConfig, ga::Config,
-                      std::size_t, std::uint64_t, bool>(),
+                      std::size_t, std::uint64_t, bool, bool>(),
              nb::arg("coords"),
              nb::arg("integer_distances") = false,
              nb::arg("seed") = 1,
@@ -539,7 +557,8 @@ void bind_combinatorial(nb::module_& m) {
              nb::arg("engine_config") = ga::Config{},
              nb::arg("islands") = 1,
              nb::arg("migration_work") = 400000,
-             nb::arg("heterogeneous") = true)
+             nb::arg("heterogeneous") = true,
+             nb::arg("parallel") = false)
         .def("run", &PyTspSolver::run, nb::arg("budget"))
         .def("evaluate", &PyTspSolver::evaluate, nb::arg("tour"))
         .def_prop_ro("size", [](const PyTspSolver& s) { ScopedBusyGuard g(s.busy, kCombBusyMsg); return s.problem->size(); })
@@ -551,7 +570,7 @@ void bind_combinatorial(nb::module_& m) {
     // --- VrpTwSolver (configs copied by value under GIL, R1-A02) ---
     nb::class_<PyVrpTwSolver>(m, "VrpTwSolver", "VRPTW memetic solver with exact Split DP (GIL-released C++).")
         .def(nb::init<nb::handle, nb::handle, int, bool, std::uint64_t, problems::VrptwConfig,
-                      ga::Config, std::size_t, std::uint64_t, bool>(),
+                      ga::Config, std::size_t, std::uint64_t, bool, bool>(),
              nb::arg("depot"),
              nb::arg("customers"),
              nb::arg("capacity"),
@@ -561,7 +580,8 @@ void bind_combinatorial(nb::module_& m) {
              nb::arg("engine_config") = ga::Config{},
              nb::arg("islands") = 1,
              nb::arg("migration_work") = 400000,
-             nb::arg("heterogeneous") = true)
+             nb::arg("heterogeneous") = true,
+             nb::arg("parallel") = false)
         .def("run", &PyVrpTwSolver::run, nb::arg("budget"))
         .def("decoded_solution", &PyVrpTwSolver::decoded_solution)
         .def_prop_ro("size", [](const PyVrpTwSolver& s) { ScopedBusyGuard g(s.busy, kCombBusyMsg); return s.problem->size(); })
@@ -573,7 +593,7 @@ void bind_combinatorial(nb::module_& m) {
     // --- CvrpSolver (configs copied by value under GIL, R1-A02) ---
     nb::class_<PyCvrpSolver>(m, "CvrpSolver", "CVRP memetic HGS solver with O(n) Split DP & SWAP* (GIL-released C++).")
         .def(nb::init<double, double, nb::handle, int, bool, std::uint64_t, problems::CvrpConfig,
-                      ga::Config, std::size_t, std::uint64_t, bool>(),
+                      ga::Config, std::size_t, std::uint64_t, bool, bool>(),
              nb::arg("depot_x"),
              nb::arg("depot_y"),
              nb::arg("customers"),
@@ -584,7 +604,8 @@ void bind_combinatorial(nb::module_& m) {
              nb::arg("engine_config") = ga::Config{},
              nb::arg("islands") = 1,
              nb::arg("migration_work") = 400000,
-             nb::arg("heterogeneous") = true)
+             nb::arg("heterogeneous") = true,
+             nb::arg("parallel") = false)
         .def("run", &PyCvrpSolver::run, nb::arg("budget"))
         .def("decoded_solution", &PyCvrpSolver::decoded_solution)
         .def_prop_ro("size", [](const PyCvrpSolver& s) { ScopedBusyGuard g(s.busy, kCombBusyMsg); return s.problem->size(); })
@@ -596,14 +617,15 @@ void bind_combinatorial(nb::module_& m) {
     // --- PfspSolver (configs copied by value under GIL, R1-A02) ---
     nb::class_<PyPfspSolver>(m, "PfspSolver", "Permutation Flowshop Scheduling (Taillard makespan) solver (GIL-released C++).")
         .def(nb::init<nb::handle, std::uint64_t, problems::PfspConfig, ga::Config,
-                      std::size_t, std::uint64_t, bool>(),
+                      std::size_t, std::uint64_t, bool, bool>(),
              nb::arg("processing_times"),
              nb::arg("seed") = 1,
              nb::arg("config") = problems::PfspConfig{},
              nb::arg("engine_config") = ga::Config{},
              nb::arg("islands") = 1,
              nb::arg("migration_work") = 400000,
-             nb::arg("heterogeneous") = true)
+             nb::arg("heterogeneous") = true,
+             nb::arg("parallel") = false)
         .def("run", &PyPfspSolver::run, nb::arg("budget"))
         .def_prop_ro("size", [](const PyPfspSolver& s) { ScopedBusyGuard g(s.busy, kCombBusyMsg); return s.problem->size(); })
         .def_prop_ro("has_best", &PyPfspSolver::has_best)
@@ -614,7 +636,7 @@ void bind_combinatorial(nb::module_& m) {
     // --- GcpSolver (configs copied by value under GIL, R1-A02) ---
     nb::class_<PyGcpSolver>(m, "GcpSolver", "Graph Coloring (GPX + incremental TabuCol) solver (GIL-released C++).")
         .def(nb::init<int, int, nb::handle, std::uint64_t, problems::GcpConfig, ga::Config,
-                      std::size_t, std::uint64_t, bool>(),
+                      std::size_t, std::uint64_t, bool, bool>(),
              nb::arg("num_vertices"),
              nb::arg("num_colors"),
              nb::arg("edges"),
@@ -623,7 +645,8 @@ void bind_combinatorial(nb::module_& m) {
              nb::arg("engine_config") = ga::Config{},
              nb::arg("islands") = 1,
              nb::arg("migration_work") = 400000,
-             nb::arg("heterogeneous") = true)
+             nb::arg("heterogeneous") = true,
+             nb::arg("parallel") = false)
         .def("run", &PyGcpSolver::run, nb::arg("budget"))
         .def_prop_ro("size", [](const PyGcpSolver& s) { ScopedBusyGuard g(s.busy, kCombBusyMsg); return s.problem->size(); })
         .def_prop_ro("has_best", &PyGcpSolver::has_best)
@@ -634,7 +657,7 @@ void bind_combinatorial(nb::module_& m) {
     // --- QapSolver (configs copied by value under GIL, R1-A02) ---
     nb::class_<PyQapSolver>(m, "QapSolver", "Quadratic Assignment Problem (Robust Tabu + memetic) solver (GIL-released C++).")
         .def(nb::init<nb::handle, nb::handle, std::uint64_t, problems::QapConfig, ga::Config,
-                      std::size_t, std::uint64_t, bool>(),
+                      std::size_t, std::uint64_t, bool, bool>(),
              nb::arg("flow"),
              nb::arg("dist"),
              nb::arg("seed") = 1,
@@ -642,7 +665,8 @@ void bind_combinatorial(nb::module_& m) {
              nb::arg("engine_config") = ga::Config{},
              nb::arg("islands") = 1,
              nb::arg("migration_work") = 400000,
-             nb::arg("heterogeneous") = true)
+             nb::arg("heterogeneous") = true,
+             nb::arg("parallel") = false)
         .def("run", &PyQapSolver::run, nb::arg("budget"))
         .def_prop_ro("size", [](const PyQapSolver& s) { ScopedBusyGuard g(s.busy, kCombBusyMsg); return s.problem->size(); })
         .def_prop_ro("has_best", &PyQapSolver::has_best)
@@ -653,7 +677,7 @@ void bind_combinatorial(nb::module_& m) {
     // --- MaxSatSolver (configs copied by value under GIL, R1-A02; unified 0D int64 weights, R1-A03) ---
     nb::class_<PyMaxSatSolver>(m, "MaxSatSolver", "Partial Weighted MAX-kSAT & Max-Cut (PX + WalkSAT/Tabu) solver (GIL-released C++).")
         .def(nb::init<int, nb::handle, std::uint64_t, problems::MaxSatConfig, ga::Config,
-                      std::size_t, std::uint64_t, bool>(),
+                      std::size_t, std::uint64_t, bool, bool>(),
              nb::arg("num_vars"),
              nb::arg("clauses"),
              nb::arg("seed") = 1,
@@ -661,7 +685,8 @@ void bind_combinatorial(nb::module_& m) {
              nb::arg("engine_config") = ga::Config{},
              nb::arg("islands") = 1,
              nb::arg("migration_work") = 400000,
-             nb::arg("heterogeneous") = true)
+             nb::arg("heterogeneous") = true,
+             nb::arg("parallel") = false)
         .def_static("from_maxcut", &PyMaxSatSolver::from_maxcut,
              nb::arg("num_vertices"),
              nb::arg("edges"),
@@ -670,7 +695,8 @@ void bind_combinatorial(nb::module_& m) {
              nb::arg("engine_config") = ga::Config{},
              nb::arg("islands") = 1,
              nb::arg("migration_work") = 400000,
-             nb::arg("heterogeneous") = true)
+             nb::arg("heterogeneous") = true,
+             nb::arg("parallel") = false)
         .def("run", &PyMaxSatSolver::run, nb::arg("budget"))
         .def_prop_ro("size", [](const PyMaxSatSolver& s) { ScopedBusyGuard g(s.busy, kCombBusyMsg); return s.problem->size(); })
         .def_prop_ro("total_soft_weight", [](const PyMaxSatSolver& s) { ScopedBusyGuard g(s.busy, kCombBusyMsg); return s.problem->total_soft_weight(); })

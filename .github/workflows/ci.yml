@@ -132,7 +132,7 @@ jobs:
           cat > build/consumer/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.16)
           project(libga_consumer LANGUAGES CXX)
-          find_package(libga 7.0 CONFIG REQUIRED)
+          find_package(libga 9.1 CONFIG REQUIRED)
           add_executable(app main.cpp)
           target_link_libraries(app PRIVATE libga::libga)
           add_executable(legacy_app legacy.cpp)
@@ -261,7 +261,7 @@ jobs:
           print(f'wheel clean ({len(names)} entries):', [n for n in names if not n.startswith('libga-')])
           "
           python -m pip install --no-deps --force-reinstall /tmp/libga-wheel/libga-*.whl
-          python -c "import libga; from benchmarks.v8_1.report import compute_headers_digest, compute_python_bindings_digest; from pathlib import Path; r = Path('.').resolve(); assert libga.__version__ == '8.1.0'; assert libga.__headers_digest__ == compute_headers_digest(r); assert libga.__python_bindings_digest__ == compute_python_bindings_digest(r); print('libga', libga.__version__, 'provenance OK:', libga.__source_tree_digest__[:16])"
+          python -c "import importlib.metadata, libga; from benchmarks.v8_1.report import compute_headers_digest, compute_python_bindings_digest; from pathlib import Path; r = Path('.').resolve(); assert libga.__version__ == importlib.metadata.version('libga'); assert f'project(libga VERSION {libga.__version__} ' in Path('CMakeLists.txt').read_text(); assert f'project(libga_python VERSION {libga.__version__} ' in Path('python/CMakeLists.txt').read_text(); assert libga.__headers_digest__ == compute_headers_digest(r); assert libga.__python_bindings_digest__ == compute_python_bindings_digest(r); print('libga', libga.__version__, 'provenance OK:', libga.__source_tree_digest__[:16])"
           pytest -v /tmp/libga-sdist/libga-*/python/tests
           python -O benchmarks/realistic/test_realistic.py
 

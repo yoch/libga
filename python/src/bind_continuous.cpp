@@ -133,6 +133,64 @@ struct PySepCmaEs : DualEngineHolder<ga::real::SepCmaEs, PyContinuousProblem, ga
     }
 };
 
+struct PyCovCmaEs : DualEngineHolder<ga::real::CovCmaEs, PyContinuousProblem, ga::real::CovCmaConfig> {
+    using Base = DualEngineHolder<ga::real::CovCmaEs, PyContinuousProblem, ga::real::CovCmaConfig>;
+    PyCovCmaEs(nb::object func, nb::handle lower, nb::handle upper, std::uint64_t seed,
+               ga::Objective objective, ga::real::CovCmaConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper), seed, objective, std::move(cfg)) {}
+
+    static std::unique_ptr<PyContinuousProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper) {
+        if (func.is_none()) throw std::invalid_argument("CovCmaEs requires a callable objective");
+        auto [lo, hi] = read_bounds(lower, upper);
+        return std::make_unique<PyContinuousProblem>(std::move(func), std::move(lo), std::move(hi));
+    }
+
+    void run(PyBudget& budget) {
+        ScopedBusyGuard g_opt(busy, kOptBusyMsg);
+        ScopedBusyGuard g_bud(budget.busy, kBudgetBusyMsg);
+        run_with_gil_release(prob->bridge, [&] { visit([&](auto& e) { e.run(budget.inner); }); });
+    }
+};
+
+// PowellPolisher has no random state: this adapter drops the seed DualEngineHolder passes to every engine.
+template<class ProblemT, ga::Objective Direction>
+struct SeedlessPowell : ga::real::PowellPolisher<ProblemT, Direction> {
+    SeedlessPowell(ProblemT& problem, std::uint64_t, ga::real::PowellConfig cfg) :
+        ga::real::PowellPolisher<ProblemT, Direction>(problem, cfg) {}
+};
+
+struct PyPowellPolisher : DualEngineHolder<SeedlessPowell, PyContinuousProblem, ga::real::PowellConfig> {
+    using Base = DualEngineHolder<SeedlessPowell, PyContinuousProblem, ga::real::PowellConfig>;
+    PyPowellPolisher(nb::object func, nb::handle lower, nb::handle upper,
+                     ga::Objective objective, ga::real::PowellConfig cfg) :
+        Base(make_prob(std::move(func), lower, upper), 0, objective, std::move(cfg)) {}
+
+    static std::unique_ptr<PyContinuousProblem> make_prob(nb::object func, nb::handle lower, nb::handle upper) {
+        if (func.is_none()) throw std::invalid_argument("PowellPolisher requires a callable objective");
+        auto [lo, hi] = read_bounds(lower, upper);
+        return std::make_unique<PyContinuousProblem>(std::move(func), std::move(lo), std::move(hi));
+    }
+
+    void seed_from(nb::handle x_obj, nb::handle score_obj) {
+        const std::vector<double> x = read_1d_f64(x_obj, "x", true);
+        const ga::View<const double> view{x.data(), x.size()};
+        if (score_obj.is_none()) {
+            ScopedBusyGuard g_opt(busy, kOptBusyMsg);
+            visit([&](auto& e) { e.seed_from(view); });
+        } else {
+            const double score = read_scalar_f64(score_obj, "score");
+            ScopedBusyGuard g_opt(busy, kOptBusyMsg);
+            visit([&](auto& e) { e.seed_from(view, score); });
+        }
+    }
+
+    void run(PyBudget& budget) {
+        ScopedBusyGuard g_opt(busy, kOptBusyMsg);
+        ScopedBusyGuard g_bud(budget.busy, kBudgetBusyMsg);
+        run_with_gil_release(prob->bridge, [&] { visit([&](auto& e) { e.run(budget.inner); }); });
+    }
+};
+
 struct PyBayesOpt : DualEngineHolder<ga::surrogate::BayesOpt, PyContinuousProblem, ga::surrogate::BayesOptConfig> {
     using Base = DualEngineHolder<ga::surrogate::BayesOpt, PyContinuousProblem, ga::surrogate::BayesOptConfig>;
     PyBayesOpt(nb::object func, nb::handle lower, nb::handle upper, std::uint64_t seed,
@@ -551,6 +609,17 @@ void bind_continuous(nb::module_& m) {
         .def_rw("lambda_", &ga::real::SepCmaConfig::lambda)
         .def_rw("initial_sigma", &ga::real::SepCmaConfig::initial_sigma);
 
+    nb::class_<ga::real::CovCmaConfig>(m, "CovCmaConfig")
+        .def(nb::init<>())
+        .def_rw("lambda_", &ga::real::CovCmaConfig::lambda)
+        .def_rw("initial_sigma", &ga::real::CovCmaConfig::initial_sigma);
+
+    nb::class_<ga::real::PowellConfig>(m, "PowellConfig")
+        .def(nb::init<>())
+        .def_rw("initial_step", &ga::real::PowellConfig::initial_step)
+        .def_rw("tol", &ga::real::PowellConfig::tol)
+        .def_rw("max_cycles", &ga::real::PowellConfig::max_cycles);
+
     nb::class_<ga::surrogate::BayesOptConfig>(m, "BayesOptConfig")
         .def(nb::init<>())
         .def_rw("init_samples", &ga::surrogate::BayesOptConfig::init_samples)
@@ -561,7 +630,8 @@ void bind_continuous(nb::module_& m) {
         .def_rw("max_trust_radius", &ga::surrogate::BayesOptConfig::max_trust_radius)
         .def_rw("refit_interval", &ga::surrogate::BayesOptConfig::refit_interval)
         .def_rw("refit_on_improvement", &ga::surrogate::BayesOptConfig::refit_on_improvement)
-        .def_rw("ard_refit_interval", &ga::surrogate::BayesOptConfig::ard_refit_interval);
+        .def_rw("ard_refit_interval", &ga::surrogate::BayesOptConfig::ard_refit_interval)
+        .def_rw("noisy_observations", &ga::surrogate::BayesOptConfig::noisy_observations);
 
     nb::class_<ga::surrogate::SurrogateLShadeConfig>(m, "SurrogateLShadeConfig")
         .def(nb::init<>())
@@ -708,6 +778,71 @@ void bind_continuous(nb::module_& m) {
         .def_prop_ro("best", [](const PySepCmaEs& s) {
             return s.locked_read([](const auto& e) {
                 if (!e.has_best()) throw std::logic_error("SepCmaEs has no best solution yet");
+                auto v = e.best();
+                return make_1d_f64(v.data, v.size);
+            });
+        }, nb::rv_policy::move);
+
+    // --- CovCmaEs ---
+    nb::class_<PyCovCmaEs>(m, "CovCmaEs", "Full-covariance CMA-ES for rotated or ill-conditioned problems.",
+                           nb::type_slots(kCallbackGcSlots<PyCovCmaEs>))
+        .def(nb::init<nb::object, nb::handle, nb::handle, std::uint64_t, ga::Objective, ga::real::CovCmaConfig>(),
+             nb::arg("func"), nb::arg("lower"), nb::arg("upper"),
+             nb::arg("seed") = 1,
+             nb::arg("objective") = ga::Objective::minimize,
+             nb::arg("config") = ga::real::CovCmaConfig{})
+        .def("run", &PyCovCmaEs::run, nb::arg("budget"))
+        .def_prop_ro("evaluations", [](const PyCovCmaEs& s) { return s.locked_read([](const auto& e) { return e.evaluations; }); })
+        .def_prop_ro("generations", [](const PyCovCmaEs& s) { return s.locked_read([](const auto& e) { return e.generations(); }); })
+        .def_prop_ro("eigen_updates", [](const PyCovCmaEs& s) { return s.locked_read([](const auto& e) { return e.eigen_updates(); }); })
+        .def_prop_ro("lambda_", [](const PyCovCmaEs& s) { return s.locked_read([](const auto& e) { return e.lambda(); }); })
+        .def_prop_ro("sigma", [](const PyCovCmaEs& s) { return s.locked_read([](const auto& e) { return e.sigma(); }); })
+        .def_prop_ro("has_best", [](const PyCovCmaEs& s) { return s.locked_read([](const auto& e) { return e.has_best(); }); })
+        .def_prop_ro("best_score", [](const PyCovCmaEs& s) {
+            return s.locked_read([](const auto& e) {
+                if (!e.has_best()) throw std::logic_error("CovCmaEs has no best solution yet");
+                return e.best_score();
+            });
+        })
+        .def_prop_ro("mean", [](const PyCovCmaEs& s) {
+            return s.locked_read([](const auto& e) {
+                auto v = e.mean();
+                return make_1d_f64(v.data, v.size);
+            });
+        }, nb::rv_policy::move)
+        .def_prop_ro("best", [](const PyCovCmaEs& s) {
+            return s.locked_read([](const auto& e) {
+                if (!e.has_best()) throw std::logic_error("CovCmaEs has no best solution yet");
+                auto v = e.best();
+                return make_1d_f64(v.data, v.size);
+            });
+        }, nb::rv_policy::move);
+
+    // --- PowellPolisher ---
+    nb::class_<PyPowellPolisher>(m, "PowellPolisher",
+                                 "Derivative-free Powell local polisher (deterministic, no seed). "
+                                 "Starts from the box centre unless seed_from() is called.",
+                                 nb::type_slots(kCallbackGcSlots<PyPowellPolisher>))
+        .def(nb::init<nb::object, nb::handle, nb::handle, ga::Objective, ga::real::PowellConfig>(),
+             nb::arg("func"), nb::arg("lower"), nb::arg("upper"),
+             nb::arg("objective") = ga::Objective::minimize,
+             nb::arg("config") = ga::real::PowellConfig{})
+        .def("seed_from", &PyPowellPolisher::seed_from, nb::arg("x"), nb::arg("score") = nb::none(),
+             "Start a new round from x. Pass score, the known objective value at x, to save one evaluation.")
+        .def("run", &PyPowellPolisher::run, nb::arg("budget"))
+        .def_prop_ro("evaluations", [](const PyPowellPolisher& s) { return s.locked_read([](const auto& e) { return e.evaluations; }); })
+        .def_prop_ro("converged", [](const PyPowellPolisher& s) { return s.locked_read([](const auto& e) { return e.converged(); }); },
+                     "True once the current round has finished: run() then returns immediately until seed_from().")
+        .def_prop_ro("has_best", [](const PyPowellPolisher& s) { return s.locked_read([](const auto& e) { return e.has_best(); }); })
+        .def_prop_ro("best_score", [](const PyPowellPolisher& s) {
+            return s.locked_read([](const auto& e) {
+                if (!e.has_best()) throw std::logic_error("PowellPolisher has no best solution yet");
+                return e.best_score();
+            });
+        })
+        .def_prop_ro("best", [](const PyPowellPolisher& s) {
+            return s.locked_read([](const auto& e) {
+                if (!e.has_best()) throw std::logic_error("PowellPolisher has no best solution yet");
                 auto v = e.best();
                 return make_1d_f64(v.data, v.size);
             });
