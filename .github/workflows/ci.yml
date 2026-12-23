@@ -119,7 +119,8 @@ jobs:
             "benchmarks/v7/qual.cpp build/v7_qual" \
             "benchmarks/v8_0a/qual.cpp build/v8_0a_qual -DV80A_OPT" \
             "benchmarks/v8_0b/qual.cpp build/v8_0b_qual -DV80B_OPT" \
-            "benchmarks/v8_2_hard_quality/hard_bench.cpp build/hard_bench" |
+            "benchmarks/v8_2_hard_quality/hard_bench.cpp build/hard_bench" \
+            "benchmarks/v9_2/noisy_batch.cpp build/noisy_batch" |
             xargs -P 4 -L 1 sh -c 'out=$1; shift; ${{ matrix.cxx }} -std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -Iinclude -pthread "$0" -o "$out" "$@"'
           python3 benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null
           python3 -O benchmarks/v4/report.py --frozen --verify-git-ref --check > /dev/null

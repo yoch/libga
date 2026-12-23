@@ -209,3 +209,67 @@ def test_batch_parallel_exception_safety_and_recovery():
     assert opt.evaluations >= 12
     assert opt.has_best
     opt.shutdown_pool()
+
+
+@pytest.mark.parametrize("mode", ["run", "run_parallel", "ask", "async"])
+def test_noisy_observations_denoise_the_incumbent_in_every_mode(mode):
+    lo, hi = np.full(4, -2.0), np.full(4, 2.0)
+
+    def campaign(noisy, seed, refresh=True):
+        seen = []
+
+        def f(x):
+            # Noise drawn from the point itself: the same value whatever the thread or the order of the calls.
+            y = quad4(x) + float(np.random.default_rng([seed, *x.view(np.uint64)]).normal(0.0, 1.0))
+            seen.append((y, x.copy()))
+            return y
+
+        cfg = libga.BatchBayesOptConfig()
+        assert cfg.noisy_observations is False
+        cfg.noisy_observations = noisy
+        opt = libga.BatchBayesOpt(f if mode.startswith("run") else None, lo, hi, seed=seed, config=cfg)
+        if mode == "run":
+            opt.run(libga.Budget(51))
+        elif mode == "run_parallel":
+            opt.run_parallel(libga.Budget(51), num_threads=3)
+        elif mode == "ask":
+            for _ in range(13):
+                for x in opt.ask():
+                    opt.tell(x, f(x))
+        else:
+            flying = []
+            for i in range(51):
+                while opt.async_available_slots:
+                    flying.append(opt.ask_async())
+                tok, x = flying.pop(i % len(flying))
+                assert opt.try_tell(tok, f(x)) == libga.AsyncTellStatus.accepted
+        if refresh:
+            assert opt.refresh_incumbent() is True
+        assert any(v == opt.best_score and np.allclose(x, opt.best, rtol=0.0, atol=1e-12) for v, x in seen)
+        return opt.best_score == min(v for v, _ in seen), quad4(opt.best)
+
+    default, noisy = ([campaign(flag, s) for s in range(8)] for flag in (False, True))
+    assert all(raw for raw, _ in default)      # default: lowest raw observation
+    assert not all(raw for raw, _ in noisy)    # opt-in: best posterior mean
+    assert sum(q for _, q in noisy) < sum(q for _, q in default)
+    if mode.startswith("run"):                 # fixed-work runs refresh by themselves
+        assert campaign(True, 1, refresh=False) == campaign(True, 1)
+
+
+def test_refresh_incumbent_never_changes_the_proposals():
+    lo, hi = np.full(4, -2.0), np.full(4, 2.0)
+    noise = np.random.default_rng(3)
+    cfg = libga.BatchBayesOptConfig()
+    cfg.noisy_observations = True
+    plain, eager = (libga.BatchBayesOpt(None, lo, hi, seed=9, config=cfg) for _ in range(2))
+    assert plain.refresh_incumbent() is False  # nothing observed yet
+    for _ in range(12):
+        xs = plain.ask()
+        np.testing.assert_array_equal(xs, eager.ask())
+        for x in xs:
+            y = quad4(x) + float(noise.normal())
+            plain.tell(x, y)
+            eager.tell(x, y)
+            eager.refresh_incumbent()
+    plain.refresh_incumbent()
+    assert plain.best_score == eager.best_score

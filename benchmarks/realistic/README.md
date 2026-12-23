@@ -45,7 +45,7 @@ The previous reference run, libga at `2c5d37c` (V8.3), is kept in [results.jsonl
 
 - LKH-3 is called through `elkai` (LKH-3.0.8 with its I/O adapted for a library call); the search code is the original. It uses `RUNS = 1`, unlimited trials and `TOTAL_TIME_LIMIT`, its standard time-limited mode.
 - The routing budgets are short (0.5–120 s). Published CVRP results use much longer runs (often `n × 2.4 s`).
-- libga's V8.2/V8.3 engines (`ParallelIslandEngine`, `CovCmaEs`, `PowellPolisher`, noisy `BayesOpt`) are not exposed in Python yet, so they are not in this suite.
+- libga's V8.2/V8.3 engines (`ParallelIslandEngine`, `CovCmaEs`, `PowellPolisher`, noisy `BayesOpt`) are not in this suite: their Python bindings came after the reference run.
 - Nevergrad `NGOpt` starts at the centre of the domain and, at these budgets, repeats its deterministic trajectories: its results on deterministic objectives did not change across seeds.
 - LKH-3 needs a preprocessing phase before its first tour (2.3 s on pr2392, 15 s on rl5915, 90 s on usa13509 on the reference machine). The TSP budgets of these instances leave it that time; with less, LKH returns no tour while libga already has one.
 - "Best observed point" penalises model-based methods on the noisy problem; BoTorch and libga `BayesOpt` would normally recommend the point of best posterior mean.

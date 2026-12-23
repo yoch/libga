@@ -1361,6 +1361,15 @@ struct GpTestAccessor {
     static FitStatus fit_force_full(RankGpModel& gp, bool force_ard = false) noexcept {
         return gp.fit_impl<true, 0>([]() noexcept { return false; }, force_ard);
     }
+    // Cancels a full refit once it has invalidated the snapshot, as an expiring deadline can: ready() becomes false.
+    static void cancel_full_fit(RankGpModel& gp) noexcept {
+        for (int allowed = 0; gp.ready(); ++allowed) {
+            int calls = 0;
+            if (gp.fit_impl<true, 0>([&]() noexcept { return calls++ >= allowed; }, false) == FitStatus::success) return;
+        }
+    }
+    template<class Engine>
+    static void cancel_engine_fit(Engine& engine) noexcept { cancel_full_fit(engine.gp_); }
     template<int Mode, class CancelFn>
     static FitStatus fit_inject_fail(RankGpModel& gp, CancelFn&& cancel, bool force_ard = false) noexcept {
         return gp.fit_impl<false, Mode>(std::forward<CancelFn>(cancel), force_ard);
@@ -1430,6 +1439,7 @@ struct BayesOptConfig {
 // Lightweight Trust-Region Bayesian Optimizer (TuRBO / DYCORS + Rank-Warped Matérn-5/2 GP).
 // 1 budget.tick() == 1 real problem.evaluate() call! Zero heap allocations inside run(); resumable.
 template<class ContinuousProblem, Objective Direction = Objective::minimize> class BayesOpt {
+    friend struct detail::GpTestAccessor;
     ContinuousProblem& problem_;
     BayesOptConfig cfg_;
     Random rng_;
@@ -1445,6 +1455,8 @@ template<class ContinuousProblem, Objective Direction = Objective::minimize> cla
     bool lhs_built_ = false;
     bool has_best_ = false;
     bool improved_since_fit_ = false;
+    // Noisy mode: the incumbent comes from a fitted model. It then outlives a fit cancelled by a deadline (gp_ not ready).
+    bool model_incumbent_ = false;
     bool fallback_next_step_ = false;
 
     bool better(double a, double b) const noexcept {
@@ -1553,6 +1565,7 @@ public:
                         const double oy = gp_.best_posterior_oriented_y();
                         best_score_ = orient(oy);
                         has_best_ = true;
+                        model_incumbent_ = true;
                     }
                 } else if (fst == FitStatus::cancelled) {
                     fallback_next_step_ = true;
@@ -1654,7 +1667,7 @@ public:
             gp_.add_sample({win_cand_.data(), n_}, orient(sc));
 
             if (!has_best_ || better(sc, best_score_)) {
-                if (!cfg_.noisy_observations || !gp_.ready()) {
+                if (!cfg_.noisy_observations || !model_incumbent_) {
                     best_score_ = sc;
                     copy(View<const double>{win_cand_.data(), n_}, View<double>{best_.data(), n_});
                     has_best_ = true;
